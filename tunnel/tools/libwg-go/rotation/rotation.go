@@ -1,0 +1,58 @@
+/* SPDX-License-Identifier: Apache-2.0
+ *
+ * Copyright © 2017-2025 WireGuard LLC. All Rights Reserved.
+ */
+
+// Package rotation switches a peer's endpoint in place on a running device.
+//
+// SetEndpoint relies on guarantees amneziawg-go gives at the pinned version
+// (v3.1.20260814); rotation_test.go pins them so that a version bump that
+// breaks one fails here and not in the field:
+//   - IpcSet with an existing peer's public_key looks it up via LookupPeer and
+//     does not recreate it (device/uapi.go, handlePublicKeyLine); endpoint=
+//     only replaces peer.endpoint.val, keys and session are kept
+//     (device/uapi.go, handlePeerLine).
+//   - Roaming stays disabled after an endpoint change: disableRoaming is set
+//     by Device.DisableSomeRoamingForBrokenMobileSemantics (device/mobilequirks.go,
+//     called from awgTurnOn) and only re-evaluated for newly created peers
+//     (device/uapi.go, handlePostConfig).
+//   - (*Peer).SendHandshakeInitiation(isRetry bool) is exported (device/send.go).
+//   - IpcGet and IpcSetOperation are serialized by device.ipcMutex, so this is
+//     safe to call concurrently with UI statistics reads.
+package rotation
+
+import (
+	"errors"
+	"fmt"
+
+	"github.com/amnezia-vpn/amneziawg-go/v3/device"
+)
+
+// ErrUnknownPeer is returned when the device has no peer with the given public
+// key. It is distinct from the IpcSet error class so callers can tell a
+// misrouted call from a malformed endpoint.
+var ErrUnknownPeer = errors.New("no such peer")
+
+// SetEndpoint points the peer with public key publicKeyHex at endpoint and
+// starts a handshake with it right away, keeping the peer's keys and session
+// so that traffic queued meanwhile is not dropped. A nil error means the
+// endpoint was applied and an initiation was sent (or one was sent too
+// recently to repeat, see SendHandshakeInitiation). An unknown peer fails
+// with ErrUnknownPeer and changes nothing: the UAPI update carries
+// update_only=true, so IpcSet cannot create it.
+func SetEndpoint(dev *device.Device, publicKeyHex string, endpoint string) error {
+	var key device.NoisePublicKey
+	if err := key.FromHex(publicKeyHex); err != nil {
+		return fmt.Errorf("public key %q: %w", publicKeyHex, err)
+	}
+	if dev.LookupPeer(key) == nil {
+		return ErrUnknownPeer
+	}
+	if err := dev.IpcSet("public_key=" + publicKeyHex + "\nupdate_only=true\nendpoint=" + endpoint + "\n"); err != nil {
+		return fmt.Errorf("setting endpoint of peer %s to %q: %w", publicKeyHex, endpoint, err)
+	}
+	if err := dev.LookupPeer(key).SendHandshakeInitiation(false); err != nil {
+		return fmt.Errorf("sending handshake initiation to peer %s: %w", publicKeyHex, err)
+	}
+	return nil
+}

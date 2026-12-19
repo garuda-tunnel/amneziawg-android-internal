@@ -14,5 +14,18 @@ public class GoBackend {
 
     public static native int awgTurnOn(String ifName, int tunFd, String settings);
 
+    /**
+     * Points a configured peer at a new endpoint and starts a handshake with it,
+     * keeping the peer's keys and session (see {@code rotation.SetEndpoint} in
+     * libwg-go).
+     *
+     * @param handle      the tunnel handle returned by {@link #awgTurnOn}
+     * @param publicKeyHex the peer's public key in hex
+     * @param endpoint    the new "host:port" endpoint
+     * @return 0 on success, -1 for an unknown handle, -2 for any other error
+     *         (logged on the Go side)
+     */
+    public static native int awgSetEndpoint(int handle, String publicKeyHex, String endpoint);
+
     public static native String awgVersion();
 }

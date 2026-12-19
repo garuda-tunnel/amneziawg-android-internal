@@ -25,6 +25,8 @@ import (
 	"github.com/amnezia-vpn/amneziawg-go/v3/ipc"
 	"github.com/amnezia-vpn/amneziawg-go/v3/tun"
 	"golang.org/x/sys/unix"
+
+	"github.com/amnezia-vpn/amneziawg-android/rotation"
 )
 
 type AndroidLogger struct {
@@ -204,6 +206,20 @@ func awgGetConfig(tunnelHandle int32) *C.char {
 		return nil
 	}
 	return C.CString(settings)
+}
+
+//export awgSetEndpoint
+func awgSetEndpoint(tunnelHandle int32, publicKeyHex string, endpoint string) int32 {
+	handle, ok := tunnelHandles[tunnelHandle]
+	if !ok {
+		return -1
+	}
+	err := rotation.SetEndpoint(handle.device, publicKeyHex, endpoint)
+	if err != nil {
+		AndroidLogger{level: C.ANDROID_LOG_ERROR, tag: cstring("AmneziaWG/GoBackend")}.Printf("awgSetEndpoint: %v", err)
+		return -2
+	}
+	return 0
 }
 
 //export awgVersion

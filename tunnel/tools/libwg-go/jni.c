@@ -14,6 +14,7 @@ extern int awgGetSocketV4(int handle);
 extern int awgGetSocketV6(int handle);
 extern char *awgGetConfig(int handle);
 extern char *awgVersion();
+extern int awgSetEndpoint(int handle, struct go_string public_key_hex, struct go_string endpoint);
 
 JNIEXPORT jint JNICALL Java_org_amnezia_awg_GoBackend_awgTurnOn(JNIEnv *env, jclass c, jstring ifname, jint tun_fd, jstring settings)
 {
@@ -67,5 +68,23 @@ JNIEXPORT jstring JNICALL Java_org_amnezia_awg_GoBackend_awgVersion(JNIEnv *env,
 		return NULL;
 	ret = (*env)->NewStringUTF(env, version);
 	free(version);
+	return ret;
+}
+
+JNIEXPORT jint JNICALL Java_org_amnezia_awg_GoBackend_awgSetEndpoint(JNIEnv *env, jclass c, jint handle, jstring public_key_hex, jstring endpoint)
+{
+	const char *public_key_hex_str = (*env)->GetStringUTFChars(env, public_key_hex, 0);
+	size_t public_key_hex_len = (*env)->GetStringUTFLength(env, public_key_hex);
+	const char *endpoint_str = (*env)->GetStringUTFChars(env, endpoint, 0);
+	size_t endpoint_len = (*env)->GetStringUTFLength(env, endpoint);
+	int ret = awgSetEndpoint(handle, (struct go_string){
+		.str = public_key_hex_str,
+		.n = public_key_hex_len
+	}, (struct go_string){
+		.str = endpoint_str,
+		.n = endpoint_len
+	});
+	(*env)->ReleaseStringUTFChars(env, public_key_hex, public_key_hex_str);
+	(*env)->ReleaseStringUTFChars(env, endpoint, endpoint_str);
 	return ret;
 }
