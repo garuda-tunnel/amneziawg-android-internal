@@ -15,12 +15,13 @@ public class GoBackend {
     public static native int awgTurnOn(String ifName, int tunFd, String settings);
 
     /**
-     * Points a configured peer at a new endpoint, keeping the peer's keys and
-     * session, and requests a handshake initiation with it. The request is
-     * subject to amneziawg-go's {@code RekeyTimeout} rate limit, so no packet
-     * may go out right away; the peer's retransmit timer covers the next
-     * attempt. If the initiation cannot be sent the endpoint stays applied and
-     * the error is only logged (see {@code rotation.SetEndpoint} in libwg-go).
+     * Applies a new endpoint to a configured peer, keeping the peer's keys and
+     * session, and requests a handshake initiation with the new address. The
+     * request is best-effort: amneziawg-go skips it under the
+     * {@code RekeyTimeout} rate limit, and neither a retry nor the delivery of
+     * any packet is guaranteed (see {@code rotation.SetEndpoint} in libwg-go).
+     * If the initiation cannot be sent, the endpoint stays applied and the
+     * error is returned as -2 (and logged on the Go side).
      *
      * @param handle      the tunnel handle returned by {@link #awgTurnOn}
      * @param publicKeyHex the peer's public key in hex

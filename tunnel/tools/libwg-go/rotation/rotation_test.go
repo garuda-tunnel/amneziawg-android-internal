@@ -21,8 +21,10 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -130,9 +132,14 @@ func uapiDeviceValue(t *testing.T, dev *device.Device, key string) (string, bool
 // gatedBind is a conn.Bind whose Send blocks while the gate is closed. It lets a
 // test cut one direction of a bindtest pair (what one device sends) without
 // touching what it receives, decryption or its TUN.
+//
+// A running device keeps sending on its own schedule (keepalives, handshake
+// retries), so the gate is toggled concurrently with Send: the state lives
+// behind a mutex and Send waits on the channel it read, outside the lock.
 type gatedBind struct {
 	conn.Bind
-	gate chan struct{} // closed = open; send blockGate()/openGate() to toggle
+	mu   sync.Mutex
+	gate chan struct{} // closed = open
 }
 
 func newGatedBind(inner conn.Bind) *gatedBind {
@@ -141,23 +148,64 @@ func newGatedBind(inner conn.Bind) *gatedBind {
 	return g
 }
 
-// block closes the gate: further sends block until open.
+// block closes the gate: sends that start afterwards block until open. A send
+// that already read the open gate proceeds.
 func (g *gatedBind) block() {
-	g.gate = make(chan struct{})
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	select {
+	case <-g.gate: // open
+		g.gate = make(chan struct{})
+	default:
+	}
 }
 
 // open lets blocked and future sends through. A no-op if already open.
 func (g *gatedBind) open() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
 	select {
-	case <-g.gate:
+	case <-g.gate: // already open
 	default:
 		close(g.gate)
 	}
 }
 
 func (g *gatedBind) Send(bufs [][]byte, ep conn.Endpoint) error {
-	<-g.gate
+	g.mu.Lock()
+	gate := g.gate
+	g.mu.Unlock()
+	<-gate
 	return g.Bind.Send(bufs, ep)
+}
+
+// TestGatedBindConcurrentToggle exercises the gate the way a running device
+// does: a goroutine sends continuously while the gate is closed and reopened.
+// The race detector fails it if the gate state is not synchronized.
+func TestGatedBindConcurrentToggle(t *testing.T) {
+	g := newGatedBind(bindtest.NewChannelBinds()[0])
+	const senders = 4
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	for range senders {
+		wg.Go(func() {
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				// The bind rejects the endpoint; only the gate's behaviour matters.
+				_ = g.Send([][]byte{{0}}, bindtest.ChannelEndpoint(0))
+			}
+		})
+	}
+	for range 200 {
+		g.block()
+		g.open()
+	}
+	close(stop)
+	wg.Wait()
 }
 
 // sendPing writes one ICMP echo from pair[from] to pair[from^1] into the TUN,
@@ -300,16 +348,16 @@ func TestSetEndpointKeepsRoamingDisabled(t *testing.T) {
 	// awgTurnOn calls this after IpcSet, while the peer already has an endpoint.
 	dev0.DisableSomeRoamingForBrokenMobileSemantics()
 	ping(t, pair, 0)
+	// Wait out RekeyTimeout so the initiation is really attempted below.
+	time.Sleep(5*time.Second + time.Second)
 
 	// bindtest routes by port only: 1 and 2 are the two devices' addresses and
-	// 3 and 4 are what received packets report, so any other port reaches
-	// nothing. The endpoint is recorded on the peer regardless; the initiation
-	// to it is either rate-limited (nil) or rejected by the bind (an error that
-	// is not ErrUnknownPeer and does not roll the endpoint back). Either way is
-	// fine here: the subject is what happens to the endpoint afterwards.
+	// 3 and 4 are what received packets report, so port 9 reaches nothing and
+	// the bind rejects the initiation with os.ErrInvalid. That error is
+	// reported, and the endpoint stays applied: the update is not rolled back.
 	unreachable := "127.0.0.1:9"
-	if err := rotation.SetEndpoint(dev0, pk1, unreachable); err != nil && errors.Is(err, rotation.ErrUnknownPeer) {
-		t.Fatalf("SetEndpoint: %v", err)
+	if err := rotation.SetEndpoint(dev0, pk1, unreachable); !errors.Is(err, os.ErrInvalid) {
+		t.Fatalf("SetEndpoint returned %v, want os.ErrInvalid from the bind", err)
 	}
 	if got := uapiValue(t, dev0, pk1, "endpoint"); got != unreachable {
 		t.Fatalf("endpoint after SetEndpoint is %q, want %q", got, unreachable)

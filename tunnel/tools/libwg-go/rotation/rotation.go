@@ -39,17 +39,18 @@ var ErrUnknownPeer = errors.New("no such peer")
 // would start a new key or peer section.
 var ErrInvalidArgument = errors.New("public key or endpoint contains a line break")
 
-// SetEndpoint points the peer with public key publicKeyHex at endpoint, which
-// must be a resolved IP:port (amneziawg-go does not resolve names), and
-// requests a handshake initiation with it, keeping the peer's keys and session
-// so that traffic queued meanwhile is not dropped.
+// SetEndpoint applies endpoint to the peer with public key publicKeyHex,
+// keeping the peer's keys and session so that traffic queued meanwhile is not
+// dropped, and requests a handshake initiation with the new address.
 //
-// The initiation is subject to amneziawg-go's rate limit: SendHandshakeInitiation
-// sends nothing if the peer's previous initiation is younger than RekeyTimeout,
-// and the peer's retransmit timer does the next attempt. If the initiation
-// cannot be sent, its error is returned but the endpoint stays applied. An
-// unknown peer fails with ErrUnknownPeer and changes nothing: the UAPI update
-// carries update_only=true, so IpcSet cannot create it.
+// endpoint must be a resolved IP:port; amneziawg-go does not resolve names.
+//
+// The initiation is best-effort: SendHandshakeInitiation sends nothing if the
+// peer's previous initiation is younger than RekeyTimeout, and neither a retry
+// nor the delivery of any packet is guaranteed. If the initiation cannot be
+// sent, its error is returned; the endpoint update stays applied. An unknown
+// peer fails with ErrUnknownPeer and changes nothing: the UAPI update carries
+// update_only=true, so IpcSet cannot create it.
 func SetEndpoint(dev *device.Device, publicKeyHex string, endpoint string) error {
 	if strings.ContainsAny(publicKeyHex, "\r\n") || strings.ContainsAny(endpoint, "\r\n") {
 		return ErrInvalidArgument
