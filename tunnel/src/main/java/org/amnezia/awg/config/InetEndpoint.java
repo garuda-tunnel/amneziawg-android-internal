@@ -92,8 +92,10 @@ public final class InetEndpoint {
     }
 
     /**
-     * Returns whether the host is a numeric IP address, i.e. needs no DNS lookup and has nothing
-     * to re-resolve. Endpoint rotation skips such endpoints.
+     * Returns whether the host parsed as a numeric IP address when this endpoint was created,
+     * i.e. needs no DNS lookup and has nothing to re-resolve. Endpoint rotation skips such
+     * endpoints. A bracketed IPv6 literal currently reports {@code false}: upstream URI parsing
+     * keeps the brackets, so it is treated as a host name.
      */
     public boolean isResolved() {
         return isResolved;
@@ -104,18 +106,22 @@ public final class InetEndpoint {
      * resolver's order (the first one is tried first), at most {@code max} addresses. IPv6
      * addresses are dropped. A numeric IPv4 host is returned as is, without calling the
      * resolver; any other host, IPv6 literals included, goes through the resolver. An empty list
-     * means the host currently has no IPv4 address.
+     * means the host currently has no IPv4 address: the resolver answered {@code null}, an empty
+     * array or IPv6 addresses only, or {@code max} is not positive, in which case nothing is
+     * parsed or resolved at all.
      * <p>
      * Because the resolver may perform network I/O, this method must not be called from the main
      * thread.
      *
      * @param resolver resolves a host name to all of its addresses
-     * @param max      maximum number of addresses to return
+     * @param max      maximum number of addresses to return; not positive returns an empty list
      * @return the IPv4 addresses to try, possibly empty
      * @throws UnknownHostException if the resolver fails
      */
     public List<Inet4Address> resolveAllIpv4(final Resolver resolver, final int max) throws UnknownHostException {
         final List<Inet4Address> result = new ArrayList<>();
+        if (max <= 0)
+            return result;
         if (isResolved) {
             final InetAddress address;
             try {
@@ -128,7 +134,10 @@ public final class InetEndpoint {
                 result.add((Inet4Address) address);
             return result;
         }
-        for (final InetAddress address : resolver.resolve(host)) {
+        final InetAddress[] answers = resolver.resolve(host);
+        if (answers == null)
+            return result;
+        for (final InetAddress address : answers) {
             if (result.size() >= max)
                 break;
             if (address instanceof Inet4Address && !result.contains(address))

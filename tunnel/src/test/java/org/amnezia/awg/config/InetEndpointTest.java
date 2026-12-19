@@ -92,6 +92,26 @@ public class InetEndpointTest {
     }
 
     @Test
+    public void resolver_null_answer_returns_empty() throws Exception {
+        // A null array is "no candidates", not a programming error to crash the rotation monitor on.
+        final InetEndpoint endpoint = InetEndpoint.parse("vpn.example.com:51820");
+        assertEquals(List.of(), endpoint.resolveAllIpv4(host -> null, 16));
+    }
+
+    @Test
+    public void resolver_empty_answer_returns_empty() throws Exception {
+        final InetEndpoint endpoint = InetEndpoint.parse("vpn.example.com:51820");
+        assertEquals(List.of(), endpoint.resolveAllIpv4(host -> new InetAddress[0], 16));
+    }
+
+    @Test
+    public void max_zero_returns_empty_without_resolving() throws Exception {
+        // A non-positive cap means the caller wants nothing; neither parsing nor a lookup may run.
+        assertEquals(List.of(), InetEndpoint.parse("192.0.2.10:51820").resolveAllIpv4(FORBIDDEN_RESOLVER, 0));
+        assertEquals(List.of(), InetEndpoint.parse("vpn.example.com:51820").resolveAllIpv4(FORBIDDEN_RESOLVER, -1));
+    }
+
+    @Test
     public void resolver_failure_propagates() throws Exception {
         // The caller distinguishes "no answer" (keep the current endpoint and retry later)
         // from "no usable address", so the failure must not be swallowed into an empty list.
