@@ -1,110 +1,140 @@
-# Ротация endpoint'а по A-записям (Android)
+# Endpoint rotation across A records (Android)
 
-Статус: design, ожидает одобрения. Форк: `garuda-tunnel/amneziawg-android-internal` (upstream `amnezia-vpn/amneziawg-android`, база `ff15093b`).
+Status: design, pending approval. Base: upstream `amnezia-vpn/amneziawg-android` at `ff15093b`, amneziawg-go pinned at `v3.1.20260814` (`tunnel/tools/libwg-go/go.mod`).
 
-## Зачем
+## Why
 
-Сервер доступен по нескольким публичным IPv4 (все A-записи одного hostname'а, за ними DNAT на один и тот же WG-сервер). Отдельный IP может перестать проходить у конкретного клиента (блокировка у провайдера, DPI режет поток после handshake, умер аплинк). Штатный клиент берёт первую IPv4-запись при поднятии туннеля и больше никогда её не меняет — туннель «включён», трафика нет. Нужно, чтобы клиент сам заметил, что входящий трафик пропал, и перешёл на следующий IP — без участия пользователя.
+A server is reachable on several public IPv4 addresses (all A records of one hostname, DNAT'ed to the same WireGuard server). A single address can stop working for a particular client: ISP block, DPI cutting the flow after the handshake, a dead uplink. The stock client resolves the first IPv4 once at tunnel UP and never changes it, so the tunnel shows "connected" while no traffic flows. The client should notice that inbound traffic stopped and move to the next address on its own.
 
-## Цели
+## Goals
 
-- Переключатель «Ротация endpoint'а» на конкретном туннеле; пользователь включает сам.
-- При включённой ротации клиент получает **все** A-записи hostname'а из `Endpoint` и, если входящий трафик пропал, переходит на следующий IP **на лету**, не пересоздавая VPN-интерфейс (TCP-сессии внутри туннеля переживают переключение).
-- Если все IP мёртвы — молча крутить по кругу с backoff; туннель для пользователя остаётся «включён».
+- A per-tunnel "Endpoint rotation" switch, turned on by the user.
+- With rotation on, the client resolves **all** IPv4 addresses of the `Endpoint` hostname (CNAME chains included) and, when inbound traffic stops, switches the peer to the next address **in place**: no VPN interface teardown, so TCP sessions inside the tunnel survive.
+- When every address is dead, keep cycling silently with backoff; the tunnel stays "connected" in the UI.
 
-## Не цели
+## Non-goals
 
-- Windows / iOS / Linux. (Логика решения пишется так, чтобы её можно было повторить, но переиспользование не требуется.)
-- Ротация по AAAA (IPv6).
-- Настройки порогов в UI, уведомления, статистика по IP, запоминание «хороших» IP между запусками.
-- Изменения на сервере — только требования к нему (см. «Ограничения»).
+- Windows, iOS, Linux.
+- Rotation over AAAA (IPv6).
+- Threshold settings in the UI, notifications, per-address statistics, remembering good addresses across restarts.
+- Server-side changes (only requirements on the server, see Constraints).
 
-## Анти-цели (провал, даже если «работает»)
+## Anti-goals (failure even if it "works")
 
-- Пользователь видит что-то сложнее одного переключателя.
-- Конфиг **без** флага сериализуется не байт-в-байт как раньше, или поведение туннеля без флага меняется.
-- Утечка трафика мимо туннеля во время ротации (интерфейс не опускается, kill-switch семантика сохраняется).
-- Флап VPN-интерфейса при каждой ротации.
+- The user sees anything more than one switch.
+- A config **without** the flag serializes differently or behaves differently than today.
+- Traffic leaking outside the tunnel during rotation.
+- A VPN interface flap on every rotation.
 
-## Ограничения и предпосылки
+## Constraints and prerequisites
 
-- **Сервер обязан слать keepalive** (`PersistentKeepalive` на peer'е клиента, ≤ 20 с). Без этого простаивающий туннель выглядит мёртвым и будет ротироваться впустую. Документируется рядом с переключателем (строка подсказки), клиент это не проверяет.
-- **DNAT на сервере:** при смене IP на лету у клиента остаётся тот же source-порт; если несколько публичных IP DNAT'ятся в один `server:port`, reply-tuple в conntrack совпадает и вставка новой записи может провалиться. Деплой должен DNAT'ить разные публичные IP на разные адреса сервера либо делать SNAT на ingress'е. Это требование к инфраструктуре, не к клиенту.
-- В конфиге по умолчанию приложение не исключено из собственного VPN (`GoBackend` вызывает `addDisallowedApplication` только для `ExcludedApplications`), поэтому DNS-запрос приложения при поднятом туннеле уходит в туннель — повторный resolve всегда идёт через underlying (не-VPN) сеть, независимо от того, исключил ли пользователь приложение.
-- Одновременно активен один туннель (`GoBackend.currentTunnel`).
-- **amneziawg-go не меняется.** Проверено на закреплённой версии `v3.1.20260814` (`tunnel/tools/libwg-go/go.mod`):
-  - `IpcSet` с `public_key` существующего peer'а находит его через `LookupPeer` и не пересоздаёт (`device/uapi.go:596-601`); `endpoint=` только подменяет `peer.endpoint.val` (`:653-661`) — ключи и сессия не сбрасываются;
-  - `disableRoaming` выставляется только для созданных peer'ов (`uapi.go:566`) и в `DisableSomeRoamingForBrokenMobileSemantics` (`device/mobilequirks.go`), поэтому после смены endpoint'а roaming остаётся выключен — клиент не перескакивает на source входящих пакетов;
-  - `(*Peer).SendHandshakeInitiation(isRetry bool)` экспортирован (`device/send.go:106`);
-  - `rx_bytes` растёт на handshake (`device/receive.go:425,456`) и transport (`:573`) после аутентификации;
-  - `IpcGet` / `IpcSetOperation` сериализованы `device.ipcMutex` (`uapi.go:52,235`) — параллельные вызовы из UI-статистики и монитора безопасны.
+- **Server-side keepalive is mandatory.** The server must send `PersistentKeepalive` to the client at an interval no longer than the client's own `PersistentKeepalive` for that peer (the client derives its thresholds from its own value). Without it an idle tunnel looks dead and rotates for nothing.
+- **Server-side DNAT.** An in-place switch keeps the client's source port. If several public addresses DNAT to one `server:port`, the conntrack reply tuple collides and the new entry may fail to insert. Deployments must DNAT each public address to a distinct server address, or SNAT at ingress. Infrastructure requirement, not a client task.
+- By default the app is not excluded from its own VPN (`GoBackend` calls `addDisallowedApplication` only for `ExcludedApplications`), so the app's DNS traffic goes into the tunnel while it is up. Re-resolution therefore always uses the underlying (non-VPN) network.
+- One tunnel is active at a time (`GoBackend.currentTunnel`).
+- **amneziawg-go is not modified.** Guarantees we rely on, verified in its source at the pinned version (pinned by a test, see Testing):
+  - `IpcSet` with an existing peer's `public_key` finds it via `LookupPeer` and does not recreate it (`device/uapi.go:596-601`); `endpoint=` only replaces `peer.endpoint.val` (`:653-661`), keys and session are kept.
+  - Roaming stays disabled after an endpoint change: `disableRoaming` is set by `DisableSomeRoamingForBrokenMobileSemantics` (`device/mobilequirks.go`, called from `awgTurnOn`) and only re-evaluated for newly created peers (`uapi.go:566`).
+  - `(*Peer).SendHandshakeInitiation(isRetry bool)` is exported (`device/send.go:106`).
+  - `rx_bytes` grows only for authenticated handshake (`device/receive.go:425,456`) and transport packets (`:573`); AmneziaWG junk packets and injected garbage do not move it.
+  - `IpcGet` and `IpcSetOperation` are serialized by `device.ipcMutex` (`uapi.go:52,235`), so UI statistics and the monitor can call concurrently.
+  - Default timers (`device/constants.go`): `RekeyTimeout` 5 s, `RekeyAfterTime` 120 s.
 
-## Определения
+## Definitions
 
-- **Входящий трафик** = рост `rx_bytes` peer'а из `awgGetConfig`. В amneziawg-go он растёт только на аутентифицированных пакетах (transport, включая keepalive, и handshake-сообщения: `device/receive.go`); junk-пакеты AWG и мусор от DPI его не двигают.
-- **Линк мёртв**, если выполнено любое:
-  1. `rx_bytes` не менялся ≥ **60 с** (3 пропущенных серверных keepalive по 20 с);
-  2. после хотя бы одного handshake: `last_handshake` старше **200 с**. Закрывает одностороннюю блокировку клиент→сервер: серверные handshake-initiation доходят до клиента и двигают `rx`, но handshake не завершается.
-- **Новый IP не взлетел**: после переключения `rx_bytes` не вырос за **15 с** (3 попытки initiation по 5 с).
+Let `K` be the peer's `PersistentKeepalive` (seconds). `RekeyTimeout` and `RekeyAfterTime` are the `[Interface]` overrides if present, otherwise the amneziawg-go defaults above.
 
-Пороги — константы в коде, не настройки.
+- **Inbound traffic** = growth of the peer's `rx_bytes` (`Statistics.PeerStats.rxBytes`).
+- **Link is dead** when either holds:
+  1. `rx_bytes` unchanged for `3 × K`;
+  2. after at least one handshake: the latest handshake is older than `RekeyAfterTime + 3 × K`. This covers a one-way block (client to server): server handshake initiations still reach the client and move `rx_bytes`, but the handshake never completes. A healthy link re-handshakes every `RekeyAfterTime` because the client's own keepalives count as sends.
+- **New address did not come up**: after a switch, `rx_bytes` did not grow within `3 × RekeyTimeout` (three initiation attempts).
 
-## Поведение
+No threshold is a user setting. Fixed constants: poll period 1 s, backoff 5, 10, 20, 40, 60 s (cap), at most 16 addresses taken from one resolution (DNS answer size is external input).
+
+## Behaviour
 
 ```
-UP туннеля с ротацией:
-  ips = shuffle(все A-записи host)          # до establish(), обычный resolve
-  если A-записей нет → поведение как без ротации (fallback на текущий resolve)
-  i = 0; поднять туннель с endpoint = ips[0]
+UP of a tunnel with rotation:
+  ips = shuffle(first 16 IPv4 addresses of host)   # before establish(), ordinary resolver
+  no IPv4 address                       -> fail UP with DNS_RESOLUTION_FAILURE
+  i = 0; bring the tunnel up with endpoint = ips[0]
 
-каждую 1 с (StatusJob, не завершается при ротации):
-  если сейчас «пробный» IP и rx не вырос за 15 с → NEXT
-  если линк мёртв (правила 1/2)                → NEXT
+every 1 s:
+  current address on trial and no rx growth within 3 x RekeyTimeout  -> NEXT
+  link dead (rule 1 or 2)                                              -> NEXT
 
 NEXT:
   i++
-  если i == len(ips):
-     ips = shuffle(resolve через underlying-сеть); i = 0
-     если resolve не удался — оставить старый список
-     пауза backoff: 5 → 10 → 20 → 40 → 60 с (потолок), сброс при успехе
-  awgSetEndpoint(handle, ips[i]:port)  # IpcSet endpoint + SendHandshakeInitiation
-  пометить IP как «пробный», t0 = now
+  if i == len(ips):
+     resolve again via the underlying network; on success ips = shuffle(result), i = 0
+     on failure keep the previous list, i = 0          # agreed: keep cycling silently
+     sleep backoff (5 -> 60 s cap); reset backoff after an address comes up
+  set endpoint ips[i]:port, send handshake initiation, mark as trial
 ```
 
-- Голый IP в `Endpoint`: ротировать нечего — для этого peer'а поведение как без ротации.
-- Hostname с одной A-записью: «список» из одного элемента — клиент повторяет handshake на тот же IP с backoff и на каждом круге заново резолвит (полезно, если DNS сам ротирует единственную A-запись).
-- Несколько peer'ов: ротация независимо для каждого peer'а с hostname-endpoint'ом.
-- Смена сети (Wi-Fi ↔ LTE) отдельно не обрабатывается — правила выше сами уведут с IP, который в новой сети не работает.
-- **UI не меняется:** существующий `statusCallback.onStatusChanged(true)` при первом handshake сохраняется как есть (включая то, какой peer его вызывает); во время ротации и при мёртвом списке туннель показывается подключённым («молча крутить»). Новых статусов и callback'ов нет.
-- Монитор работает всё время жизни туннеля с ротацией, опрос раз в 1 с; для туннелей без ротации `StatusJob` ведёт себя как сейчас (завершается после первого handshake). Останавливается на DOWN вместе с туннелем.
+- Hostname with a single A record: a one-element list; the client retries the same address with backoff and re-resolves every round (useful when DNS itself rotates a single A record).
+- Multiple peers: each peer with a hostname endpoint rotates independently.
+- Network change (Wi-Fi to LTE) needs no special handling; the rules move off an address that does not work on the new network.
+- **UI unchanged:** the existing `statusCallback.onStatusChanged(true)` on first handshake stays as is. During rotation and with an all-dead list the tunnel shows connected. No new states or callbacks.
+- The monitor runs for the whole lifetime of a rotating tunnel and stops on DOWN. Tunnels without rotation keep today's `StatusJob` behaviour.
+- Logging via `android.util.Log` with the backend tag: INFO per switch (peer public key, old and new address, reason), WARN when a full round failed; nothing per poll.
 
-## Хранение флага
+## Validation (fail fast)
 
-- Ключ в `[Interface]`: `EndpointRotation = on`, по образцу Android-специфичных `ExcludedApplications`/`IncludedApplications` (`Interface.java`). Парсинг bool — как у `RandomTrailers` (`on/1/true/t/yes`).
-- Пишется в `toAwgQuickString()` **только когда включён**; в `toAwgUserspaceString()` (UAPI) **не** передаётся.
-- Участвует в `equals`/`hashCode` `Interface`, как все остальные поля. Следствие: переключение флага на работающем туннеле перезапускает его — так же, как любая другая правка в редакторе (`TunnelManager.setTunnelConfig` → `setState` с новым `Config`).
-- Принятое следствие: экспортированный конфиг с флагом не импортируется в stock amneziawg-android (`UNKNOWN_ATTRIBUTE`). Конфиги без флага не меняются.
+Config validation in `Config`/`Peer` builders, reported as `BadConfigException` so the editor and importer show it like any other config error:
 
-## Подходы (рассмотрены, выбран A)
+- Rotation on and a peer with `Endpoint` has no `PersistentKeepalive` (or 0): `Section.PEER`, `Location.PERSISTENT_KEEPALIVE`, `Reason.MISSING_ATTRIBUTE`.
+- Rotation on and a peer's `Endpoint` is a literal IP: `Section.PEER`, `Location.ENDPOINT`, `Reason.INVALID_VALUE`. (Nothing to rotate; silently ignoring the switch would hide a misconfiguration.)
 
-- **A. Смена endpoint'а на лету, логика в Java, в Go — минимальный рычаг.** *Выбран.* `GoBackend` держит монитор и решение; в `tunnel/tools/libwg-go/api-android.go` добавляется экспорт `awgSetEndpoint(handle, publicKey, endpoint)` (IpcSet `public_key=…\nendpoint=…` + `peer.SendHandshakeInitiation(false)`). Resolve через штатный Android API на underlying-сети. Нет флапа интерфейса, TCP-сессии переживают ротацию, минимум Go-кода.
-- **B. Всё в Go** (goroutine в libwg-go мониторит, резолвит, переключает). Отклонён: resolve из Go на Android хрупкий (нет `/etc/resolv.conf`, обход VPN требует пробрасывать сеть из Java) — больше кода и риска; выигрыш только при будущем переиспользовании на Windows.
-- **C. Переподключение туннеля** (`setState DOWN/UP` на следующий IP). Отклонён: флап VPN-интерфейса и разрыв TCP на каждой ротации — при «молча крутить» каждые ~60 с это шумно; плюс обход 2-минутного кэша `InetEndpoint.getResolved()`.
-- Ранее отброшены: DNS-only с healthcheck'ом (не видит блокировки у конкретного клиента, Android сам не переподключается), локальный UDP-relay (второе приложение), sing-box/Amnezia Box (замена клиента).
+## Storing the flag
 
-## Решено в обсуждении
+- `[Interface]` key `EndpointRotation = on`, next to the Android-specific `ExcludedApplications`/`IncludedApplications`. Accepted values follow the existing boolean parsing (`on/1/true/t/yes`, see `Interface.toUapiBool`).
+- Held as a `boolean` in `Interface` (deliberate deviation: `RandomTrailers`/`DisableCookies` keep the raw string in `Optional<String>`; a UI switch has no raw text to round-trip).
+- Written by `toAwgQuickString()` **only when on**; never passed to UAPI (`toAwgUserspaceString()`).
+- Part of `Interface.equals`/`hashCode` like every other field, so toggling it on a running tunnel restarts the tunnel, same as any other edit (`TunnelManager.setTunnelConfig` -> `setState` with the new `Config`).
+- Accepted consequence: an exported config with the flag fails to import into stock amneziawg-android (`UNKNOWN_ATTRIBUTE`). Configs without the flag are unchanged.
 
-Только Android; форк amneziawg-android; переключатель на туннеле, включает пользователь; критерий — отсутствие входящего трафика при обязательных серверных keepalive; при исчерпании списка — молча по кругу; вариант A.
+## Architecture
 
-## Решения автора дизайна (можно оспорить)
+| Unit | Responsibility |
+|---|---|
+| `tunnel/tools/libwg-go/` new Go package (e.g. `rotation`) | `SetEndpoint(device, publicKey, endpoint)`: `IpcSet` of the peer's endpoint plus `SendHandshakeInitiation`. Plain Go, no cgo, so it is testable on the host. |
+| `api-android.go` | Thin `//export awgSetEndpoint(handle, publicKeyHex, endpoint) int32` delegating to the package; negative return on error, like the other exports. |
+| `org.amnezia.awg.backend` policy class | Pure decision logic: state + (stats sample, now) -> action (wait / switch to address / re-resolve). No Android or JNI dependencies; time passed in. |
+| `org.amnezia.awg.backend` driver class | Owns the monitor thread: samples `getStatistics()`, feeds the policy, performs resolve and `awgSetEndpoint`. `GoBackend` only starts it after UP and stops it on DOWN. |
+| `InetEndpoint` | Gains resolution of all IPv4 addresses (existing single-address `getResolved()` unchanged); the underlying `Network` is passed in for re-resolution. Resolution stays in one class. |
+| `Interface` / `Peer` / `Config` builders | Flag parsing, serialization, validation above. |
+| `InterfaceProxy` + `tunnel_editor_fragment.xml` + `tunnel_detail_fragment.xml` | Switch in the interface section with a one-line hint about the server keepalive requirement; shown in details when on. |
+| `ErrorMessages.kt` | Messages for the new `Location` entry. |
 
-Пороги 60 / 200 / 15 с и backoff 5→60 с; второе правило (возраст handshake); перемешивание списка; хранение флага ключом `EndpointRotation` в `[Interface]`; fallback на текущее поведение при отсутствии A-записей и для голого IP; ротация per-peer; только IPv4; UI-статус не меняется; флаг в `equals`/`hashCode` (переключение перезапускает туннель); постоянный опрос раз в 1 с только для туннелей с ротацией.
+Reused rather than re-implemented: `Statistics`/`getStatistics()` for `awgGetConfig` parsing, `BadConfigException` reasons, `BackendException.Reason.DNS_RESOLUTION_FAILURE`, the existing truthy-value set.
 
-## Оставлено исполнителю
+## Approaches (considered, A chosen)
 
-- Монитор — продление `StatusJob` или отдельный поток.
-- Как получить underlying-сеть (например `ConnectivityManager` + `NET_CAPABILITY_NOT_VPN` / `Network.getAllByName`).
-- Как подставить выбранный IP при старте (собрать UAPI-строку с ним или вызвать `awgSetEndpoint` сразу после `awgTurnOn`).
-- Виджет переключателя и его место в редакторе туннеля, строка-подсказка про серверный keepalive; отображение в `tunnel_detail_fragment`.
-- Логика решения — отдельный чистый класс (состояние + события + время → действие) с JUnit-тестами на фейковых часах в `tunnel/src/test`; парсинг/сериализация флага — тесты в `ConfigTest`.
-- Ручная проверка: сервер с ≥2 IP, блокировка одного через iptables на стороне клиента/сервера, проверка переключения, кругового backoff'а и того, что конфиг без флага не изменился.
+- **A. In-place endpoint switch, logic in Java, minimal Go lever.** Chosen. No interface flap, TCP survives, smallest Go change, resolution through the standard Android API on the underlying network.
+- **B. Everything in Go** (goroutine monitors, resolves, switches). Rejected: resolving from Go on Android is fragile (no `/etc/resolv.conf`; bypassing the VPN needs the network handed over from Java). Only pays off if the logic is reused on Windows.
+- **C. Reconnect the tunnel** (`setState` DOWN/UP on the next address). Rejected: interface flap and broken TCP on every rotation, noisy with silent cycling every few `K`; also has to bypass the ~2 min cache in `InetEndpoint.getResolved()`.
+- Dropped earlier: DNS-only health checking (cannot see per-client blocks, Android never reconnects by itself), a local UDP relay (second app), sing-box/Amnezia Box (client replacement).
+
+## Decided in discussion
+
+Android only; fork of amneziawg-android; per-tunnel switch turned on by the user; criterion is absence of inbound traffic with mandatory server keepalive; thresholds derived from the peer's `PersistentKeepalive` (`3 × K`), missing keepalive is a config error; silent cycling when all addresses are dead; approach A.
+
+## Design author's calls (open to challenge)
+
+Handshake-age rule and its threshold `RekeyAfterTime + 3 × K`; trial window `3 × RekeyTimeout`; backoff 5 -> 60 s; poll 1 s; cap of 16 addresses; shuffling; `EndpointRotation` key in `[Interface]` held as `boolean`; literal-IP endpoint with rotation on is a config error; no IPv4 address at UP fails the UP; per-peer rotation; IPv4 only; UI state unchanged.
+
+## Testing
+
+- Policy class: JUnit in `tunnel/src/test`, fake time, table of scenarios (healthy keepalive flow, dead after `3 × K`, one-way block via handshake age, trial failure, full round -> re-resolve + backoff, backoff reset, single-address list).
+- Config: `ConfigTest` cases for parse/serialize round-trip with and without the flag (without: byte-identical to today), and both validation errors.
+- Go package: host test with `conn/bindtest` + `tun/tuntest` from amneziawg-go (two devices): after handshake, `SetEndpoint` to a new endpoint keeps the session (traffic flows without a new handshake) and roaming stays disabled. This pins the amneziawg-go guarantees listed in Constraints.
+- Manual: server with two or more addresses, block one with iptables, check the switch, the full-round backoff, and that a config without the flag is unchanged.
+
+## Left to the builder
+
+- How to obtain the underlying network (e.g. `ConnectivityManager` with `NET_CAPABILITY_NOT_VPN`, `Network.getAllByName`).
+- How to apply the chosen address at UP (build the UAPI string with it, or `awgSetEndpoint` right after `awgTurnOn`).
+- Class and package names, widget type and placement.
+- A short "Endpoint rotation" section in the README with the server requirements.
