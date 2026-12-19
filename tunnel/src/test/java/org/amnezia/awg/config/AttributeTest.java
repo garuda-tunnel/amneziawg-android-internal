@@ -35,8 +35,14 @@ public class AttributeTest {
 
     @Test
     public void whitespace_inside_range_rejected() {
-        // Go splits on "-" without trimming; only the whole value is trimmed by Peer.
+        // Go splits on "-" without trimming; Peer trims the whole value before storing it.
         assertRejected("15 - 25");
+    }
+
+    @Test
+    public void surrounding_whitespace_rejected() {
+        // Go's ParseUint does not trim either; the caller (Peer) does.
+        assertRejected(" 25 ");
     }
 
     @Test

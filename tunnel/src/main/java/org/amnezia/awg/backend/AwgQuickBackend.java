@@ -223,6 +223,10 @@ public final class AwgQuickBackend implements Backend {
 
         if (state == State.TOGGLE)
             state = originalState == State.UP ? State.DOWN : State.UP;
+        // Endpoint rotation needs the Go backend; awg-quick would reject the unknown config line.
+        // Checked before any teardown so a rejected UP cannot stop other running tunnels.
+        if (state == State.UP && config != null && config.getInterface().isEndpointRotation())
+            throw new BackendException(Reason.ENDPOINT_ROTATION_UNSUPPORTED);
         if ((state == State.UP && originalState == State.UP && originalConfig != null && originalConfig == config) ||
                 (state == State.DOWN && originalState == State.DOWN))
             return originalState;
@@ -273,10 +277,6 @@ public final class AwgQuickBackend implements Backend {
         Log.i(TAG, "Bringing tunnel " + tunnel.getName() + ' ' + state);
 
         Objects.requireNonNull(config, "Trying to set state up with a null config");
-
-        // Endpoint rotation needs the Go backend; awg-quick would reject the unknown config line.
-        if (state == State.UP && config.getInterface().isEndpointRotation())
-            throw new BackendException(Reason.ENDPOINT_ROTATION_UNSUPPORTED);
 
         final File tempFile = new File(localTemporaryDir, tunnel.getName() + ".conf");
         try (final FileOutputStream stream = new FileOutputStream(tempFile, false)) {

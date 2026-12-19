@@ -51,15 +51,15 @@ public final class Attribute {
      * (e.g. {@code "25"}) or an inclusive range (e.g. {@code "15-25"}). Mirrors the Go backend's
      * {@code UintRange.FromString} ({@code strconv.ParseUint(part, 10, 32)} on each part): each
      * part must be non-empty ASCII decimal digits in {@code 0..4294967295}, with no sign and no
-     * inner whitespace.
+     * whitespace anywhere (the value is not trimmed; callers such as {@code Peer} trim it first).
      *
-     * @param value the value to parse; the whole value is trimmed, its parts are not
+     * @param value the value to parse, already trimmed
      * @return the upper bound, i.e. the single value or the range's upper limit
      * @throws NumberFormatException if {@code value} is neither form, a part is not a uint32
      *                               decimal, or the range's upper limit is below its lower bound
      */
     public static long parseUintRangeUpperBound(final String value) throws NumberFormatException {
-        final String[] parts = value.trim().split("-", -1);
+        final String[] parts = value.split("-", -1);
         if (parts.length > 2)
             throw new NumberFormatException("Expected a value or a range, got '" + value + "'");
         final long lo = parseUint32(parts[0]);

@@ -157,16 +157,17 @@ public class EndpointRotationConfigTest {
         // toUapiBool shares its word list with the strict flag parser but must stay lenient:
         // anything not truthy is "0", and only the truthy words are "1".
         for (final String truthy : new String[]{"on", "1", "true", "t", "yes", " ON "})
-            assertEquals("truthy '" + truthy + "'", "random_trailers=1\n", uapiRandomTrailers(truthy));
+            assertEquals("truthy '" + truthy + "'", "1", uapiRandomTrailers(truthy));
         for (final String other : new String[]{"off", "0", "false", "no", "maybe", "2"})
-            assertEquals("non-truthy '" + other + "'", "random_trailers=0\n", uapiRandomTrailers(other));
+            assertEquals("non-truthy '" + other + "'", "0", uapiRandomTrailers(other));
     }
 
-    /** The {@code random_trailers} UAPI line produced for the given raw awg-quick value. */
+    /** The value of the {@code random_trailers=} UAPI line produced for the given raw awg-quick value. */
     private static String uapiRandomTrailers(final String value) throws BadConfigException, KeyFormatException {
         final String uapi = new Interface.Builder().setKeyPair(new KeyPair(Key.fromBase64(PRIVATE_KEY)))
                 .setRandomTrailers(value).build().toAwgUserspaceString();
-        return uapi.substring(uapi.indexOf("random_trailers="));
+        final int start = uapi.indexOf("random_trailers=") + "random_trailers=".length();
+        return uapi.substring(start, uapi.indexOf('\n', start));
     }
 
     private static void assertMissingKeepalive(final String text) {
