@@ -56,6 +56,7 @@ jobs:
       uses: actions/setup-go@v5
       with:
         go-version-file: tunnel/tools/libwg-go/go.mod
+        cache-dependency-path: tunnel/tools/libwg-go/go.sum
 
     - name: Test and vet
       run: |
