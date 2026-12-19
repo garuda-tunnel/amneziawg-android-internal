@@ -39,9 +39,10 @@ var ErrUnknownPeer = errors.New("no such peer")
 // would start a new key or peer section.
 var ErrInvalidArgument = errors.New("public key or endpoint contains a line break")
 
-// SetEndpoint applies endpoint to the peer with public key publicKeyHex,
-// keeping the peer's keys and session so that traffic queued meanwhile is not
-// dropped, and requests a handshake initiation with the new address.
+// SetEndpoint applies endpoint to the peer with public key publicKeyHex and
+// requests a handshake initiation with the new address. The peer's keys and
+// session are retained (this is the state the update preserves, not a
+// delivery guarantee for queued traffic).
 //
 // endpoint must be a resolved IP:port; amneziawg-go does not resolve names.
 //

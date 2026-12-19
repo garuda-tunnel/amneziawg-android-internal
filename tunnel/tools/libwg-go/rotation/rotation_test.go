@@ -180,31 +180,35 @@ func (g *gatedBind) Send(bufs [][]byte, ep conn.Endpoint) error {
 }
 
 // TestGatedBindConcurrentToggle exercises the gate the way a running device
-// does: a goroutine sends continuously while the gate is closed and reopened.
-// The race detector fails it if the gate state is not synchronized.
+// does: senders call Send while the gate is closed and reopened. Every sender
+// makes a fixed number of calls so the test cannot pass by never sending (a
+// fast toggler on a single processor would otherwise finish first). The race
+// detector fails it if the gate state is not synchronized.
 func TestGatedBindConcurrentToggle(t *testing.T) {
 	g := newGatedBind(bindtest.NewChannelBinds()[0])
-	const senders = 4
+	const senders, sends, toggles = 4, 200, 200
+	start := make(chan struct{})
 	var wg sync.WaitGroup
-	stop := make(chan struct{})
+	wg.Add(senders + 1)
 	for range senders {
-		wg.Go(func() {
-			for {
-				select {
-				case <-stop:
-					return
-				default:
-				}
+		go func() {
+			defer wg.Done()
+			<-start
+			for range sends {
 				// The bind rejects the endpoint; only the gate's behaviour matters.
 				_ = g.Send([][]byte{{0}}, bindtest.ChannelEndpoint(0))
 			}
-		})
+		}()
 	}
-	for range 200 {
-		g.block()
-		g.open()
-	}
-	close(stop)
+	go func() {
+		defer wg.Done()
+		<-start
+		for range toggles {
+			g.block()
+			g.open()
+		}
+	}()
+	close(start)
 	wg.Wait()
 }
 
