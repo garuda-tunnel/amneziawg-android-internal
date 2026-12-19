@@ -24,6 +24,7 @@ package rotation
 import (
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/amnezia-vpn/amneziawg-go/v3/device"
 )
@@ -33,14 +34,26 @@ import (
 // misrouted call from a malformed endpoint.
 var ErrUnknownPeer = errors.New("no such peer")
 
-// SetEndpoint points the peer with public key publicKeyHex at endpoint and
-// starts a handshake with it right away, keeping the peer's keys and session
-// so that traffic queued meanwhile is not dropped. A nil error means the
-// endpoint was applied and an initiation was sent (or one was sent too
-// recently to repeat, see SendHandshakeInitiation). An unknown peer fails
-// with ErrUnknownPeer and changes nothing: the UAPI update carries
-// update_only=true, so IpcSet cannot create it.
+// ErrInvalidArgument is returned when publicKeyHex or endpoint contains a line
+// break. Both are spliced into a line-oriented UAPI string, where a newline
+// would start a new key or peer section.
+var ErrInvalidArgument = errors.New("public key or endpoint contains a line break")
+
+// SetEndpoint points the peer with public key publicKeyHex at endpoint, which
+// must be a resolved IP:port (amneziawg-go does not resolve names), and
+// requests a handshake initiation with it, keeping the peer's keys and session
+// so that traffic queued meanwhile is not dropped.
+//
+// The initiation is subject to amneziawg-go's rate limit: SendHandshakeInitiation
+// sends nothing if the peer's previous initiation is younger than RekeyTimeout,
+// and the peer's retransmit timer does the next attempt. If the initiation
+// cannot be sent, its error is returned but the endpoint stays applied. An
+// unknown peer fails with ErrUnknownPeer and changes nothing: the UAPI update
+// carries update_only=true, so IpcSet cannot create it.
 func SetEndpoint(dev *device.Device, publicKeyHex string, endpoint string) error {
+	if strings.ContainsAny(publicKeyHex, "\r\n") || strings.ContainsAny(endpoint, "\r\n") {
+		return ErrInvalidArgument
+	}
 	var key device.NoisePublicKey
 	if err := key.FromHex(publicKeyHex); err != nil {
 		return fmt.Errorf("public key %q: %w", publicKeyHex, err)
@@ -51,7 +64,11 @@ func SetEndpoint(dev *device.Device, publicKeyHex string, endpoint string) error
 	if err := dev.IpcSet("public_key=" + publicKeyHex + "\nupdate_only=true\nendpoint=" + endpoint + "\n"); err != nil {
 		return fmt.Errorf("setting endpoint of peer %s to %q: %w", publicKeyHex, endpoint, err)
 	}
-	if err := dev.LookupPeer(key).SendHandshakeInitiation(false); err != nil {
+	peer := dev.LookupPeer(key)
+	if peer == nil {
+		return ErrUnknownPeer
+	}
+	if err := peer.SendHandshakeInitiation(false); err != nil {
 		return fmt.Errorf("sending handshake initiation to peer %s: %w", publicKeyHex, err)
 	}
 	return nil

@@ -26,6 +26,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/amnezia-vpn/amneziawg-go/v3/conn"
 	"github.com/amnezia-vpn/amneziawg-go/v3/conn/bindtest"
 	"github.com/amnezia-vpn/amneziawg-go/v3/device"
 	"github.com/amnezia-vpn/amneziawg-go/v3/tun/tuntest"
@@ -37,9 +38,10 @@ import (
 // testPair is a pair of devices that connect to each other: each has the other's
 // public key as its only peer, allowed IPs 1.0.0.1/32 and 1.0.0.2/32.
 type testPair [2]struct {
-	tun *tuntest.ChannelTUN
-	dev *device.Device
-	ip  netip.Addr
+	tun  *tuntest.ChannelTUN
+	dev  *device.Device
+	gate *gatedBind // pair[from].gate lets a test cut what device `from` sends
+	ip   netip.Addr
 }
 
 // genTestPair builds two devices over channel binds, brings them up and sets each
@@ -52,8 +54,9 @@ func genTestPair(t *testing.T) (pair testPair, pubKeys [2]string) {
 	for i := range pair {
 		p := &pair[i]
 		p.tun = tuntest.NewChannelTUN()
+		p.gate = newGatedBind(binds[i])
 		p.ip = netip.AddrFrom4([4]byte{1, 0, 0, byte(i + 1)})
-		p.dev = device.NewDevice(p.tun.TUN(), binds[i], device.NewLogger(device.LogLevelError, fmt.Sprintf("dev%d: ", i)))
+		p.dev = device.NewDevice(p.tun.TUN(), p.gate, device.NewLogger(device.LogLevelError, fmt.Sprintf("dev%d: ", i)))
 		t.Cleanup(p.dev.Close)
 		cfg := "private_key=" + genPrivateKeyHex(t) + "\nlisten_port=0\nreplace_peers=true\n"
 		if err := p.dev.IpcSet(cfg); err != nil {
@@ -124,21 +127,71 @@ func uapiDeviceValue(t *testing.T, dev *device.Device, key string) (string, bool
 	return "", false
 }
 
-// ping sends one ICMP echo from pair[from] to pair[from^1] and waits for it to
-// arrive there. A ChannelTUN is a raw pipe, so the far end receives exactly
-// the packet the near end sent, with no reply generated.
-func ping(t *testing.T, pair testPair, from int) {
+// gatedBind is a conn.Bind whose Send blocks while the gate is closed. It lets a
+// test cut one direction of a bindtest pair (what one device sends) without
+// touching what it receives, decryption or its TUN.
+type gatedBind struct {
+	conn.Bind
+	gate chan struct{} // closed = open; send blockGate()/openGate() to toggle
+}
+
+func newGatedBind(inner conn.Bind) *gatedBind {
+	g := &gatedBind{Bind: inner, gate: make(chan struct{})}
+	close(g.gate)
+	return g
+}
+
+// block closes the gate: further sends block until open.
+func (g *gatedBind) block() {
+	g.gate = make(chan struct{})
+}
+
+// open lets blocked and future sends through. A no-op if already open.
+func (g *gatedBind) open() {
+	select {
+	case <-g.gate:
+	default:
+		close(g.gate)
+	}
+}
+
+func (g *gatedBind) Send(bufs [][]byte, ep conn.Endpoint) error {
+	<-g.gate
+	return g.Bind.Send(bufs, ep)
+}
+
+// sendPing writes one ICMP echo from pair[from] to pair[from^1] into the TUN,
+// failing if the device does not read it in time.
+func sendPing(t *testing.T, pair testPair, from int) {
+	t.Helper()
+	select {
+	case pair[from].tun.Outbound <- tuntest.Ping(pair[from^1].ip, pair[from].ip):
+	case <-time.After(5 * time.Second):
+		t.Fatalf("device %d did not read the ping from its TUN", from)
+	}
+}
+
+// recvPing waits for the ping sent by pair[from] to arrive at pair[from^1]'s TUN
+// and checks it is exactly that packet. A ChannelTUN is a raw pipe, so the far
+// end receives the bytes the near end sent, with no reply generated.
+func recvPing(t *testing.T, pair testPair, from int) {
 	t.Helper()
 	msg := tuntest.Ping(pair[from^1].ip, pair[from].ip)
-	pair[from].tun.Outbound <- msg
 	select {
 	case recv := <-pair[from^1].tun.Inbound:
 		if !bytes.Equal(recv, msg) {
 			t.Fatalf("ping %d -> %d did not transit correctly", from, from^1)
 		}
-	case <-time.After(6 * time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatalf("ping %d -> %d did not transit", from, from^1)
 	}
+}
+
+// ping sends one ICMP echo from pair[from] to pair[from^1] and waits for it.
+func ping(t *testing.T, pair testPair, from int) {
+	t.Helper()
+	sendPing(t, pair, from)
+	recvPing(t, pair, from)
 }
 
 // uapiValue returns the value of the last line "key=value" of the peer block
@@ -170,30 +223,33 @@ func uapiValue(t *testing.T, dev *device.Device, pubKeyHex, key string) string {
 // peerCount returns the number of peers listed by dev's IpcGet.
 func peerCount(t *testing.T, dev *device.Device) int {
 	t.Helper()
+	return strings.Count(mustIpcGet(t, dev), "public_key=")
+}
+
+func mustIpcGet(t *testing.T, dev *device.Device) string {
+	t.Helper()
 	config, err := dev.IpcGet()
 	if err != nil {
 		t.Fatalf("IpcGet: %v", err)
 	}
-	return strings.Count(config, "public_key=")
+	return config
 }
 
 // awaitHandshake blocks until the peer's last_handshake_time_sec is newer than
-// beforeSec or the deadline passes.
-func awaitHandshake(t *testing.T, dev *device.Device, pubKeyHex string, beforeSec int64) int64 {
+// beforeSec, failing if that has not happened by deadline.
+func awaitHandshake(t *testing.T, dev *device.Device, pubKeyHex string, beforeSec int64, deadline time.Time) {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		sec, err := strconv.ParseInt(uapiValue(t, dev, pubKeyHex, "last_handshake_time_sec"), 10, 64)
 		if err != nil {
 			t.Fatalf("parsing last_handshake_time_sec: %v", err)
 		}
 		if sec > beforeSec {
-			return sec
+			return
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	t.Fatalf("no new handshake with peer %s within 5s of SetEndpoint", pubKeyHex)
-	return 0
+	t.Fatalf("no new handshake with peer %s within %v of SetEndpoint", pubKeyHex, 5*time.Second)
 }
 
 func TestSetEndpointKeepsPeerAndSession(t *testing.T) {
@@ -212,8 +268,14 @@ func TestSetEndpointKeepsPeerAndSession(t *testing.T) {
 		t.Fatalf("parsing last_handshake_time_sec: %v", err)
 	}
 
+	// Cut what dev1 sends: no handshake response can reach dev0, so dev0
+	// cannot get a new session until the gate is opened again.
+	pair[1].gate.block()
+	defer pair[1].gate.open()
+
 	// The same endpoint: the change under test is the handshake, not the address.
 	sameEndpoint := uapiValue(t, dev0, pk1, "endpoint")
+	deadline := time.Now().Add(5 * time.Second)
 	if err := rotation.SetEndpoint(dev0, pk1, sameEndpoint); err != nil {
 		t.Fatalf("SetEndpoint: %v", err)
 	}
@@ -221,10 +283,15 @@ func TestSetEndpointKeepsPeerAndSession(t *testing.T) {
 	if got := dev0.LookupPeer(mustKey(t, pk1)); got != peerBefore {
 		t.Fatal("SetEndpoint recreated the peer: LookupPeer returned a different *Peer")
 	}
-	// Key material is kept, so this packet goes out encrypted with the current
-	// session without waiting for the handshake that SetEndpoint just started.
-	ping(t, pair, 0)
-	awaitHandshake(t, dev0, pk1, before)
+	// The packet must be delivered with the keypair of the first handshake: the
+	// response to the initiation just sent is blocked, so if SetEndpoint had
+	// dropped the session this ping would only be staged, never delivered.
+	sendPing(t, pair, 0)
+	recvPing(t, pair, 0)
+
+	// Release the response: the handshake SetEndpoint started completes.
+	pair[1].gate.open()
+	awaitHandshake(t, dev0, pk1, before, deadline)
 }
 
 func TestSetEndpointKeepsRoamingDisabled(t *testing.T) {
@@ -234,18 +301,46 @@ func TestSetEndpointKeepsRoamingDisabled(t *testing.T) {
 	dev0.DisableSomeRoamingForBrokenMobileSemantics()
 	ping(t, pair, 0)
 
-	// A bindtest endpoint is just a port; nothing listens on this one.
-	deadEndpoint := "127.0.0.1:1"
-	if err := rotation.SetEndpoint(dev0, pk1, deadEndpoint); err != nil {
+	// bindtest routes by port only: 1 and 2 are the two devices' addresses and
+	// 3 and 4 are what received packets report, so any other port reaches
+	// nothing. The endpoint is recorded on the peer regardless; the initiation
+	// to it is either rate-limited (nil) or rejected by the bind (an error that
+	// is not ErrUnknownPeer and does not roll the endpoint back). Either way is
+	// fine here: the subject is what happens to the endpoint afterwards.
+	unreachable := "127.0.0.1:9"
+	if err := rotation.SetEndpoint(dev0, pk1, unreachable); err != nil && errors.Is(err, rotation.ErrUnknownPeer) {
 		t.Fatalf("SetEndpoint: %v", err)
+	}
+	if got := uapiValue(t, dev0, pk1, "endpoint"); got != unreachable {
+		t.Fatalf("endpoint after SetEndpoint is %q, want %q", got, unreachable)
 	}
 
 	// dev1 still reaches dev0 (it has dev0's live address) and sends to it. The
-	// packet arrives with a source endpoint that differs from deadEndpoint; with
-	// roaming on, dev0 would adopt it and drop the configured endpoint.
+	// packet arrives with a source endpoint (127.0.0.1:3) that differs from the
+	// configured one; with roaming on, dev0 would adopt it.
 	ping(t, pair, 1)
-	if got := uapiValue(t, dev0, pk1, "endpoint"); got != deadEndpoint {
-		t.Fatalf("roaming re-enabled by SetEndpoint: endpoint is %q, want %q", got, deadEndpoint)
+	if got := uapiValue(t, dev0, pk1, "endpoint"); got != unreachable {
+		t.Fatalf("roaming re-enabled by SetEndpoint: endpoint is %q, want %q", got, unreachable)
+	}
+}
+
+func TestSetEndpointRejectsMultilineEndpoint(t *testing.T) {
+	pair, pubKeys := genTestPair(t)
+	dev0, pk1 := pair[0].dev, pubKeys[0]
+	before := mustIpcGet(t, dev0)
+	cases := []struct{ name, publicKeyHex, endpoint string }{
+		{"newline in endpoint", pk1, "127.0.0.1:9\nreplace_peers=true"},
+		{"CR in endpoint", pk1, "127.0.0.1:9\r"},
+		{"newline in public key", pk1[:64] + "\nendpoint=127.0.0.1:9", "127.0.0.1:9"},
+	}
+	for _, c := range cases {
+		err := rotation.SetEndpoint(dev0, c.publicKeyHex, c.endpoint)
+		if err == nil || errors.Is(err, rotation.ErrUnknownPeer) {
+			t.Errorf("%s: SetEndpoint returned %v, want a validation error", c.name, err)
+		}
+	}
+	if after := mustIpcGet(t, dev0); after != before {
+		t.Fatalf("IpcGet changed after rejected calls:\nbefore:\n%s\nafter:\n%s", before, after)
 	}
 }
 
