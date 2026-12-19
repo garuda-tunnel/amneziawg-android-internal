@@ -49,7 +49,8 @@ Let `K` be the peer's `PersistentKeepalive` (seconds). `RekeyTimeout` and `Rekey
 - **Link is dead** when either holds:
   1. `rx_bytes` unchanged for `3 × K`;
   2. after at least one handshake: the latest handshake is older than `RekeyAfterTime + 3 × K`. This covers a one-way block (client to server): server handshake initiations still reach the client and move `rx_bytes`, but the handshake never completes. A healthy link re-handshakes every `RekeyAfterTime` because the client's own keepalives count as sends.
-- **New address did not come up**: after a switch, `rx_bytes` did not grow within `3 × RekeyTimeout` (three initiation attempts).
+- **New address did not come up**: no handshake completed after the switch within `3 × RekeyTimeout` (three initiation attempts). A trial needs a completed handshake, not just `rx_bytes` growth: under a one-way block server initiations still move `rx_bytes`.
+- The handshake-age rule (2) measures from the later of the latest handshake and the start of the current address's trial, so a freshly switched address gets a full window.
 
 No threshold is a user setting. Fixed constants: poll period 1 s, backoff 5, 10, 20, 40, 60 s (cap), at most 16 addresses taken from one resolution (DNS answer size is external input).
 
@@ -62,7 +63,7 @@ UP of a tunnel with rotation:
   i = 0; bring the tunnel up with endpoint = ips[0]
 
 every 1 s:
-  current address on trial and no rx growth within 3 x RekeyTimeout  -> NEXT
+  current address on trial and no handshake since trial start within 3 x RekeyTimeout  -> NEXT
   link dead (rule 1 or 2)                                              -> NEXT
 
 NEXT:
