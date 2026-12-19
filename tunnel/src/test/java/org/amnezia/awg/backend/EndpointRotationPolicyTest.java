@@ -137,17 +137,6 @@ public class EndpointRotationPolicyTest {
     }
 
     @Test
-    public void handshake_age_is_ignored_before_any_handshake() {
-        final EndpointRotationPolicy policy = policy(true, A1, A2);
-        long rx = 0;
-        for (long t = POLL; t <= 600_000; t += POLL) {
-            if (t == 1_000 || (t - 1_000) % 25_000 == 0)
-                rx += 32;
-            assertEquals("at t=" + t, WAIT, policy.onSample(rx, 0, t));
-        }
-    }
-
-    @Test
     public void failed_trial_moves_on_after_trial_window() {
         final EndpointRotationPolicy policy = policy(true, A1, A2);
         for (long t = POLL; t < 15_000; t += POLL)
@@ -172,13 +161,56 @@ public class EndpointRotationPolicyTest {
     }
 
     @Test
-    public void trial_success_sample_with_stale_handshake_does_not_switch() {
-        final EndpointRotationPolicy policy = policy(true, A1, A2);
-        assertEquals(switchTo(A2), policy.onSample(0, 0, 15_000));
-        // rx grows (the trial succeeds) while the reported handshake is older than the maximum age:
-        // the handshake timestamp may lag the counter, so the link is judged on the next sample.
-        assertEquals(WAIT, policy.onSample(32, 1, 200_001));
-        assertEquals(A2, policy.current());
+    public void trial_succeeds_only_after_new_handshake() {
+        final long start = 100_000;
+        final long oldHandshake = 50_000;
+        final EndpointRotationPolicy policy = new EndpointRotationPolicy(TIMINGS, List.of(A1, A2), true, 0, start);
+        long rx = 0;
+        for (long t = start + POLL; t <= start + 60_000; t += POLL) {
+            if (t == start + 1_000 || (t - start - 1_000) % 25_000 == 0)
+                rx += 32;
+            // The handshake completes at start + 2 s; the address stays through and beyond the trial window.
+            assertEquals("at t=" + t, WAIT, policy.onSample(rx, t >= start + 2_000 ? start + 2_000 : oldHandshake, t));
+        }
+        assertEquals(A1, policy.current());
+    }
+
+    @Test
+    public void trial_fails_when_rx_grows_but_handshake_stays_old() {
+        final long start = 100_000;
+        final EndpointRotationPolicy policy = new EndpointRotationPolicy(TIMINGS, List.of(A1, A2), true, 0, start);
+        long rx = 0;
+        for (long t = start + POLL; t < start + 15_000; t += POLL)
+            assertEquals("at t=" + t, WAIT, policy.onSample(rx += 32, 50_000, t));
+        assertEquals(switchTo(A2), policy.onSample(rx += 32, 50_000, start + 15_000));
+        assertEquals(Reason.TRIAL, policy.lastReason());
+    }
+
+    @Test
+    public void one_way_block_does_not_cycle_fast() {
+        // Server initiations move rx every second, but no handshake ever completes (old one from before the trial).
+        final long start = 100_000;
+        final long oldHandshake = 50_000;
+        final EndpointRotationPolicy policy = new EndpointRotationPolicy(TIMINGS, List.of(A1, A2), true, 0, start);
+        long rx = 0;
+        final List<Long> nonWaitTimes = new ArrayList<>();
+        final List<Decision> nonWait = new ArrayList<>();
+        for (long t = start + POLL; t <= start + 76_000; t += POLL) {
+            Decision decision = policy.onSample(rx += 32, oldHandshake, t);
+            if (decision.kind() == Kind.RESOLVE) {
+                nonWaitTimes.add(t - start);
+                nonWait.add(decision);
+                decision = policy.onResolved(List.of(), t); // failed resolve keeps the list; always WAIT
+            }
+            if (decision.kind() != Kind.WAIT) {
+                nonWaitTimes.add(t - start);
+                nonWait.add(decision);
+            }
+        }
+        // Round 1: A2 at 15 s, RESOLVE at 30 s, backoff 5 s, A1 at 35 s; round 2: A2 at 50 s, RESOLVE at 65 s,
+        // backoff 10 s (not reset by rx growth), A1 at 75 s.
+        assertEquals(List.of(15_000L, 30_000L, 35_000L, 50_000L, 65_000L, 75_000L), nonWaitTimes);
+        assertEquals(List.of(switchTo(A2), RESOLVE, switchTo(A1), switchTo(A2), RESOLVE, switchTo(A1)), nonWait);
     }
 
     @Test

@@ -29,7 +29,9 @@ import androidx.annotation.Nullable;
  *       {@code K} (a deployment requirement), so three missed intervals mean the inbound path is dead.</li>
  *   <li>{@link Timings#handshakeMaxAgeMillis()} = {@code RekeyAfterTime + 3 * K}: a healthy link
  *       re-handshakes every {@code RekeyAfterTime}; three keepalive intervals of slack cover a skipped
- *       round. Catches a one-way block, where inbound server initiations still move {@code rx_bytes}.</li>
+ *       round. Catches a one-way block (client to server) that appeared after the address came up:
+ *       inbound server initiations still move {@code rx_bytes}, but no handshake completes. Measured
+ *       from the later of the latest handshake and the start of the current address's trial.</li>
  *   <li>{@link Timings#trialMillis()} = {@code 3 * RekeyTimeout}: after a switch the peer sends a
  *       handshake initiation, rate-limited by amneziawg-go to one per {@code RekeyTimeout}; three
  *       windows cover one skipped request and a retry.</li>
@@ -37,8 +39,10 @@ import androidx.annotation.Nullable;
  * <p>
  * State model: the policy is in exactly one of four phases.
  * <ol>
- *   <li><b>trial</b>: a new address was just applied; waiting for {@code rx_bytes} to grow. Growth
- *       ends the trial successfully and resets the backoff; {@code trialMillis} without growth moves on.</li>
+ *   <li><b>trial</b>: a new address was just applied; waiting for a handshake that completed after the
+ *       trial started ({@code latestHandshake > trialStart}). It ends the trial successfully and resets
+ *       the backoff; {@code trialMillis} without it moves on. {@code rx_bytes} growth alone does not end a
+ *       trial: under a one-way block the server's initiations still move it.</li>
  *   <li><b>established</b>: the address works; the two link-dead rules are evaluated.</li>
  *   <li><b>resolving</b>: the list is exhausted and the host is resolvable; waiting for
  *       {@link #onResolved}. Samples answer {@link Kind#WAIT}.</li>
@@ -110,7 +114,7 @@ public final class EndpointRotationPolicy {
      * Why the last non-{@link Kind#WAIT} decision was made, for logging.
      */
     public enum Reason {
-        /** The previous address did not bring {@code rx_bytes} up within the trial window. */
+        /** No handshake completed on the previous address within the trial window. */
         TRIAL,
         /** {@code rx_bytes} stayed unchanged for {@link Timings#deadRxMillis()}. */
         RX_SILENCE,
@@ -144,6 +148,7 @@ public final class EndpointRotationPolicy {
     private long lastRxChangeMillis;
 
     private boolean trialRunning;
+    /** Start of the current address's trial; kept after the trial ends (handshake-age baseline). */
     private long trialStartMillis;
 
     private boolean resolving;
@@ -195,7 +200,8 @@ public final class EndpointRotationPolicy {
      * Feeds one poll of the peer's counters.
      *
      * @param rxBytes                    the peer's {@code rx_bytes}; any change counts as inbound traffic
-     * @param latestHandshakeEpochMillis the latest handshake time, {@code 0} if there was none yet
+     * @param latestHandshakeEpochMillis the latest handshake time, {@code 0} if there was none yet; a value
+     *                                   later than the current trial's start completes that trial
      * @param nowMillis                  the current time, same clock as {@code latestHandshakeEpochMillis}
      * @return {@link Kind#SWITCH} with the address to apply, {@link Kind#RESOLVE}, or {@link Kind#WAIT}
      */
@@ -212,20 +218,20 @@ public final class EndpointRotationPolicy {
         if (rxBytes != lastRxBytes) {
             lastRxBytes = rxBytes;
             lastRxChangeMillis = nowMillis;
-            if (trialRunning) {
-                trialRunning = false;
-                backoffStep = 0;
-                // The handshake timestamp may lag rx_bytes by a moment; judge the link on the next sample.
-                return WAIT;
-            }
         }
 
-        if (trialRunning)
+        if (trialRunning) {
+            if (latestHandshakeEpochMillis > trialStartMillis) {
+                trialRunning = false;
+                backoffStep = 0;
+                return WAIT; // the sample that ends a trial is not also judged by the link-dead rules
+            }
             return nowMillis - trialStartMillis >= timings.trialMillis()
                     ? advance(Reason.TRIAL, rxBytes, nowMillis) : WAIT;
+        }
         if (nowMillis - lastRxChangeMillis >= timings.deadRxMillis())
             return advance(Reason.RX_SILENCE, rxBytes, nowMillis);
-        if (latestHandshakeEpochMillis > 0 && nowMillis - latestHandshakeEpochMillis >= timings.handshakeMaxAgeMillis())
+        if (nowMillis - Math.max(latestHandshakeEpochMillis, trialStartMillis) >= timings.handshakeMaxAgeMillis())
             return advance(Reason.HANDSHAKE_AGE, rxBytes, nowMillis);
         return WAIT;
     }
