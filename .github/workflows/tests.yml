@@ -40,3 +40,24 @@ jobs:
         name: unit-test-reports
         path: tunnel/build/reports/tests/
         if-no-files-found: ignore
+
+  go:
+    name: libwg-go tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: tunnel/tools/libwg-go
+
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v4
+
+    - name: Set up Go
+      uses: actions/setup-go@v5
+      with:
+        go-version-file: tunnel/tools/libwg-go/go.mod
+
+    - name: Test and vet
+      run: |
+        go test ./rotation/...
+        go vet ./rotation/...
