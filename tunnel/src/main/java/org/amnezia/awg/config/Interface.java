@@ -71,6 +71,7 @@ public final class Interface {
     private final Optional<String> maxHandshakeAttempts;
     private final Optional<String> randomTrailers;
     private final Optional<String> disableCookies;
+    private final boolean endpointRotation;
 
     private Interface(final Builder builder) {
         // Defensively copy to ensure immutability even if the Builder is reused.
@@ -107,6 +108,7 @@ public final class Interface {
         maxHandshakeAttempts = builder.maxHandshakeAttempts;
         randomTrailers = builder.randomTrailers;
         disableCookies = builder.disableCookies;
+        endpointRotation = builder.endpointRotation;
     }
 
     /**
@@ -220,6 +222,9 @@ public final class Interface {
                 case "disablecookies":
                     builder.parseDisableCookies(attribute.getValue());
                     break;
+                case "endpointrotation":
+                    builder.parseEndpointRotation(attribute.getValue());
+                    break;
                 default:
                     throw new BadConfigException(Section.INTERFACE, Location.TOP_LEVEL,
                             Reason.UNKNOWN_ATTRIBUTE, attribute.getKey());
@@ -265,7 +270,8 @@ public final class Interface {
                 && keepaliveTimeout.equals(other.keepaliveTimeout)
                 && maxHandshakeAttempts.equals(other.maxHandshakeAttempts)
                 && randomTrailers.equals(other.randomTrailers)
-                && disableCookies.equals(other.disableCookies);
+                && disableCookies.equals(other.disableCookies)
+                && endpointRotation == other.endpointRotation;
     }
 
     /**
@@ -570,6 +576,19 @@ public final class Interface {
         return disableCookies;
     }
 
+    /**
+     * Returns whether endpoint rotation is enabled for this interface. Rotation is an
+     * Android-only extension of this fork: the flag is stored in the awg-quick config
+     * ({@code EndpointRotation = on}) and is never passed to the AmneziaWG userspace API.
+     * When enabled, every peer with an {@code Endpoint} must have a non-zero
+     * {@code PersistentKeepalive} (validated by {@link Config.Builder#build()}).
+     *
+     * @return {@code true} if endpoint rotation is enabled
+     */
+    public boolean isEndpointRotation() {
+        return endpointRotation;
+    }
+
     @Override
     public int hashCode() {
         int hash = 1;
@@ -605,6 +624,7 @@ public final class Interface {
         hash = 31 * hash + maxHandshakeAttempts.hashCode();
         hash = 31 * hash + randomTrailers.hashCode();
         hash = 31 * hash + disableCookies.hashCode();
+        hash = 31 * hash + Boolean.hashCode(endpointRotation);
         return hash;
     }
 
@@ -642,6 +662,8 @@ public final class Interface {
             sb.append("ExcludedApplications = ").append(Attribute.join(excludedApplications)).append('\n');
         if (!includedApplications.isEmpty())
             sb.append("IncludedApplications = ").append(Attribute.join(includedApplications)).append('\n');
+        if (endpointRotation)
+            sb.append("EndpointRotation = on\n");
         listenPort.ifPresent(lp -> sb.append("ListenPort = ").append(lp).append('\n'));
         mtu.ifPresent(m -> sb.append("MTU = ").append(m).append('\n'));
         junkPacketCount.ifPresent(jc -> sb.append("Jc = ").append(jc).append('\n'));
@@ -799,6 +821,8 @@ public final class Interface {
         private Optional<String> randomTrailers = Optional.empty();
         // Defaults to not present.
         private Optional<String> disableCookies = Optional.empty();
+        // Defaults to disabled.
+        private boolean endpointRotation;
 
         public Builder addAddress(final InetNetwork address) {
             addresses.add(address);
@@ -1092,6 +1116,36 @@ public final class Interface {
             return setDisableCookies(disableCookies);
         }
 
+        /**
+         * Parses the {@code EndpointRotation} flag from an awg-quick value. Accepts the same
+         * truthy values as the other on/off attributes ({@code on/1/true/t/yes}) and their falsy
+         * counterparts ({@code off/0/false/f/no}), case-insensitive.
+         *
+         * @param endpointRotation the raw attribute value
+         * @return this builder
+         * @throws BadConfigException with {@code Reason.INVALID_VALUE} if the value is neither
+         *                             truthy nor falsy
+         */
+        public Builder parseEndpointRotation(final String endpointRotation) throws BadConfigException {
+            switch (endpointRotation.trim().toLowerCase(Locale.ROOT)) {
+                case "on":
+                case "1":
+                case "true":
+                case "t":
+                case "yes":
+                    return setEndpointRotation(true);
+                case "off":
+                case "0":
+                case "false":
+                case "f":
+                case "no":
+                    return setEndpointRotation(false);
+                default:
+                    throw new BadConfigException(Section.INTERFACE, Location.ENDPOINT_ROTATION,
+                            Reason.INVALID_VALUE, endpointRotation);
+            }
+        }
+
         public Builder parsePrivateKey(final String privateKey) throws BadConfigException {
             try {
                 return setKeyPair(new KeyPair(Key.fromBase64(privateKey)));
@@ -1332,6 +1386,11 @@ public final class Interface {
             } else {
                 this.disableCookies = Optional.of(disableCookies.trim());
             }
+            return this;
+        }
+
+        public Builder setEndpointRotation(final boolean endpointRotation) {
+            this.endpointRotation = endpointRotation;
             return this;
         }
     }

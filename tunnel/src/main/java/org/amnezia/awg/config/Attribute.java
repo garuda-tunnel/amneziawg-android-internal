@@ -46,6 +46,35 @@ public final class Attribute {
         return Optional.of(new Attribute(matcher.group(1), matcher.group(2)));
     }
 
+    /**
+     * Returns the upper bound of an unsigned integer given either as a single value
+     * (e.g. {@code "25"}) or an inclusive range (e.g. {@code "15-25"}).
+     *
+     * @param value the value to parse
+     * @return the upper bound, i.e. the single value or the range's upper limit
+     * @throws NumberFormatException if {@code value} is neither form, contains a negative
+     *                               number, or the range's upper limit is below its lower bound
+     */
+    public static long parseUintRangeUpperBound(final String value) throws NumberFormatException {
+        final String[] parts = value.trim().split("-", -1);
+        if (parts.length > 2)
+            throw new NumberFormatException("Expected a value or a range, got '" + value + "'");
+        final long lo = parseUint(parts[0]);
+        if (parts.length == 1)
+            return lo;
+        final long hi = parseUint(parts[1]);
+        if (hi < lo)
+            throw new NumberFormatException("Inverted range '" + value + "'");
+        return hi;
+    }
+
+    private static long parseUint(final String value) {
+        final long parsed = Long.parseLong(value.trim());
+        if (parsed < 0)
+            throw new NumberFormatException("Negative value '" + value + "'");
+        return parsed;
+    }
+
     public static String[] split(final CharSequence value) {
         return LIST_SEPARATOR.split(value);
     }

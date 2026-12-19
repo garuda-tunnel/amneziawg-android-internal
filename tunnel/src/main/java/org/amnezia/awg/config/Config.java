@@ -199,9 +199,37 @@ public final class Config {
             return this;
         }
 
-        public Config build() {
+        /**
+         * Builds the {@code Config}. Fails if no interface was set, or if endpoint rotation is
+         * enabled and a peer with an {@code Endpoint} has no usable {@code PersistentKeepalive}
+         * (absent, {@code off}, or an upper bound of 0): rotation detects a dead endpoint by the
+         * absence of inbound traffic, which is only a meaningful signal when the server sends
+         * keepalives.
+         *
+         * @return the built {@code Config}
+         * @throws BadConfigException with {@code Section.PEER}, {@code Location.PERSISTENT_KEEPALIVE},
+         *                            {@code Reason.MISSING_ATTRIBUTE} for such a peer, or
+         *                            {@code Reason.INVALID_NUMBER} for a malformed keepalive value
+         */
+        public Config build() throws BadConfigException {
             if (interfaze == null)
                 throw new IllegalArgumentException("An [Interface] section is required");
+            if (interfaze.isEndpointRotation()) {
+                for (final Peer peer : peers) {
+                    if (peer.getEndpoint().isEmpty())
+                        continue;
+                    final String keepalive = peer.getPersistentKeepalive().orElse(null);
+                    final long upperBound;
+                    try {
+                        upperBound = keepalive == null ? 0 : Attribute.parseUintRangeUpperBound(keepalive);
+                    } catch (final NumberFormatException e) {
+                        throw new BadConfigException(Section.PEER, Location.PERSISTENT_KEEPALIVE, keepalive, e);
+                    }
+                    if (upperBound == 0)
+                        throw new BadConfigException(Section.PEER, Location.PERSISTENT_KEEPALIVE,
+                                Reason.MISSING_ATTRIBUTE, keepalive);
+                }
+            }
             return new Config(this);
         }
 
