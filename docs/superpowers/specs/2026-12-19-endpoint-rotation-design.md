@@ -74,7 +74,8 @@ NEXT:
 ```
 
 - Hostname with a single A record: a one-element list; the client retries the same address with backoff and re-resolves every round (useful when DNS itself rotates a single A record).
-- Multiple peers: each peer with a hostname endpoint rotates independently.
+- Literal IPv4 `Endpoint`: valid, a one-element list that is never re-resolved; the client re-sends the handshake initiation to the same address with backoff.
+- Multiple peers: each peer with an endpoint rotates independently.
 - Network change (Wi-Fi to LTE) needs no special handling; the rules move off an address that does not work on the new network.
 - **UI unchanged:** the existing `statusCallback.onStatusChanged(true)` on first handshake stays as is. During rotation and with an all-dead list the tunnel shows connected. No new states or callbacks.
 - The monitor runs for the whole lifetime of a rotating tunnel and stops on DOWN. Tunnels without rotation keep today's `StatusJob` behaviour.
@@ -84,8 +85,7 @@ NEXT:
 
 Config validation in `Config`/`Peer` builders, reported as `BadConfigException` so the editor and importer show it like any other config error:
 
-- Rotation on and a peer with `Endpoint` has no `PersistentKeepalive` (or 0): `Section.PEER`, `Location.PERSISTENT_KEEPALIVE`, `Reason.MISSING_ATTRIBUTE`.
-- Rotation on and a peer's `Endpoint` is a literal IP: `Section.PEER`, `Location.ENDPOINT`, `Reason.INVALID_VALUE`. (Nothing to rotate; silently ignoring the switch would hide a misconfiguration.)
+- Rotation on and a peer with `Endpoint` has no `PersistentKeepalive` (or 0): `Section.PEER`, `Location.PERSISTENT_KEEPALIVE`, `Reason.MISSING_ATTRIBUTE`. This is the only validation rule rotation adds.
 
 ## Storing the flag
 
@@ -119,16 +119,16 @@ Reused rather than re-implemented: `Statistics`/`getStatistics()` for `awgGetCon
 
 ## Decided in discussion
 
-Android only; fork of amneziawg-android; per-tunnel switch turned on by the user; criterion is absence of inbound traffic with mandatory server keepalive; thresholds derived from the peer's `PersistentKeepalive` (`3 × K`), missing keepalive is a config error; silent cycling when all addresses are dead; approach A.
+Android only; fork of amneziawg-android; per-tunnel switch turned on by the user; criterion is absence of inbound traffic with mandatory server keepalive; thresholds derived from the peer's `PersistentKeepalive` (`3 × K`), missing keepalive is the only config error; a literal IP endpoint is valid (one-element list); silent cycling when all addresses are dead; approach A.
 
 ## Design author's calls (open to challenge)
 
-Handshake-age rule and its threshold `RekeyAfterTime + 3 × K`; trial window `3 × RekeyTimeout`; backoff 5 -> 60 s; poll 1 s; cap of 16 addresses; shuffling; `EndpointRotation` key in `[Interface]` held as `boolean`; literal-IP endpoint with rotation on is a config error; no IPv4 address at UP fails the UP; per-peer rotation; IPv4 only; UI state unchanged.
+Handshake-age rule and its threshold `RekeyAfterTime + 3 × K`; trial window `3 × RekeyTimeout`; backoff 5 -> 60 s; poll 1 s; cap of 16 addresses; shuffling; `EndpointRotation` key in `[Interface]` held as `boolean` (confirmed); no backward compatibility with stock imports (confirmed); a hostname with no IPv4 address at UP fails the UP; per-peer rotation; IPv4 only; UI state unchanged.
 
 ## Testing
 
-- Policy class: JUnit in `tunnel/src/test`, fake time, table of scenarios (healthy keepalive flow, dead after `3 × K`, one-way block via handshake age, trial failure, full round -> re-resolve + backoff, backoff reset, single-address list).
-- Config: `ConfigTest` cases for parse/serialize round-trip with and without the flag (without: byte-identical to today), and both validation errors.
+- Policy class: JUnit in `tunnel/src/test`, fake time, table of scenarios (healthy keepalive flow, dead after `3 × K`, one-way block via handshake age, trial failure, full round -> re-resolve + backoff, backoff reset, single-address list, literal-IP list without re-resolve).
+- Config: `ConfigTest` cases for parse/serialize round-trip with and without the flag (without: byte-identical to today), the missing-keepalive error, and a literal-IP endpoint accepted with rotation on.
 - Go package: host test with `conn/bindtest` + `tun/tuntest` from amneziawg-go (two devices): after handshake, `SetEndpoint` to a new endpoint keeps the session (traffic flows without a new handshake) and roaming stays disabled. This pins the amneziawg-go guarantees listed in Constraints.
 - Manual: server with two or more addresses, block one with iptables, check the switch, the full-round backoff, and that a config without the flag is unchanged.
 
