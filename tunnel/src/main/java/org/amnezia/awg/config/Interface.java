@@ -738,18 +738,36 @@ public final class Interface {
      * amneziawg-go uses {@code strconv.ParseBool} and rejects "on"/"off".
      */
     private static String toUapiBool(final String value) {
+        return Boolean.TRUE.equals(parseBool(value)) ? "1" : "0";
+    }
+
+    /**
+     * Recognises the awg-quick boolean words: {@code on/1/true/t/yes} and {@code off/0/false/f/no},
+     * case-insensitive and trimmed.
+     *
+     * @param value the raw attribute value; {@code null} is treated as unknown
+     * @return the recognised value, or {@code null} if {@code value} is none of the words
+     */
+    @Nullable
+    private static Boolean parseBool(@Nullable final String value) {
         if (value == null) {
-            return "0";
+            return null;
         }
-        switch (value.trim().toLowerCase()) {
+        switch (value.trim().toLowerCase(Locale.ROOT)) {
             case "on":
             case "1":
             case "true":
             case "t":
             case "yes":
-                return "1";
+                return Boolean.TRUE;
+            case "off":
+            case "0":
+            case "false":
+            case "f":
+            case "no":
+                return Boolean.FALSE;
             default:
-                return "0";
+                return null;
         }
     }
 
@@ -1127,23 +1145,11 @@ public final class Interface {
          *                             truthy nor falsy
          */
         public Builder parseEndpointRotation(final String endpointRotation) throws BadConfigException {
-            switch (endpointRotation.trim().toLowerCase(Locale.ROOT)) {
-                case "on":
-                case "1":
-                case "true":
-                case "t":
-                case "yes":
-                    return setEndpointRotation(true);
-                case "off":
-                case "0":
-                case "false":
-                case "f":
-                case "no":
-                    return setEndpointRotation(false);
-                default:
-                    throw new BadConfigException(Section.INTERFACE, Location.ENDPOINT_ROTATION,
-                            Reason.INVALID_VALUE, endpointRotation);
-            }
+            final Boolean parsed = parseBool(endpointRotation);
+            if (parsed == null)
+                throw new BadConfigException(Section.INTERFACE, Location.ENDPOINT_ROTATION,
+                        Reason.INVALID_VALUE, endpointRotation);
+            return setEndpointRotation(parsed);
         }
 
         public Builder parsePrivateKey(final String privateKey) throws BadConfigException {
@@ -1389,6 +1395,13 @@ public final class Interface {
             return this;
         }
 
+        /**
+         * Enables or disables endpoint rotation for this interface. Off by default; see
+         * {@link Interface#isEndpointRotation()} for the contract.
+         *
+         * @param endpointRotation whether rotation is enabled
+         * @return this builder
+         */
         public Builder setEndpointRotation(final boolean endpointRotation) {
             this.endpointRotation = endpointRotation;
             return this;

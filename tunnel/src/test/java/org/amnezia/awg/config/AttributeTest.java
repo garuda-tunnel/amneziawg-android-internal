@@ -23,22 +23,49 @@ public class AttributeTest {
     }
 
     @Test
-    public void inverted_range_rejected() {
+    public void upper_bound_at_uint32_max_accepted() {
+        // Same bound as the Go backend's strconv.ParseUint(part, 10, 32).
+        assertEquals(4294967295L, Attribute.parseUintRangeUpperBound("4294967295"));
+    }
+
+    @Test
+    public void above_uint32_max_rejected() {
+        assertRejected("4294967296");
+    }
+
+    @Test
+    public void whitespace_inside_range_rejected() {
+        // Go splits on "-" without trimming; only the whole value is trimmed by Peer.
+        assertRejected("15 - 25");
+    }
+
+    @Test
+    public void signed_value_rejected() {
+        assertRejected("+5");
+        assertRejected("-5");
+    }
+
+    @Test
+    public void empty_range_bound_rejected() {
+        assertRejected("5-");
+    }
+
+    private static void assertRejected(final String value) {
         try {
-            Attribute.parseUintRangeUpperBound("25-15");
-            fail("An inverted range must be rejected");
+            Attribute.parseUintRangeUpperBound(value);
+            fail("'" + value + "' must be rejected");
         } catch (final NumberFormatException expected) {
-            // Expected: the upper bound is below the lower bound.
+            // Expected: not a value or range of uint32 decimal digits.
         }
     }
 
     @Test
+    public void inverted_range_rejected() {
+        assertRejected("25-15");
+    }
+
+    @Test
     public void garbage_rejected() {
-        try {
-            Attribute.parseUintRangeUpperBound("x");
-            fail("A non-numeric value must be rejected");
-        } catch (final NumberFormatException expected) {
-            // Expected: not an unsigned integer.
-        }
+        assertRejected("x");
     }
 }

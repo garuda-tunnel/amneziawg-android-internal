@@ -109,13 +109,28 @@ public class EndpointRotationConfigTest {
     }
 
     @Test
+    public void rotation_with_keepalive_above_uint32_rejected() {
+        // The Go backend parses keepalive as uint32; reject here with the same reason as other bad numbers.
+        try {
+            parse(config(FLAG_LINE, "PersistentKeepalive = 4294967296\n"));
+            fail("A keepalive above the uint32 range must be rejected");
+        } catch (final BadConfigException e) {
+            assertEquals(Section.PEER, e.getSection());
+            assertEquals(Location.PERSISTENT_KEEPALIVE, e.getLocation());
+            assertEquals(Reason.INVALID_NUMBER, e.getReason());
+        } catch (final IOException e) {
+            fail("IOException thrown during test: " + e);
+        }
+    }
+
+    @Test
     public void rotation_with_literal_ip_endpoint_accepted() throws IOException, BadConfigException {
         parse(config(FLAG_LINE, KEEPALIVE_LINE).replace("vpn.example.com", "192.0.2.10"));
     }
 
     @Test
     public void rotation_ignores_peer_without_endpoint() throws IOException, BadConfigException {
-        // A peer without an Endpoint never receives traffic, so keepalive is irrelevant for it.
+        // A peer with no configured endpoint has nothing to rotate, so its keepalive is not required.
         final Config config = parse(config(FLAG_LINE, KEEPALIVE_LINE)
                 + "\n[Peer]\nAllowedIPs = 192.0.2.0/24\nPublicKey = " + SECOND_PUBLIC_KEY + "\n");
         assertEquals(2, config.getPeers().size());
@@ -135,6 +150,23 @@ public class EndpointRotationConfigTest {
         assertNotEquals(off, on);
         assertEquals(on, new Interface.Builder().setKeyPair(off.getKeyPair()).setEndpointRotation(true).build());
         assertNotEquals(off.hashCode(), on.hashCode());
+    }
+
+    @Test
+    public void uapi_bool_stays_lenient() throws BadConfigException, KeyFormatException {
+        // toUapiBool shares its word list with the strict flag parser but must stay lenient:
+        // anything not truthy is "0", and only the truthy words are "1".
+        for (final String truthy : new String[]{"on", "1", "true", "t", "yes", " ON "})
+            assertEquals("truthy '" + truthy + "'", "random_trailers=1\n", uapiRandomTrailers(truthy));
+        for (final String other : new String[]{"off", "0", "false", "no", "maybe", "2"})
+            assertEquals("non-truthy '" + other + "'", "random_trailers=0\n", uapiRandomTrailers(other));
+    }
+
+    /** The {@code random_trailers} UAPI line produced for the given raw awg-quick value. */
+    private static String uapiRandomTrailers(final String value) throws BadConfigException, KeyFormatException {
+        final String uapi = new Interface.Builder().setKeyPair(new KeyPair(Key.fromBase64(PRIVATE_KEY)))
+                .setRandomTrailers(value).build().toAwgUserspaceString();
+        return uapi.substring(uapi.indexOf("random_trailers="));
     }
 
     private static void assertMissingKeepalive(final String text) {

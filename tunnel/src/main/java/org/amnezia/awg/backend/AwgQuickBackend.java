@@ -274,6 +274,10 @@ public final class AwgQuickBackend implements Backend {
 
         Objects.requireNonNull(config, "Trying to set state up with a null config");
 
+        // Endpoint rotation needs the Go backend; awg-quick would reject the unknown config line.
+        if (state == State.UP && config.getInterface().isEndpointRotation())
+            throw new BackendException(Reason.ENDPOINT_ROTATION_UNSUPPORTED);
+
         final File tempFile = new File(localTemporaryDir, tunnel.getName() + ".conf");
         try (final FileOutputStream stream = new FileOutputStream(tempFile, false)) {
             stream.write(config.toAwgQuickString().getBytes(StandardCharsets.UTF_8));

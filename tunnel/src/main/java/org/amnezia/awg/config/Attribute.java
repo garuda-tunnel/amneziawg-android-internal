@@ -47,31 +47,43 @@ public final class Attribute {
     }
 
     /**
-     * Returns the upper bound of an unsigned integer given either as a single value
-     * (e.g. {@code "25"}) or an inclusive range (e.g. {@code "15-25"}).
+     * Returns the upper bound of an unsigned 32-bit integer given either as a single value
+     * (e.g. {@code "25"}) or an inclusive range (e.g. {@code "15-25"}). Mirrors the Go backend's
+     * {@code UintRange.FromString} ({@code strconv.ParseUint(part, 10, 32)} on each part): each
+     * part must be non-empty ASCII decimal digits in {@code 0..4294967295}, with no sign and no
+     * inner whitespace.
      *
-     * @param value the value to parse
+     * @param value the value to parse; the whole value is trimmed, its parts are not
      * @return the upper bound, i.e. the single value or the range's upper limit
-     * @throws NumberFormatException if {@code value} is neither form, contains a negative
-     *                               number, or the range's upper limit is below its lower bound
+     * @throws NumberFormatException if {@code value} is neither form, a part is not a uint32
+     *                               decimal, or the range's upper limit is below its lower bound
      */
     public static long parseUintRangeUpperBound(final String value) throws NumberFormatException {
         final String[] parts = value.trim().split("-", -1);
         if (parts.length > 2)
             throw new NumberFormatException("Expected a value or a range, got '" + value + "'");
-        final long lo = parseUint(parts[0]);
+        final long lo = parseUint32(parts[0]);
         if (parts.length == 1)
             return lo;
-        final long hi = parseUint(parts[1]);
+        final long hi = parseUint32(parts[1]);
         if (hi < lo)
             throw new NumberFormatException("Inverted range '" + value + "'");
         return hi;
     }
 
-    private static long parseUint(final String value) {
-        final long parsed = Long.parseLong(value.trim());
-        if (parsed < 0)
-            throw new NumberFormatException("Negative value '" + value + "'");
+    private static final long UINT32_MAX = 4294967295L;
+
+    private static long parseUint32(final String value) {
+        if (value.isEmpty())
+            throw new NumberFormatException("Empty value");
+        for (int i = 0; i < value.length(); i++) {
+            final char c = value.charAt(i);
+            if (c < '0' || c > '9')
+                throw new NumberFormatException("Not a decimal digit: '" + value + "'");
+        }
+        final long parsed = Long.parseLong(value);
+        if (parsed > UINT32_MAX)
+            throw new NumberFormatException("Value above uint32 range: '" + value + "'");
         return parsed;
     }
 
