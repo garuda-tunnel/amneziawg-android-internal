@@ -14,6 +14,8 @@ import java.net.URISyntaxException;
 import java.net.UnknownHostException;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Optional;
 import java.util.regex.Pattern;
 
@@ -41,6 +43,15 @@ public final class InetEndpoint {
         this.host = host;
         this.isResolved = isResolved;
         this.port = port;
+    }
+
+    /**
+     * Resolves a host name to all of its addresses, like {@link InetAddress#getAllByName(String)}.
+     * Lets the caller choose which network performs the lookup.
+     */
+    @FunctionalInterface
+    public interface Resolver {
+        InetAddress[] resolve(String host) throws UnknownHostException;
     }
 
     public static InetEndpoint parse(final String endpoint) throws ParseException {
@@ -78,6 +89,52 @@ public final class InetEndpoint {
 
     public int getPort() {
         return port;
+    }
+
+    /**
+     * Returns whether the host is a numeric IP address, i.e. needs no DNS lookup and has nothing
+     * to re-resolve. Endpoint rotation skips such endpoints.
+     */
+    public boolean isResolved() {
+        return isResolved;
+    }
+
+    /**
+     * Resolves the host to the distinct IPv4 addresses the {@code resolver} returns, in the
+     * resolver's order (the first one is tried first), at most {@code max} addresses. IPv6
+     * addresses are dropped. A numeric IPv4 host is returned as is, without calling the
+     * resolver; any other host, IPv6 literals included, goes through the resolver. An empty list
+     * means the host currently has no IPv4 address.
+     * <p>
+     * Because the resolver may perform network I/O, this method must not be called from the main
+     * thread.
+     *
+     * @param resolver resolves a host name to all of its addresses
+     * @param max      maximum number of addresses to return
+     * @return the IPv4 addresses to try, possibly empty
+     * @throws UnknownHostException if the resolver fails
+     */
+    public List<Inet4Address> resolveAllIpv4(final Resolver resolver, final int max) throws UnknownHostException {
+        final List<Inet4Address> result = new ArrayList<>();
+        if (isResolved) {
+            final InetAddress address;
+            try {
+                address = InetAddresses.parse(host);
+            } catch (final ParseException e) {
+                // Unreachable: parse() only sets isResolved after the same call succeeded.
+                throw new IllegalStateException(e);
+            }
+            if (address instanceof Inet4Address)
+                result.add((Inet4Address) address);
+            return result;
+        }
+        for (final InetAddress address : resolver.resolve(host)) {
+            if (result.size() >= max)
+                break;
+            if (address instanceof Inet4Address && !result.contains(address))
+                result.add((Inet4Address) address);
+        }
+        return result;
     }
 
     /**
