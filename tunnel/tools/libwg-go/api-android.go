@@ -18,6 +18,7 @@ import (
 	"runtime"
 	"runtime/debug"
 	"strings"
+	"sync"
 	"unsafe"
 
 	"github.com/amnezia-vpn/amneziawg-go/v3/conn"
@@ -53,6 +54,7 @@ type TunnelHandle struct {
 }
 
 var tunnelHandles map[int32]TunnelHandle
+var tunnelHandlesMutex sync.RWMutex
 
 func init() {
 	tunnelHandles = make(map[int32]TunnelHandle)
@@ -132,6 +134,8 @@ func awgTurnOn(interfaceName string, tunFd int32, settings string) int32 {
 	}
 	logger.Verbosef("Device started")
 
+	tunnelHandlesMutex.Lock()
+	defer tunnelHandlesMutex.Unlock()
 	var i int32
 	for i = 0; i < math.MaxInt32; i++ {
 		if _, exists := tunnelHandles[i]; !exists {
@@ -150,6 +154,8 @@ func awgTurnOn(interfaceName string, tunFd int32, settings string) int32 {
 
 //export awgTurnOff
 func awgTurnOff(tunnelHandle int32) {
+	tunnelHandlesMutex.Lock()
+	defer tunnelHandlesMutex.Unlock()
 	handle, ok := tunnelHandles[tunnelHandle]
 	if !ok {
 		return
@@ -163,6 +169,8 @@ func awgTurnOff(tunnelHandle int32) {
 
 //export awgGetSocketV4
 func awgGetSocketV4(tunnelHandle int32) int32 {
+	tunnelHandlesMutex.RLock()
+	defer tunnelHandlesMutex.RUnlock()
 	handle, ok := tunnelHandles[tunnelHandle]
 	if !ok {
 		return -1
@@ -180,6 +188,8 @@ func awgGetSocketV4(tunnelHandle int32) int32 {
 
 //export awgGetSocketV6
 func awgGetSocketV6(tunnelHandle int32) int32 {
+	tunnelHandlesMutex.RLock()
+	defer tunnelHandlesMutex.RUnlock()
 	handle, ok := tunnelHandles[tunnelHandle]
 	if !ok {
 		return -1
@@ -197,6 +207,8 @@ func awgGetSocketV6(tunnelHandle int32) int32 {
 
 //export awgGetConfig
 func awgGetConfig(tunnelHandle int32) *C.char {
+	tunnelHandlesMutex.RLock()
+	defer tunnelHandlesMutex.RUnlock()
 	handle, ok := tunnelHandles[tunnelHandle]
 	if !ok {
 		return nil
@@ -210,6 +222,8 @@ func awgGetConfig(tunnelHandle int32) *C.char {
 
 //export awgSetEndpoint
 func awgSetEndpoint(tunnelHandle int32, publicKeyHex string, endpoint string) int32 {
+	tunnelHandlesMutex.RLock()
+	defer tunnelHandlesMutex.RUnlock()
 	handle, ok := tunnelHandles[tunnelHandle]
 	if !ok {
 		return -1

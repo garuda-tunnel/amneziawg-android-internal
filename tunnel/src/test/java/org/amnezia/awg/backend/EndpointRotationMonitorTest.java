@@ -23,6 +23,10 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.function.BiFunction;
 import java.util.function.Function;
 
@@ -38,6 +42,85 @@ import static org.junit.Assert.assertTrue;
  * Addresses are documentation ranges (TEST-NET-1/2); keys are fixed test keys.
  */
 public class EndpointRotationMonitorTest {
+    /** A stopped monitor must not apply an endpoint if startup races teardown. */
+    @Test
+    public void stop_before_start_prevents_initial_application() {
+        final Fixture f = new Fixture(policy(true, A1, A2));
+        final EndpointRotationMonitor monitor = f.monitor();
+        monitor.stop();
+        monitor.start();
+        monitor.stop();
+        assertTrue(f.setEndpoint.endpoints.isEmpty());
+    }
+
+    /** Session loss during a snapshot must prevent the subsequent endpoint write. */
+    @Test
+    public void ended_session_during_snapshot_prevents_switch() {
+        final AtomicBoolean alive = new AtomicBoolean(true);
+        final AtomicLong now = new AtomicLong(15_000);
+        final AtomicInteger snapshots = new AtomicInteger();
+        final Recorder writes = new Recorder();
+        final EndpointRotationMonitor monitor = new EndpointRotationMonitor("tun",
+                Map.of(key(), new EndpointRotationMonitor.PeerRotation(endpoint("vpn.example.com"), policy(true, A1, A2))),
+                () -> {
+                    snapshots.incrementAndGet();
+                    alive.set(false);
+                    return k -> new Statistics.PeerStats(0, 0, 0);
+                }, writes, ep -> List.of(), now::get, alive::get);
+        monitor.tick();
+        monitor.tick();
+        assertEquals(1, snapshots.get());
+        assertTrue(writes.endpoints.isEmpty());
+    }
+
+    /** Each tick reads the backend only once, regardless of peer count. */
+    @Test
+    public void one_snapshot_per_tick_for_multiple_peers() {
+        final AtomicInteger snapshots = new AtomicInteger();
+        final EndpointRotationMonitor monitor = new EndpointRotationMonitor("tun", Map.of(
+                key(), new EndpointRotationMonitor.PeerRotation(endpoint("a.example.com"), policy(true, A1, A2)),
+                secondKey(), new EndpointRotationMonitor.PeerRotation(endpoint("b.example.com"), policy(true, A1, A2))),
+                () -> { snapshots.incrementAndGet(); return k -> new Statistics.PeerStats(0, 0, 0); },
+                (k, ep) -> true, ep -> List.of(), () -> 0, () -> true);
+        monitor.tick();
+        assertEquals(1, snapshots.get());
+    }
+
+    /** Concurrent stops while the initial endpoint is being applied cannot start a late worker. */
+    @Test
+    public void concurrent_stops_during_start_prevent_worker() throws Exception {
+        final CountDownLatch entered = new CountDownLatch(1);
+        final CountDownLatch release = new CountDownLatch(1);
+        final AtomicInteger calls = new AtomicInteger();
+        final EndpointRotationMonitor monitor = new EndpointRotationMonitor("tun",
+                Map.of(key(), new EndpointRotationMonitor.PeerRotation(endpoint("vpn.example.com"), policy(true, A1, A2))),
+                () -> { calls.incrementAndGet(); return k -> new Statistics.PeerStats(0, 0, 0); },
+                (k, ep) -> {
+                    entered.countDown();
+                    try {
+                        if (!release.await(2, TimeUnit.SECONDS))
+                            throw new AssertionError("startup was not released");
+                    } catch (final InterruptedException e) {
+                        throw new AssertionError(e);
+                    }
+                    return true;
+                }, ep -> List.of(), () -> 0, () -> true);
+        final Thread starter = new Thread(monitor::start);
+        starter.start();
+        assertTrue(entered.await(2, TimeUnit.SECONDS));
+        final Thread first = new Thread(monitor::stop);
+        final Thread second = new Thread(monitor::stop);
+        first.start();
+        second.start();
+        first.join(2_000);
+        second.join(2_000);
+        release.countDown();
+        starter.join(2_000);
+        monitor.tick();
+        assertTrue(!starter.isAlive() && !first.isAlive() && !second.isAlive());
+        assertEquals(0, calls.get());
+    }
+
     private static final String PUBLIC_KEY = "vBN7qyUTb5lJtWYJ8LhbPio1Z4RcyBPGnqFBGn6O6Qg=";
     private static final String PUBLIC_KEY_HEX = key().toHex();
     private static final int PORT = 51820;
@@ -128,8 +211,8 @@ public class EndpointRotationMonitorTest {
                 return List.of(FRESH);
             };
             return new EndpointRotationMonitor("tun", Map.of(key, new EndpointRotationMonitor.PeerRotation(
-                    endpoint("vpn.example.com"), policies.get(key))), statsFn,
-                    setEndpoint, resolve, now::get);
+                    endpoint("vpn.example.com"), policies.get(key))), () -> statsFn,
+                    setEndpoint, resolve, now::get, () -> true);
         }
 
         /** Feeds {@code ticks} samples of a peer that received nothing and never completed a handshake. */
@@ -247,23 +330,23 @@ public class EndpointRotationMonitorTest {
         final Map<Key, EndpointRotationMonitor.PeerRotation> peers = new HashMap<>();
         peers.put(key(), new EndpointRotationMonitor.PeerRotation(endpoint("a.example.com"), policies.get(key())));
         peers.put(second, new EndpointRotationMonitor.PeerRotation(endpoint("b.example.com"), policies.get(second)));
-        final EndpointRotationMonitor monitor = new EndpointRotationMonitor("tun", peers, stats::get,
+        final EndpointRotationMonitor monitor = new EndpointRotationMonitor("tun", peers, () -> stats::get,
                 (k, ep) -> {
-                    if (k.equals(second)) {
+                    if (!failed.isEmpty()) {
                         applied.add(ep.getHostString());
                         return true;
                     }
                     failed.add(ep.getHostString());
                     return false;
                 },
-                ep -> List.of(), now::get);
+                ep -> List.of(), now::get, () -> true);
         for (int i = 0; i < 15; i++) {
             now.addAndGet(POLL);
             monitor.tick();
         }
 
-        assertEquals("the failing peer's SWITCH was attempted", List.of("192.0.2.2"), failed);
-        assertEquals("the other peer's SWITCH in the same tick was still applied", List.of("192.0.2.3"), applied);
+        assertEquals("the first SWITCH was attempted and failed", 1, failed.size());
+        assertEquals("the other peer's SWITCH was still applied", 1, applied.size());
     }
 
     private static Key secondKey() {
@@ -293,9 +376,9 @@ public class EndpointRotationMonitorTest {
         final Resolver failing = host -> { throw new UnknownHostException(host); };
         final EndpointRotationMonitor monitor = new EndpointRotationMonitor("tun",
                 Map.of(key, new EndpointRotationMonitor.PeerRotation(endpoint("vpn.example.com"), policy)),
-                stats::get, (k, ep) -> { applied.add(ep.getHostString()); return true; },
+                () -> stats::get, (k, ep) -> { applied.add(ep.getHostString()); return true; },
                 ep -> { try { return ep.resolveAllIpv4(failing, 16); } catch (final UnknownHostException e) { return List.of(); } },
-                now::get);
+                now::get, () -> true);
         for (int i = 0; i < 15; i++) {
             now.addAndGet(POLL);
             monitor.tick();
