@@ -55,6 +55,7 @@ type TunnelHandle struct {
 
 var tunnelHandles map[int32]TunnelHandle
 var tunnelHandlesMutex sync.RWMutex
+var nextTunnelHandle int32
 
 func init() {
 	tunnelHandles = make(map[int32]TunnelHandle)
@@ -136,20 +137,25 @@ func awgTurnOn(interfaceName string, tunFd int32, settings string) int32 {
 
 	tunnelHandlesMutex.Lock()
 	defer tunnelHandlesMutex.Unlock()
-	var i int32
-	for i = 0; i < math.MaxInt32; i++ {
+	start := nextTunnelHandle
+	for {
+		i := nextTunnelHandle
+		if i == math.MaxInt32 {
+			nextTunnelHandle = 0
+		} else {
+			nextTunnelHandle++
+		}
 		if _, exists := tunnelHandles[i]; !exists {
-			break
+			tunnelHandles[i] = TunnelHandle{device: device, uapi: uapi}
+			return i
+		}
+		if nextTunnelHandle == start {
+			logger.Errorf("Unable to find empty handle")
+			uapiFile.Close()
+			device.Close()
+			return -1
 		}
 	}
-	if i == math.MaxInt32 {
-		logger.Errorf("Unable to find empty handle")
-		uapiFile.Close()
-		device.Close()
-		return -1
-	}
-	tunnelHandles[i] = TunnelHandle{device: device, uapi: uapi}
-	return i
 }
 
 //export awgTurnOff

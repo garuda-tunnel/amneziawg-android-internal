@@ -25,6 +25,7 @@ import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BiFunction;
@@ -36,9 +37,8 @@ import static org.junit.Assert.assertTrue;
 /**
  * Covers the per-tick dispatch of {@link EndpointRotationMonitor}: one sample per peer is fed to the
  * peer's real {@link EndpointRotationPolicy} and the returned decision is applied to the injected
- * seams (set endpoint, resolve, clock). No thread is started and no time passes: the tests drive
- * {@link EndpointRotationMonitor#tick()} directly with a fake clock. The thread loop of
- * {@code start()}/{@code stop()} and the backend wiring are not covered here (CI compile and review).
+ * seams (set endpoint, resolve, clock). Tick tests use a fake clock; the concurrent-stop test uses
+ * bounded latches. Backend wiring is not covered here (CI compile and review).
  * Addresses are documentation ranges (TEST-NET-1/2); keys are fixed test keys.
  */
 public class EndpointRotationMonitorTest {
@@ -86,11 +86,66 @@ public class EndpointRotationMonitorTest {
         assertEquals(1, snapshots.get());
     }
 
+    /** A slow DNS lookup must not age another peer's earlier statistics snapshot. */
+    @Test
+    public void resolve_delay_does_not_expire_another_peers_snapshot() throws Exception {
+        final Map<Key, Integer> order = Map.of(key(), 1, secondKey(), 2);
+        final Key resolving = order.keySet().iterator().next();
+        final Key other = resolving.equals(key()) ? secondKey() : key();
+        final AtomicLong now = new AtomicLong(15_000);
+        final AtomicLong handshake = new AtomicLong();
+        final CountDownLatch resolvingStarted = new CountDownLatch(1);
+        final CountDownLatch finishResolution = new CountDownLatch(1);
+        final AtomicReference<Throwable> failure = new AtomicReference<>();
+        final List<Key> switched = new ArrayList<>();
+        final Map<Key, EndpointRotationMonitor.PeerRotation> peers = Map.of(
+                resolving, new EndpointRotationMonitor.PeerRotation(endpoint("a.example.com"), policy(true, A1)),
+                other, new EndpointRotationMonitor.PeerRotation(endpoint("b.example.com"),
+                        new EndpointRotationPolicy(TIMINGS, List.of(A1, A2), true, 0, 10_000)));
+        final EndpointRotationMonitor monitor = new EndpointRotationMonitor("tun", peers,
+                () -> {
+                    final long captured = handshake.get();
+                    return k -> new Statistics.PeerStats(0, 0, k.equals(other) ? captured : 0);
+                }, (k, ep) -> { switched.add(k); return true; },
+                ep -> {
+                    resolvingStarted.countDown();
+                    try {
+                        if (!finishResolution.await(10, TimeUnit.SECONDS))
+                            throw new AssertionError("resolution was not released");
+                    } catch (final InterruptedException e) {
+                        throw new AssertionError(e);
+                    }
+                    return List.of(FRESH);
+                },
+                now::get, () -> true);
+        final Thread tick = new Thread(monitor::tick);
+        tick.setUncaughtExceptionHandler((t, e) -> failure.set(e));
+        try {
+            tick.start();
+            assertTrue(resolvingStarted.await(2, TimeUnit.SECONDS));
+            now.set(30_000);
+            handshake.set(WALL);
+        } finally {
+            finishResolution.countDown();
+            tick.join(2_000);
+        }
+        assertTrue("tick completed", !tick.isAlive());
+        if (failure.get() != null)
+            throw new AssertionError("tick failed", failure.get());
+        monitor.tick();
+        assertTrue("the other peer completed its handshake without a spurious switch", switched.isEmpty());
+        now.set(45_000);
+        monitor.tick();
+        assertTrue("the later handshake ended the other peer's trial", !switched.contains(other));
+    }
+
     /** Concurrent stops while the initial endpoint is being applied cannot start a late worker. */
     @Test
     public void concurrent_stops_during_start_prevent_worker() throws Exception {
         final CountDownLatch entered = new CountDownLatch(1);
         final CountDownLatch release = new CountDownLatch(1);
+        final CountDownLatch stopped = new CountDownLatch(2);
+        final AtomicReference<Throwable> failure = new AtomicReference<>();
         final AtomicInteger calls = new AtomicInteger();
         final EndpointRotationMonitor monitor = new EndpointRotationMonitor("tun",
                 Map.of(key(), new EndpointRotationMonitor.PeerRotation(endpoint("vpn.example.com"), policy(true, A1, A2))),
@@ -98,7 +153,7 @@ public class EndpointRotationMonitorTest {
                 (k, ep) -> {
                     entered.countDown();
                     try {
-                        if (!release.await(2, TimeUnit.SECONDS))
+                        if (!release.await(10, TimeUnit.SECONDS))
                             throw new AssertionError("startup was not released");
                     } catch (final InterruptedException e) {
                         throw new AssertionError(e);
@@ -106,18 +161,33 @@ public class EndpointRotationMonitorTest {
                     return true;
                 }, ep -> List.of(), () -> 0, () -> true);
         final Thread starter = new Thread(monitor::start);
-        starter.start();
-        assertTrue(entered.await(2, TimeUnit.SECONDS));
-        final Thread first = new Thread(monitor::stop);
-        final Thread second = new Thread(monitor::stop);
-        first.start();
-        second.start();
-        first.join(2_000);
-        second.join(2_000);
-        release.countDown();
-        starter.join(2_000);
+        final Runnable stop = () -> {
+            try {
+                monitor.stop();
+            } finally {
+                stopped.countDown();
+            }
+        };
+        final Thread first = new Thread(stop);
+        final Thread second = new Thread(stop);
+        for (final Thread thread : List.of(starter, first, second))
+            thread.setUncaughtExceptionHandler((t, e) -> failure.compareAndSet(null, e));
+        try {
+            starter.start();
+            assertTrue(entered.await(2, TimeUnit.SECONDS));
+            first.start();
+            second.start();
+            assertTrue("both stops must return before the setter is released", stopped.await(2, TimeUnit.SECONDS));
+        } finally {
+            release.countDown();
+            starter.join(2_000);
+            first.join(2_000);
+            second.join(2_000);
+        }
         monitor.tick();
         assertTrue(!starter.isAlive() && !first.isAlive() && !second.isAlive());
+        if (failure.get() != null)
+            throw new AssertionError("child thread failed", failure.get());
         assertEquals(0, calls.get());
     }
 

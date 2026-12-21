@@ -16,6 +16,7 @@ import org.amnezia.awg.util.NonNullForAll;
 import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.HashMap;
 import java.util.Locale;
@@ -39,10 +40,9 @@ import androidx.annotation.Nullable;
  * <p>
  * Thread-safety: start applies initial addresses on its calling thread and starts one worker;
  * stop is concurrent-safe and bounded. The owner supplies the current-session predicate and the Go
- * handle table synchronizes calls against close. A call already past the predicate can race close:
- * if the same configuration reuses the same handle within the stop window, one stale endpoint set
- * for the same peer may reach it (the address comes from the same list). DNS on the worker may
- * delay other peers. Tick is single-threaded; this monitor is not restartable.
+ * handle table synchronizes calls against close and allocates successive handles, preventing a late
+ * call from reaching a replacement session until the counter wraps. DNS on the worker may delay
+ * other peers. Tick is single-threaded; this monitor is not restartable.
  * <p>
  * Clock: every {@code nowMillis} handed to a policy is read from the injected {@code clock}, a
  * monotonic clock ({@code SystemClock.elapsedRealtime()} in production). The handshake timestamp
@@ -167,6 +167,8 @@ final class EndpointRotationMonitor {
         if (!active())
             return;
         final Function<Key, Statistics.PeerStats> snapshot = stats.get();
+        final long now = clock.getAsLong();
+        final List<Map.Entry<Key, PeerRotation>> pendingResolutions = new ArrayList<>();
         for (final Map.Entry<Key, PeerRotation> entry : peers.entrySet()) {
             if (!active())
                 return;
@@ -177,7 +179,7 @@ final class EndpointRotationMonitor {
                 continue;
             final EndpointRotationPolicy policy = policy(key, peer);
             final InetAddress previous = policy.current();
-            final Decision decision = policy.onSample(sample.rxBytes(), sample.latestHandshakeEpochMillis(), clock.getAsLong());
+            final Decision decision = policy.onSample(sample.rxBytes(), sample.latestHandshakeEpochMillis(), now);
             switch (decision.kind()) {
                 case SWITCH -> {
                     if (!active())
@@ -186,17 +188,18 @@ final class EndpointRotationMonitor {
                         Log.i(TAG, "rotation " + tunnelName + " peer=" + key.toBase64() + ' ' + previous
                                 + " -> " + decision.address() + " reason=" + reason(policy));
                 }
-                case RESOLVE -> {
-                    if (!active())
-                        return;
-                    final List<Inet4Address> addresses = resolve.apply(peer.endpoint());
-                    policy.onResolved(addresses, clock.getAsLong());
-                    Log.w(TAG, "rotation " + tunnelName + " peer=" + key.toBase64() + " full round failed ("
-                            + reason(policy) + "), resolved " + addresses.size()
-                            + " addresses");
-                }
+                case RESOLVE -> pendingResolutions.add(entry);
                 case WAIT -> { }
             }
+        }
+        for (final Map.Entry<Key, PeerRotation> entry : pendingResolutions) {
+            if (!active())
+                return;
+            final EndpointRotationPolicy policy = policy(entry.getKey(), entry.getValue());
+            final List<Inet4Address> addresses = resolve.apply(entry.getValue().endpoint());
+            policy.onResolved(addresses, clock.getAsLong());
+            Log.w(TAG, "rotation " + tunnelName + " peer=" + entry.getKey().toBase64() + " full round failed ("
+                    + reason(policy) + "), resolved " + addresses.size() + " addresses");
         }
     }
 

@@ -282,8 +282,9 @@ public final class GoBackend implements Backend {
      * Stop the status polling thread if running.
      */
     private void stopStatusJob() {
-        if (statusThread != null) {
-            statusThread.interrupt();
+        final Thread thread = statusThread;
+        if (thread != null) {
+            thread.interrupt();
             statusThread = null;
         }
     }
@@ -296,11 +297,13 @@ public final class GoBackend implements Backend {
      * without an endpoint are not rotated. Must run before the tunnel is up.
      *
      * @param config a validated config with endpoint rotation on
+     * @param selected receives the first shuffled address for each rotating peer
      * @return the peers to rotate, keyed by public key; empty if no peer has an endpoint
      * @throws BackendException {@link Reason#DNS_RESOLUTION_FAILURE} when an endpoint host has no IPv4 address
      * @throws InterruptedException when the retry sleep is interrupted
      */
-    private Map<Key, PeerRotation> rotationPeers(final Config config) throws BackendException, InterruptedException {
+    private Map<Key, PeerRotation> rotationPeers(final Config config, final Map<Key, Inet4Address> selected)
+            throws BackendException, InterruptedException {
         final Map<Key, PeerRotation> peers = new HashMap<>();
         for (final Peer peer : config.getPeers()) {
             final InetEndpoint endpoint = peer.getEndpoint().orElse(null);
@@ -321,6 +324,7 @@ public final class GoBackend implements Backend {
             if (addresses.isEmpty())
                 throw new BackendException(Reason.DNS_RESOLUTION_FAILURE, endpoint.getHost());
             Collections.shuffle(addresses);
+            selected.put(peer.getPublicKey(), addresses.get(0));
             peers.put(peer.getPublicKey(), new PeerRotation(endpoint, () -> new EndpointRotationPolicy(
                     EndpointRotationPolicy.Timings.from(config.getInterface(), peer), addresses,
                     !endpoint.isResolved(), 0, SystemClock.elapsedRealtime())));
@@ -441,8 +445,9 @@ public final class GoBackend implements Backend {
 
             // Endpoint rotation: resolve all IPv4 addresses of every endpoint; the policies start on
             // the first address of each shuffled list, which is applied to the backend after UP.
+            final Map<Key, Inet4Address> selected = new HashMap<>();
             final Map<Key, PeerRotation> rotation = config.getInterface().isEndpointRotation()
-                    ? rotationPeers(config) : Collections.emptyMap();
+                    ? rotationPeers(config, selected) : Collections.emptyMap();
 
             dnsRetry: for (int i = 0; i < DNS_RESOLUTION_RETRIES; ++i) {
                 // Pre-resolve IPs so they're cached when building the userspace string
@@ -463,7 +468,27 @@ public final class GoBackend implements Backend {
             }
 
             // Build config
-            final String goConfig = config.toAwgUserspaceString();
+            final String goConfig;
+            if (rotation.isEmpty()) {
+                goConfig = config.toAwgUserspaceString();
+            } else {
+                final Config.Builder resolved = new Config.Builder().setInterface(config.getInterface());
+                for (final Peer peer : config.getPeers()) {
+                    final Inet4Address address = selected.get(peer.getPublicKey());
+                    if (address == null) {
+                        resolved.addPeer(peer);
+                        continue;
+                    }
+                    final Peer.Builder copy = new Peer.Builder().setPublicKey(peer.getPublicKey())
+                            .addAllowedIps(peer.getAllowedIps())
+                            .parseEndpoint(address.getHostAddress() + ':' + peer.getEndpoint().orElseThrow().getPort());
+                    if (peer.getPersistentKeepalive().isPresent())
+                        copy.setPersistentKeepalive(peer.getPersistentKeepalive().get());
+                    peer.getPreSharedKey().ifPresent(copy::setPreSharedKey);
+                    resolved.addPeer(copy.build());
+                }
+                goConfig = resolved.build().toAwgUserspaceString();
+            }
 
             // Create the vpn tunnel with android API
             final VpnService.Builder builder = service.getBuilder();
@@ -514,8 +539,13 @@ public final class GoBackend implements Backend {
                 Log.d(TAG, "Go backend " + awgVersion());
                 activatedHandle = awgTurnOn(tunnel.getName(), tun.detachFd(), goConfig);
             } catch (final Exception e) {
-                if (activatedHandle >= 0)
-                    awgTurnOff(activatedHandle);
+                if (activatedHandle >= 0) {
+                    try {
+                        awgTurnOff(activatedHandle);
+                    } catch (final Throwable cleanup) {
+                        e.addSuppressed(cleanup);
+                    }
+                }
                 throw e;
             }
             final int handle = activatedHandle;
@@ -559,11 +589,20 @@ public final class GoBackend implements Backend {
                 tunnel.onStateChange(state);
                 return;
             } catch (final Exception e) {
-                stopStatusJob();
-                if (published)
-                    turnOff(handle);
-                else
-                    awgTurnOff(handle);
+                try {
+                    stopStatusJob();
+                } catch (final Throwable cleanup) {
+                    e.addSuppressed(cleanup);
+                } finally {
+                    try {
+                        if (published)
+                            turnOff(handle);
+                        else
+                            awgTurnOff(handle);
+                    } catch (final Throwable cleanup) {
+                        e.addSuppressed(cleanup);
+                    }
+                }
                 throw e;
             }
         } else {
@@ -594,8 +633,17 @@ public final class GoBackend implements Backend {
             monitor = rotationMonitor;
             rotationMonitor = null;
         }
-        if (monitor != null)
-            monitor.stop();
+        try {
+            if (monitor != null)
+                monitor.stop();
+        } catch (final RuntimeException | Error failure) {
+            try {
+                awgTurnOff(handle);
+            } catch (final RuntimeException | Error cleanup) {
+                failure.addSuppressed(cleanup);
+            }
+            throw failure;
+        }
         awgTurnOff(handle);
     }
 
@@ -655,6 +703,7 @@ public final class GoBackend implements Backend {
 
         @Override
         public void onDestroy() {
+            // Upstream closes on main; a Go reader holds the lock for one endpoint set and best-effort initiation.
             synchronized (this) {
                 destroyed = true;
             }
