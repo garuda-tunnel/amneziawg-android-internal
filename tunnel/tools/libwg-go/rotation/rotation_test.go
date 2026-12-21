@@ -325,13 +325,20 @@ func TestSetEndpointKeepsPeerAndSession(t *testing.T) {
 	pair[1].gate.block()
 	defer pair[1].gate.open()
 
-	// The same endpoint: the change under test is the handshake, not the address.
-	sameEndpoint := uapiValue(t, dev0, pk1, "endpoint")
+	// bindtest routes ports 1 and 3 through distinct channels to dev1.
+	previousEndpoint := uapiValue(t, dev0, pk1, "endpoint")
+	newEndpoint := "127.0.0.1:1"
+	if previousEndpoint == newEndpoint {
+		newEndpoint = "127.0.0.1:3"
+	}
 	deadline := time.Now().Add(5 * time.Second)
-	if err := rotation.SetEndpoint(dev0, pk1, sameEndpoint); err != nil {
+	if err := rotation.SetEndpoint(dev0, pk1, newEndpoint); err != nil {
 		t.Fatalf("SetEndpoint: %v", err)
 	}
 
+	if got := uapiValue(t, dev0, pk1, "endpoint"); got == previousEndpoint {
+		t.Fatalf("endpoint did not change: %q", got)
+	}
 	if got := dev0.LookupPeer(mustKey(t, pk1)); got != peerBefore {
 		t.Fatal("SetEndpoint recreated the peer: LookupPeer returned a different *Peer")
 	}
