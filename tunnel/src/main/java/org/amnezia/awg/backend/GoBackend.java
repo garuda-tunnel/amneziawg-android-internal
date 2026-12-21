@@ -507,13 +507,18 @@ public final class GoBackend implements Backend {
                 service.setUnderlyingNetworks(null);
 
             builder.setBlocking(true);
-            final int handle;
+            int activatedHandle = -1;
             try (final ParcelFileDescriptor tun = builder.establish()) {
                 if (tun == null)
                     throw new BackendException(Reason.TUN_CREATION_ERROR);
                 Log.d(TAG, "Go backend " + awgVersion());
-                handle = awgTurnOn(tunnel.getName(), tun.detachFd(), goConfig);
+                activatedHandle = awgTurnOn(tunnel.getName(), tun.detachFd(), goConfig);
+            } catch (final Exception e) {
+                if (activatedHandle >= 0)
+                    awgTurnOff(activatedHandle);
+                throw e;
             }
+            final int handle = activatedHandle;
             if (handle < 0)
                 throw new BackendException(Reason.GO_ACTIVATION_ERROR_CODE, handle);
 
