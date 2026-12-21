@@ -910,7 +910,6 @@
                         android:layout_width="0dp"
                         android:layout_height="wrap_content"
                         android:layout_marginTop="8dp"
-                        android:contentDescription="@string/endpoint_rotation"
                         android:text="@string/endpoint_rotation_on"
                         android:textAppearance="?attr/textAppearanceBodyLarge"
                         android:visibility="@{!config.interface.endpointRotation ? android.view.View.GONE : android.view.View.VISIBLE}"
