@@ -43,8 +43,8 @@ import androidx.annotation.Nullable;
  * State model: the policy is in exactly one of four phases.
  * <ol>
  *   <li><b>trial</b>: a new address was just applied; waiting for the handshake value to change,
- *       which infers success: a late response to the previous address also counts and may roam
- *       the peer back to it. That ends the trial successfully and resets
+ *       which infers success: a late response to the previous address also counts (the endpoint
+ *       stays on the new address; libwg-go disables roaming on Android). That ends the trial successfully and resets
  *       the backoff; {@code trialMillis} without it moves on. {@code rx_bytes} growth alone does not
  *       end a trial: under a one-way block the server's initiations still move it.</li>
  *   <li><b>established</b>: the address works; the two link-dead rules are evaluated.</li>
