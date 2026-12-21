@@ -7,12 +7,17 @@ package org.amnezia.awg.backend;
 
 import android.content.Context;
 import android.content.Intent;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.os.Build;
 import android.os.ParcelFileDescriptor;
+import android.os.SystemClock;
 import android.system.OsConstants;
 import android.util.Log;
 
 import org.amnezia.awg.backend.BackendException.Reason;
+import org.amnezia.awg.backend.EndpointRotationMonitor.PeerRotation;
 import org.amnezia.awg.backend.Tunnel.State;
 import org.amnezia.awg.util.SharedLibraryLoader;
 import org.amnezia.awg.config.Config;
@@ -23,8 +28,14 @@ import org.amnezia.awg.crypto.Key;
 import org.amnezia.awg.crypto.KeyFormatException;
 import org.amnezia.awg.util.NonNullForAll;
 
+import java.net.Inet4Address;
 import java.net.InetAddress;
+import java.net.UnknownHostException;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
@@ -44,6 +55,8 @@ import static org.amnezia.awg.GoBackend.*;
 @NonNullForAll
 public final class GoBackend implements Backend {
     private static final int DNS_RESOLUTION_RETRIES = 10;
+    /** Maximum number of IPv4 addresses one endpoint rotation takes from a resolution (DNS answer size is external input). */
+    private static final int MAX_ROTATION_ADDRESSES = 16;
     private static final String TAG = "AmneziaWG/GoBackend";
     @Nullable private static AlwaysOnCallback alwaysOnCallback;
     private static GhettoCompletableFuture<VpnService> vpnService = new GhettoCompletableFuture<>();
@@ -53,6 +66,8 @@ public final class GoBackend implements Backend {
     private int currentTunnelHandle = -1;
     @Nullable private Thread statusThread;
     @Nullable private StatusCallback statusCallback;
+    /** Endpoint rotation monitor of the current tunnel; {@code null} for tunnels without rotation and when down. */
+    @Nullable private EndpointRotationMonitor rotationMonitor;
 
     /**
      * Public constructor for GoBackend.
@@ -274,6 +289,77 @@ public final class GoBackend implements Backend {
     }
 
     /**
+     * Resolves every endpoint of a rotation-enabled config to all its IPv4 addresses (shuffled, at
+     * most {@value #MAX_ROTATION_ADDRESSES}) and builds the peer's rotation policy on the first one.
+     * Retries a transient {@link UnknownHostException} like the single-address resolution in
+     * {@link #setStateInternal} does ({@value #DNS_RESOLUTION_RETRIES} attempts, 1 s apart). Peers
+     * without an endpoint are not rotated. Must run before the tunnel is up: the policies' trial
+     * clock starts here.
+     *
+     * @param config a validated config with endpoint rotation on
+     * @return the peers to rotate, keyed by public key; empty if no peer has an endpoint
+     * @throws BackendException {@link Reason#DNS_RESOLUTION_FAILURE} when an endpoint host has no IPv4 address
+     * @throws InterruptedException when the retry sleep is interrupted
+     */
+    private Map<Key, PeerRotation> rotationPeers(final Config config) throws BackendException, InterruptedException {
+        final Map<Key, PeerRotation> peers = new HashMap<>();
+        for (final Peer peer : config.getPeers()) {
+            final InetEndpoint endpoint = peer.getEndpoint().orElse(null);
+            if (endpoint == null)
+                continue;
+            final List<Inet4Address> addresses = new ArrayList<>();
+            for (int i = 0; ; ++i) {
+                try {
+                    addresses.addAll(endpoint.resolveAllIpv4(InetAddress::getAllByName, MAX_ROTATION_ADDRESSES));
+                    break;
+                } catch (final UnknownHostException e) {
+                    if (i >= DNS_RESOLUTION_RETRIES - 1)
+                        throw new BackendException(Reason.DNS_RESOLUTION_FAILURE, endpoint.getHost());
+                    Log.w(TAG, "DNS host \"" + endpoint.getHost() + "\" failed to resolve; trying again");
+                    Thread.sleep(1000);
+                }
+            }
+            if (addresses.isEmpty())
+                throw new BackendException(Reason.DNS_RESOLUTION_FAILURE, endpoint.getHost());
+            Collections.shuffle(addresses);
+            peers.put(peer.getPublicKey(), new PeerRotation(endpoint, new EndpointRotationPolicy(
+                    EndpointRotationPolicy.Timings.from(config.getInterface(), peer), addresses,
+                    !endpoint.isResolved(), 0, SystemClock.elapsedRealtime())));
+        }
+        return peers;
+    }
+
+    /**
+     * Resolves an endpoint's host on the underlying network, which the tunnel's DNS settings do not
+     * reach (the app is not excluded from its own VPN). Answers an empty list when no such network
+     * exists or the lookup fails; the monitor then keeps the previous addresses.
+     */
+    private List<Inet4Address> resolveOnUnderlyingNetwork(final InetEndpoint endpoint) {
+        final ConnectivityManager connectivity = context.getSystemService(ConnectivityManager.class);
+        @Nullable Network underlying = null;
+        if (connectivity != null) {
+            for (final Network network : connectivity.getAllNetworks()) {
+                final NetworkCapabilities capabilities = connectivity.getNetworkCapabilities(network);
+                if (capabilities != null && capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                        && capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) {
+                    underlying = network;
+                    break;
+                }
+            }
+        }
+        if (underlying == null) {
+            Log.w(TAG, "rotation: no underlying network to resolve " + endpoint.getHost());
+            return Collections.emptyList();
+        }
+        try {
+            return endpoint.resolveAllIpv4(underlying::getAllByName, MAX_ROTATION_ADDRESSES);
+        } catch (final UnknownHostException e) {
+            Log.w(TAG, "rotation: failed to resolve " + endpoint.getHost() + ": " + e.getMessage());
+            return Collections.emptyList();
+        }
+    }
+
+    /**
      * Get the version of the underlying amneziawg-go library.
      *
      * @return {@link String} value of the version of the amneziawg-go library.
@@ -350,6 +436,11 @@ public final class GoBackend implements Backend {
                 return;
             }
 
+
+            // Endpoint rotation: resolve all IPv4 addresses of every endpoint; the policies start on
+            // the first address of each shuffled list, which is applied to the backend after UP.
+            final Map<Key, PeerRotation> rotation = config.getInterface().isEndpointRotation()
+                    ? rotationPeers(config) : Collections.emptyMap();
 
             dnsRetry: for (int i = 0; i < DNS_RESOLUTION_RETRIES; ++i) {
                 // Pre-resolve IPs so they're cached when building the userspace string
@@ -429,6 +520,17 @@ public final class GoBackend implements Backend {
             service.protect(awgGetSocketV4(currentTunnelHandle));
             service.protect(awgGetSocketV6(currentTunnelHandle));
 
+            if (!rotation.isEmpty()) {
+                // The monitor owns this handle: the tunnel is not turned off before its thread ended.
+                final int handle = currentTunnelHandle;
+                rotationMonitor = new EndpointRotationMonitor(tunnel.getName(), rotation,
+                        key -> getStatistics(tunnel).peer(key),
+                        (key, endpoint) -> awgSetEndpoint(handle, key.toHex(),
+                                endpoint.getAddress().getHostAddress() + ':' + endpoint.getPort()) == 0,
+                        this::resolveOnUnderlyingNetwork, SystemClock::elapsedRealtime);
+                rotationMonitor.start();
+            }
+
             launchStatusJob();
         } else {
             if (currentTunnelHandle == -1) {
@@ -440,13 +542,27 @@ public final class GoBackend implements Backend {
             currentTunnel = null;
             currentTunnelHandle = -1;
             currentConfig = null;
-            awgTurnOff(handleToClose);
+            turnOff(handleToClose);
             try {
                 vpnService.get(0, TimeUnit.NANOSECONDS).stopSelf();
             } catch (final TimeoutException ignored) { }
         }
 
         tunnel.onStateChange(state);
+    }
+
+    /**
+     * Stops the endpoint rotation monitor and waits (bounded) for its thread before
+     * {@code awgTurnOff}: the Go handle map is not synchronized, so no {@code awgSetEndpoint} may
+     * run on the handle after it is turned off. Both teardown paths ({@code setStateInternal}
+     * DOWN and {@code VpnService.onDestroy}) go through here for that ordering.
+     */
+    private void turnOff(final int handle) {
+        if (rotationMonitor != null) {
+            rotationMonitor.stop();
+            rotationMonitor = null;
+        }
+        awgTurnOff(handle);
     }
 
     /**
@@ -508,7 +624,7 @@ public final class GoBackend implements Backend {
                 final Tunnel tunnel = owner.currentTunnel;
                 if (tunnel != null) {
                     if (owner.currentTunnelHandle != -1)
-                        awgTurnOff(owner.currentTunnelHandle);
+                        owner.turnOff(owner.currentTunnelHandle);
                     owner.currentTunnel = null;
                     owner.currentTunnelHandle = -1;
                     owner.currentConfig = null;

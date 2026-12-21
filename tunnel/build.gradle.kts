@@ -20,6 +20,7 @@ android {
             path("tools/CMakeLists.txt")
         }
     }
+    testOptions.unitTests.isReturnDefaultValues = true // android.util.Log in EndpointRotationMonitor is a no-op in JVM tests
     testOptions.unitTests.all {
         it.testLogging { events(TestLogEvent.PASSED, TestLogEvent.SKIPPED, TestLogEvent.FAILED) }
     }
