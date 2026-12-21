@@ -635,7 +635,7 @@ public final class GoBackend implements Backend {
      * {@link android.net.VpnService} implementation for {@link GoBackend}
      */
     public static class VpnService extends android.net.VpnService {
-        @Nullable private GoBackend owner;
+        @Nullable private volatile GoBackend owner;
         private boolean destroyed;
 
         public Builder getBuilder() {
@@ -653,11 +653,15 @@ public final class GoBackend implements Backend {
             synchronized (this) {
                 destroyed = true;
             }
-            if (owner != null) {
-                final Tunnel tunnel = owner.currentTunnel;
+            final GoBackend backend = owner;
+            if (backend != null) {
+                final Tunnel tunnel;
+                synchronized (backend) {
+                    tunnel = backend.currentTunnel;
+                    if (tunnel != null && backend.currentTunnelHandle != -1)
+                        backend.turnOff(backend.currentTunnelHandle);
+                }
                 if (tunnel != null) {
-                    if (owner.currentTunnelHandle != -1)
-                        owner.turnOff(owner.currentTunnelHandle);
                     tunnel.onStateChange(State.DOWN);
                 }
             }
