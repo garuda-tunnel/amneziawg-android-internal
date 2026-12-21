@@ -475,7 +475,8 @@ public final class GoBackend implements Backend {
                 final Config.Builder resolved = new Config.Builder().setInterface(config.getInterface());
                 for (final Peer peer : config.getPeers()) {
                     final Inet4Address address = selected.get(peer.getPublicKey());
-                    if (address == null) {
+                    // A repeated public-key section without an endpoint stays as written (no endpoint line).
+                    if (address == null || peer.getEndpoint().isEmpty()) {
                         resolved.addPeer(peer);
                         continue;
                     }
