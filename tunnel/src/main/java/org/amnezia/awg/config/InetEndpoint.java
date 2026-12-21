@@ -93,8 +93,8 @@ public final class InetEndpoint {
 
     /**
      * Returns whether the host parsed as a numeric IP address when this endpoint was created,
-     * i.e. needs no DNS lookup and has nothing to re-resolve. Endpoint rotation skips such
-     * endpoints. A bracketed IPv6 literal currently reports {@code false}: upstream URI parsing
+     * i.e. needs no DNS lookup and has nothing to re-resolve. A literal can still be rotated.
+     * A bracketed IPv6 literal currently reports {@code false}: upstream URI parsing
      * keeps the brackets, so it is treated as a host name.
      */
     public boolean isResolved() {

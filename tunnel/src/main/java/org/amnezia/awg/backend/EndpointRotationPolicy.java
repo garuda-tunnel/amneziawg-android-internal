@@ -23,14 +23,14 @@ import androidx.annotation.Nullable;
  * {@link Decision} (sets the endpoint, re-resolves the host) and reports the resolution result back.
  * <p>
  * Thresholds ({@code K} = the peer's {@code PersistentKeepalive}, upper bound of a range;
- * {@code RekeyTimeout} and {@code RekeyAfterTime} are the {@code [Interface]} overrides, otherwise the
- * amneziawg-go defaults of 5 s and 120 s):
+ * {@code RekeyTimeout}, {@code RekeyAfterTime} and {@code RejectAfterTime} are the {@code [Interface]}
+ * overrides, otherwise the amneziawg-go defaults of 5 s, 120 s and 180 s):
  * <ul>
  *   <li>{@link Timings#deadRxMillis()} = {@code 3 * K}: the server sends keepalives at least every
  *       {@code K} (a deployment requirement), so three missed intervals mean the inbound path is dead.</li>
- *   <li>{@link Timings#handshakeMaxAgeMillis()} = {@code RekeyAfterTime + 3 * K}: a healthy link
- *       re-handshakes every {@code RekeyAfterTime}; three keepalive intervals of slack cover a skipped
- *       round. Catches a one-way block (client to server) that appeared after the address came up:
+ *   <li>{@link Timings#handshakeMaxAgeMillis()} = {@code max(RekeyAfterTime, RejectAfterTime) + 3 * K}:
+ *       an idle initiator may re-handshake near {@code RejectAfterTime}; three keepalive intervals
+ *       provide slack. Catches a one-way block (client to server) that appeared after the address came up:
  *       inbound server initiations still move {@code rx_bytes}, but no handshake completes. Measured
  *       on the monotonic clock from the later of the last observed handshake change and the start of
  *       the current address's trial.</li>
@@ -43,7 +43,8 @@ import androidx.annotation.Nullable;
  * State model: the policy is in exactly one of four phases.
  * <ol>
  *   <li><b>trial</b>: a new address was just applied; waiting for the handshake value to change,
- *       i.e. for a handshake completed on this address. That ends the trial successfully and resets
+ *       which infers success: a late response to the previous address also counts and may roam
+ *       the peer back to it. That ends the trial successfully and resets
  *       the backoff; {@code trialMillis} without it moves on. {@code rx_bytes} growth alone does not
  *       end a trial: under a one-way block the server's initiations still move it.</li>
  *   <li><b>established</b>: the address works; the two link-dead rules are evaluated.</li>
@@ -69,6 +70,7 @@ public final class EndpointRotationPolicy {
     private static final long[] BACKOFF_MILLIS = {5_000, 10_000, 20_000, 40_000, 60_000};
     private static final long DEFAULT_REKEY_TIMEOUT_SECONDS = 5;
     private static final long DEFAULT_REKEY_AFTER_TIME_SECONDS = 120;
+    private static final long DEFAULT_REJECT_AFTER_TIME_SECONDS = 180;
     private static final long KEEPALIVE_INTERVALS = 3;
     private static final long REKEY_ATTEMPTS = 3;
 
@@ -83,10 +85,11 @@ public final class EndpointRotationPolicy {
         /**
          * Derives the thresholds for one peer. The configuration must already be validated by
          * {@code Config.Builder.build()}; this method does not re-validate beyond what it needs.
-         * A {@code RekeyTimeout} or {@code RekeyAfterTime} override whose upper bound is {@code 0}
+         * A {@code RekeyTimeout}, {@code RekeyAfterTime} or {@code RejectAfterTime} override whose upper
+         * bound is {@code 0}
          * ({@code "0"}, {@code "0-0"}) means "unset", as in amneziawg-go: the default applies.
          *
-         * @param iface the interface section (source of {@code RekeyTimeout} and {@code RekeyAfterTime})
+         * @param iface the interface section (source of the timing overrides)
          * @param peer  the peer (source of {@code PersistentKeepalive}, must be present and non-zero)
          * @return the thresholds
          * @throws IllegalArgumentException if the peer has no non-zero {@code PersistentKeepalive}
@@ -99,9 +102,10 @@ public final class EndpointRotationPolicy {
                 throw new IllegalArgumentException("Endpoint rotation requires a non-zero PersistentKeepalive");
             final long rekeyTimeout = overrideOrDefault(iface.getRekeyTimeout(), DEFAULT_REKEY_TIMEOUT_SECONDS);
             final long rekeyAfterTime = overrideOrDefault(iface.getRekeyAfterTime(), DEFAULT_REKEY_AFTER_TIME_SECONDS);
+            final long rejectAfterTime = overrideOrDefault(iface.getRejectAfterTime(), DEFAULT_REJECT_AFTER_TIME_SECONDS);
             return new Timings(
                     KEEPALIVE_INTERVALS * keepalive * 1000,
-                    (rekeyAfterTime + KEEPALIVE_INTERVALS * keepalive) * 1000,
+                    (Math.max(rekeyAfterTime, rejectAfterTime) + KEEPALIVE_INTERVALS * keepalive) * 1000,
                     REKEY_ATTEMPTS * rekeyTimeout * 1000);
         }
 

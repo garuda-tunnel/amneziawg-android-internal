@@ -24,7 +24,7 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertThrows;
 
 /**
- * Covers the rotation state machine over simulated time (1 s polls, default timings, K = 25 s:
+ * Covers the rotation state machine over simulated time (1 s polls, fixed test timings, K = 25 s:
  * dead 75 s, trial 15 s, handshake max age 195 s). Time is simulated: {@code nowMillis} is the
  * monotonic clock (starts at 0 unless stated), {@code latestHandshakeEpochMillis} is the opaque
  * wall-clock value amneziawg-go reports (chosen freely per scenario). Does not cover the backend wiring.
@@ -83,12 +83,12 @@ public class EndpointRotationPolicyTest {
 
     @Test
     public void timings_from_single_keepalive() throws BadConfigException {
-        assertEquals(new Timings(75_000, 195_000, 15_000), timings("25", null, null));
+        assertEquals(new Timings(75_000, 255_000, 15_000), timings("25", null, null));
     }
 
     @Test
     public void timings_from_keepalive_range_and_overrides() throws BadConfigException {
-        assertEquals(new Timings(75_000, 175_000, 12_000), timings("15-25", "3-4", "100"));
+        assertEquals(new Timings(75_000, 255_000, 12_000), timings("15-25", "3-4", "100"));
     }
 
     /**
@@ -97,10 +97,22 @@ public class EndpointRotationPolicyTest {
      */
     @Test
     public void timings_zero_override_means_default() throws BadConfigException {
-        assertEquals(new Timings(75_000, 195_000, 15_000), timings("25", "0", "0"));
-        assertEquals(new Timings(75_000, 195_000, 15_000), timings("25", "0-0", "0-0"));
-        assertEquals(new Timings(75_000, 195_000, 12_000), timings("25", "4", "0"));
-        assertEquals(new Timings(75_000, 79_000, 15_000), timings("25", "0", "4"));
+        assertEquals(new Timings(75_000, 255_000, 15_000), timings("25", "0", "0"));
+        assertEquals(new Timings(75_000, 255_000, 15_000), timings("25", "0-0", "0-0"));
+        assertEquals(new Timings(75_000, 255_000, 12_000), timings("25", "4", "0"));
+        assertEquals(new Timings(75_000, 255_000, 15_000), timings("25", "0", "4"));
+    }
+
+    /** The largest reject timeout bounds a healthy idle initiator's handshake age. */
+    @Test
+    public void timings_use_reject_after_time_upper_bound() throws BadConfigException {
+        final Interface iface = new Interface.Builder().parsePrivateKey(PRIVATE_KEY)
+                .setRekeyAfterTime("100").setRejectAfterTime("190-200").build();
+        final Peer peer = new Peer.Builder().parsePublicKey(PUBLIC_KEY).setPersistentKeepalive("25").build();
+        assertEquals(new Timings(75_000, 275_000, 15_000), Timings.from(iface, peer));
+        final Interface zero = new Interface.Builder().parsePrivateKey(PRIVATE_KEY)
+                .setRekeyAfterTime("200").setRejectAfterTime("0-0").build();
+        assertEquals(new Timings(75_000, 275_000, 15_000), Timings.from(zero, peer));
     }
 
     @Test
