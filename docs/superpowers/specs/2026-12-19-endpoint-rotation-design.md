@@ -51,6 +51,9 @@ Let `K` be the peer's `PersistentKeepalive` (seconds). `RekeyTimeout` and `Rekey
   2. after at least one handshake: the latest handshake is older than `RekeyAfterTime + 3 × K`. This covers a one-way block (client to server): server handshake initiations still reach the client and move `rx_bytes`, but the handshake never completes. A healthy link re-handshakes every `RekeyAfterTime` because the client's own keepalives count as sends.
 - **New address did not come up**: no handshake completed after the switch within `3 × RekeyTimeout` (three initiation attempts). A trial needs a completed handshake, not just `rx_bytes` growth: under a one-way block server initiations still move `rx_bytes`.
 - The handshake-age rule (2) measures from the later of the latest handshake and the start of the current address's trial, so a freshly switched address gets a full window.
+- **Clocks.** All durations are measured on a monotonic clock (`SystemClock.elapsedRealtime`), so wall-clock corrections cannot stall or fake a decision. The handshake timestamp from amneziawg-go (wall clock) is never compared with the current time; the policy only observes when its value changes and timestamps that observation on the monotonic clock. A handshake observed after the trial deadline because a poll was delayed (e.g. device doze) still counts as success: the address works, the deadline only bounds waiting.
+- `RekeyTimeout` / `RekeyAfterTime` overrides whose upper bound is 0 mean "unset" (amneziawg-go treats an all-zero range as unset), so the defaults apply.
+- A decrease of `rx_bytes` resets the baseline but is not inbound traffic.
 
 No threshold is a user setting. Fixed constants: poll period 1 s, backoff 5, 10, 20, 40, 60 s (cap), at most 16 addresses taken from one resolution (DNS answer size is external input).
 
