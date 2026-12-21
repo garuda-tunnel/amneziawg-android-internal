@@ -334,36 +334,37 @@ public final class GoBackend implements Backend {
     }
 
     /**
-     * Resolves an endpoint's host on the underlying network, which the tunnel's DNS settings do not
+     * Resolves an endpoint's host on eligible underlying networks, validated ones first, which the tunnel's DNS settings do not
      * reach (the app is not excluded from its own VPN). Answers an empty list when no such network
      * exists or the lookup fails; the monitor then keeps the previous addresses.
      */
     private List<Inet4Address> resolveOnUnderlyingNetwork(final InetEndpoint endpoint) {
         final ConnectivityManager connectivity = context.getSystemService(ConnectivityManager.class);
-        @Nullable Network underlying = null;
+        final List<Network> validated = new ArrayList<>();
+        final List<Network> unvalidated = new ArrayList<>();
         if (connectivity != null) {
             for (final Network network : connectivity.getAllNetworks()) {
                 final NetworkCapabilities capabilities = connectivity.getNetworkCapabilities(network);
                 if (capabilities != null && capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                         && capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) {
-                    underlying = network;
-                    break;
+                    (capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                            ? validated : unvalidated).add(network);
                 }
             }
         }
-        if (underlying == null) {
-            Log.w(TAG, "rotation: no underlying network to resolve " + endpoint.getHost());
-            return Collections.emptyList();
+        validated.addAll(unvalidated);
+        for (final Network network : validated) {
+            try {
+                final List<Inet4Address> addresses = new ArrayList<>(
+                        endpoint.resolveAllIpv4(network::getAllByName, MAX_ROTATION_ADDRESSES));
+                if (!addresses.isEmpty()) {
+                    Collections.shuffle(addresses);
+                    return addresses;
+                }
+            } catch (final UnknownHostException ignored) { }
         }
-        try {
-            final List<Inet4Address> addresses = new ArrayList<>(
-                    endpoint.resolveAllIpv4(underlying::getAllByName, MAX_ROTATION_ADDRESSES));
-            Collections.shuffle(addresses);
-            return addresses;
-        } catch (final UnknownHostException e) {
-            Log.w(TAG, "rotation: failed to resolve " + endpoint.getHost() + ": " + e.getMessage());
-            return Collections.emptyList();
-        }
+        Log.w(TAG, "rotation: no underlying network could resolve " + endpoint.getHost());
+        return Collections.emptyList();
     }
 
     /**
