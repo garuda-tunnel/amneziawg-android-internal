@@ -217,6 +217,11 @@ public final class EndpointRotationPolicy {
         return lastReason;
     }
 
+    /** Whether the next switch is waiting for its backoff deadline. */
+    boolean backoffPending() {
+        return switchPending;
+    }
+
     /**
      * Feeds one poll of the peer's counters.
      *

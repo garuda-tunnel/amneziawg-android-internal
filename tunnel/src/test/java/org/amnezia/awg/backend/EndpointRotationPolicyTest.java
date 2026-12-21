@@ -22,6 +22,8 @@ import java.util.List;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertThrows;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
 
 /**
  * Covers the rotation state machine over simulated time (1 s polls, fixed test timings, K = 25 s:
@@ -450,6 +452,19 @@ public class EndpointRotationPolicyTest {
         assertEquals(WAIT, policy.onSample(32, WALL, 46_000)); // trial succeeds, counter then freezes
         // Silence ends the link at 46 s + 75 s = 121 s; with the backoff reset the wait is 5 s (not 20 s).
         assertEquals(126_000, decisionTime(policy, 32, 47_000));
+    }
+
+    /** A literal round signals backoff exactly while its next switch is pending. */
+    @Test
+    public void literal_backoff_is_observable_at_round_end() {
+        final EndpointRotationPolicy policy = policy(false, A1);
+        assertFalse(policy.backoffPending());
+        assertEquals(WAIT, policy.onSample(0, 0, 15_000));
+        assertTrue(policy.backoffPending());
+        assertEquals(WAIT, policy.onSample(0, 0, 16_000));
+        assertTrue(policy.backoffPending());
+        assertEquals(switchTo(A1), policy.onSample(0, 0, 20_000));
+        assertFalse(policy.backoffPending());
     }
 
     @Test

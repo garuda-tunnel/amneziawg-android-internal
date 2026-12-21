@@ -179,7 +179,10 @@ final class EndpointRotationMonitor {
                 continue;
             final EndpointRotationPolicy policy = policy(key, peer);
             final InetAddress previous = policy.current();
+            final boolean wasBackingOff = policy.backoffPending();
             final Decision decision = policy.onSample(sample.rxBytes(), sample.latestHandshakeEpochMillis(), now);
+            if (!wasBackingOff && policy.backoffPending())
+                Log.w(TAG, "rotation " + tunnelName + " peer=" + key.toBase64() + " full round failed; backing off");
             switch (decision.kind()) {
                 case SWITCH -> {
                     if (!active())
