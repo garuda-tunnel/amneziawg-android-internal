@@ -250,10 +250,12 @@ func ping(t *testing.T, pair testPair, from int) {
 // that starts with public_key=pubKeyHex in dev's IpcGet output.
 func uapiValue(t *testing.T, dev *device.Device, pubKeyHex, key string) string {
 	t.Helper()
-	config, err := dev.IpcGet()
-	if err != nil {
-		t.Fatalf("IpcGet: %v", err)
-	}
+	return uapiValueFromConfig(t, mustIpcGet(t, dev), pubKeyHex, key)
+}
+
+// uapiValueFromConfig reads a peer value from a single UAPI snapshot.
+func uapiValueFromConfig(t *testing.T, config, pubKeyHex, key string) string {
+	t.Helper()
 	value := ""
 	peer := ""
 	for line := range strings.SplitSeq(config, "\n") {
@@ -427,4 +429,57 @@ func mustKey(t *testing.T, pubKeyHex string) device.NoisePublicKey {
 		t.Fatalf("decoding public key %q: %v", pubKeyHex, err)
 	}
 	return key
+}
+
+// TestHealthyIdleHandshakeAge exercises the short UAPI timing overrides with
+// server keepalives suppressing the client's longer persistent keepalive timer.
+func TestHealthyIdleHandshakeAge(t *testing.T) {
+	const rekeyAfter, rejectAfter, clientKeepalive = 1, 14, 2
+	pair, pubKeys := genTestPair(t)
+	for i := range pair {
+		cfg := "rekey_after_time=1\nreject_after_time=14\nkeepalive_timeout=1\nrekey_timeout=1\n"
+		if err := pair[i].dev.IpcSet(cfg); err != nil {
+			t.Fatalf("device %d timings: %v", i, err)
+		}
+	}
+	ping(t, pair, 0)
+	for i, interval := range []int{clientKeepalive, 1} {
+		cfg := fmt.Sprintf("public_key=%s\npersistent_keepalive_interval=%d\n", pubKeys[i], interval)
+		if err := pair[i].dev.IpcSet(cfg); err != nil {
+			t.Fatalf("device %d keepalive: %v", i, err)
+		}
+	}
+	start := time.Now()
+	deadline := start.Add((rejectAfter + 2) * time.Second)
+	limit := (max(rekeyAfter, rejectAfter) + 3*clientKeepalive) * time.Second
+	var oldest time.Duration
+	var first, last int64
+	for time.Now().Before(deadline) {
+		config := mustIpcGet(t, pair[0].dev)
+		sec, err := strconv.ParseInt(uapiValueFromConfig(t, config, pubKeys[0], "last_handshake_time_sec"), 10, 64)
+		if err != nil || sec == 0 {
+			t.Fatalf("invalid handshake seconds %d: %v", sec, err)
+		}
+		nsec, err := strconv.ParseInt(uapiValueFromConfig(t, config, pubKeys[0], "last_handshake_time_nsec"), 10, 64)
+		if err != nil {
+			t.Fatalf("invalid handshake nanoseconds: %v", err)
+		}
+		stamp := time.Unix(sec, nsec)
+		if first == 0 {
+			first = stamp.UnixNano()
+		}
+		last = stamp.UnixNano()
+		age := time.Since(stamp)
+		oldest = max(oldest, age)
+		if age > limit {
+			t.Fatalf("handshake age %v exceeds %v", age, limit)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if last == first {
+		t.Fatal("idle link did not re-handshake during the observation window")
+	}
+	if oldest <= (rekeyAfter+3*clientKeepalive)*time.Second {
+		t.Fatalf("idle scenario did not exceed the old threshold: oldest %v", oldest)
+	}
 }
