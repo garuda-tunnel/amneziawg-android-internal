@@ -185,7 +185,7 @@ public final class EndpointRotationPolicy {
 
 State machine (the tests pin it):
 - Constructor: `addresses` non-empty (already shuffled by caller), `current()` = first, starts a trial at `nowMillis` with `rxBytes` as baseline.
-- `onSample`: if a switch is pending and `now < notBefore` -> `WAIT`; when it falls due -> start trial on `current()`, baseline = this sample's rx, return `SWITCH`. If rx changed: record time; a running trial succeeds and backoff resets. Trial running and `now - trialStart >= trialMillis` -> advance. No trial and (`now - lastRxChange >= deadRxMillis` or (`handshake > 0` and `now - handshake >= handshakeMaxAgeMillis`)) -> advance. Otherwise `WAIT`.
+- `onSample`: superseded by spec "Definitions" (rulings R11-R14: trial succeeds on a changed handshake value, monotonic `nowMillis`, handshake value opaque); the implementation's class Javadoc is authoritative.
 - Advance: next index -> trial, return `SWITCH(next)` with baseline = this sample's rx. Past the end: `resolvable` -> return `RESOLVE` and answer `WAIT` until `onResolved`; not resolvable -> index 0, pending switch after the current backoff step, return `WAIT`.
 - `onResolved`: non-empty list replaces addresses (empty = failed resolve, keep old); index 0; pending switch after the current backoff step; step advances (5, 10, 20, 40, 60, 60, ... s); return `WAIT`.
 
