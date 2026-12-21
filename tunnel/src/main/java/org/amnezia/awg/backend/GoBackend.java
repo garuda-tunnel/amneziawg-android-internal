@@ -61,7 +61,8 @@ public final class GoBackend implements Backend {
     @Nullable private static AlwaysOnCallback alwaysOnCallback;
     private static GhettoCompletableFuture<VpnService> vpnService = new GhettoCompletableFuture<>();
     private final Context context;
-    @Nullable private Config currentConfig;
+    private final Object transitionLock = new Object();
+    @Nullable private volatile Config currentConfig;
     @Nullable private volatile Tunnel currentTunnel;
     private volatile int currentTunnelHandle = -1;
     @Nullable private Thread statusThread;
@@ -387,31 +388,34 @@ public final class GoBackend implements Backend {
      */
     @Override
     public State setState(final Tunnel tunnel, State state, @Nullable final Config config) throws Exception {
-        final State originalState = getState(tunnel);
+        synchronized (transitionLock) {
+            final State originalState = getState(tunnel);
 
-        if (state == State.TOGGLE)
-            state = originalState == State.UP ? State.DOWN : State.UP;
-        if (state == originalState && tunnel == currentTunnel && config == currentConfig)
-            return originalState;
-        if (state == State.UP) {
-            final Config originalConfig = currentConfig;
-            final Tunnel originalTunnel = currentTunnel;
-            if (currentTunnel != null)
-                setStateInternal(currentTunnel, null, State.DOWN);
-            try {
-                setStateInternal(tunnel, config, state);
-            } catch (final Exception e) {
+            if (state == State.TOGGLE)
+                state = originalState == State.UP ? State.DOWN : State.UP;
+            if (state == originalState && tunnel == currentTunnel && config == currentConfig)
+                return originalState;
+            if (state == State.UP) {
+                final Config originalConfig = currentConfig;
+                final Tunnel originalTunnel = currentTunnel;
                 if (originalTunnel != null)
-                    setStateInternal(originalTunnel, originalConfig, State.UP);
-                throw e;
+                    setStateInternal(originalTunnel, null, State.DOWN, false);
+                try {
+                    setStateInternal(tunnel, config, state, false);
+                } catch (final Exception e) {
+                    if (originalTunnel != null)
+                        setStateInternal(originalTunnel, originalConfig, State.UP, false);
+                    throw e;
+                }
+            } else if (state == State.DOWN && tunnel == currentTunnel) {
+                setStateInternal(tunnel, null, State.DOWN, true);
             }
-        } else if (state == State.DOWN && tunnel == currentTunnel) {
-            setStateInternal(tunnel, null, State.DOWN);
+            return getState(tunnel);
         }
-        return getState(tunnel);
     }
 
-    private void setStateInternal(final Tunnel tunnel, @Nullable final Config config, final State state)
+    private void setStateInternal(final Tunnel tunnel, @Nullable final Config config, final State state,
+                                  final boolean stopService)
             throws Exception {
         Log.i(TAG, "Bringing tunnel " + tunnel.getName() + ' ' + state);
 
@@ -614,9 +618,11 @@ public final class GoBackend implements Backend {
             stopStatusJob();
             int handleToClose = currentTunnelHandle;
             turnOff(handleToClose);
-            try {
-                vpnService.get(0, TimeUnit.NANOSECONDS).stopSelf();
-            } catch (final TimeoutException ignored) { }
+            if (stopService) {
+                try {
+                    vpnService.get(0, TimeUnit.NANOSECONDS).stopSelf();
+                } catch (final TimeoutException ignored) { }
+            }
         }
 
         tunnel.onStateChange(state);
