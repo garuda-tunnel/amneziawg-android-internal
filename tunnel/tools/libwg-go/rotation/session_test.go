@@ -302,6 +302,64 @@ func TestTrialDeadlinesAndThreeMisses(t *testing.T) {
 	}
 }
 
+// TestTrialReplyUsesArrivalTime covers a deadline and reply delivery racing.
+// Retirement synchronizes with a TUN writer that has stamped but not yet
+// published its reply; the worker must judge the timestamp, not the select case.
+func TestTrialReplyUsesArrivalTime(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		arrival time.Duration
+		next    time.Duration
+	}{
+		{"before deadline", 10*time.Second - time.Nanosecond, 30 * time.Second},
+		{"on deadline", 10 * time.Second, 10 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := &engineHarness{t: t, clock: &engineClock{now: engineEpoch, timers: make(map[*engineTimer]time.Time)}}
+				sent := make(chan time.Time, 4)
+				p := enginePeer(1, engineA)
+				s, err := Start(h.clock, engineSource, 0, []PeerConfig{p}, func(_, _ netip.Addr) (<-chan ProbeReply, func(), error) {
+					now := h.clock.Now()
+					sent <- now
+					replies := make(chan ProbeReply, 1)
+					return replies, sync.OnceFunc(func() {
+						if now.Equal(engineEpoch) && !h.clock.Now().Before(engineEpoch.Add(10*time.Second)) {
+							replies <- ProbeReply{At: engineEpoch.Add(tc.arrival)}
+						}
+					}), nil
+				}, func(_ string, _ netip.AddrPort) error { return nil }, Log{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer s.Stop()
+				checkSent := func(at time.Duration) {
+					t.Helper()
+					select {
+					case got := <-sent:
+						if got.Sub(engineEpoch) != at {
+							t.Fatalf("probe sent at %v, want %v", got.Sub(engineEpoch), at)
+						}
+					default:
+						t.Fatalf("no probe sent at %v", at)
+					}
+				}
+				synctest.Wait()
+				checkSent(0)
+				h.at(10 * time.Second)
+				if tc.next > 10*time.Second {
+					h.at(tc.next - time.Nanosecond)
+					if len(sent) != 0 {
+						t.Fatal("pre-deadline arrival was treated as a miss")
+					}
+					h.at(tc.next)
+				}
+				checkSent(tc.next)
+			})
+		})
+	}
+}
+
 // TestApplyFailureDoesNotProbeFailedCandidate requires the next successful
 // switch to use the last applied endpoint and distinguish update failure.
 func TestApplyFailureDoesNotProbeFailedCandidate(t *testing.T) {
@@ -338,6 +396,11 @@ func TestApplyFailureDoesNotProbeFailedCandidate(t *testing.T) {
 // TestBlockedPeerDoesNotHoldOtherPeerAndStopJoins requires Stop to retire
 // another peer's live ticket before joining a blocked synchronous endpoint update.
 func TestBlockedPeerDoesNotHoldOtherPeerAndStopJoins(t *testing.T) {
+	t.Run("native apply", testStopJoinsNativeApply)
+	t.Run("resolution wait", testResolutionDoesNotHoldOtherPeer)
+}
+
+func testStopJoinsNativeApply(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		p, q := enginePeer(1, engineA, engineB), enginePeer(2, engineC)
 		unblock := make(chan struct{})
@@ -384,5 +447,303 @@ func TestBlockedPeerDoesNotHoldOtherPeerAndStopJoins(t *testing.T) {
 		}
 		h.at(100 * time.Second)
 		h.noProbeOrUpdate()
+	})
+}
+
+func testResolutionDoesNotHoldOtherPeer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p, q := enginePeer(1, engineA), enginePeer(2, engineB, engineC)
+		p.Resolve = true
+		h := startEngine(t, 0, nil, p, q)
+		for _, seconds := range []time.Duration{0, 10, 15} {
+			at := seconds * time.Second
+			h.at(at)
+			seen := make(map[netip.Addr]netip.AddrPort)
+			for range 2 {
+				select {
+				case probe := <-h.probes:
+					if got := probe.sent.Sub(engineEpoch); got != at {
+						t.Fatalf("probe sent at %v, want %v", got, at)
+					}
+					seen[probe.target] = probe.endpoint
+				default:
+					t.Fatalf("missing probe at %v", at)
+				}
+			}
+			if seen[p.Target] != engineA || seen[q.Target] != engineB {
+				t.Fatalf("unexpected probe paths at %v: %v", at, seen)
+			}
+		}
+		h.at(20 * time.Second)
+		req := h.request(p)
+		h.update(q, engineC)
+		trial := h.takeProbe(q, engineC, 20*time.Second)
+		h.reply(trial)
+		checkRetired(t, trial)
+		h.session.Stop()
+		if len(h.clock.timers) != 0 {
+			t.Fatal("Stop returned with live timers")
+		}
+		if h.session.SubmitResolution(req, []netip.AddrPort{engineB}) {
+			t.Fatal("accepted a request after Stop")
+		}
+		h.noRequests()
+		h.at(100 * time.Second)
+		h.noProbeOrUpdate()
+	})
+}
+
+func (h *engineHarness) request(p PeerConfig) ResolveRequest {
+	h.t.Helper()
+	reqs := h.session.PollResolutionRequests()
+	if len(reqs) != 1 || reqs[0].PublicKeyHex != p.PublicKeyHex || reqs[0].ID <= 0 {
+		h.t.Fatalf("expected one resolution request for %s, got %+v", p.PublicKeyHex, reqs)
+	}
+	h.noRequests()
+	return reqs[0]
+}
+
+func (h *engineHarness) noRequests() {
+	h.t.Helper()
+	if reqs := h.session.PollResolutionRequests(); len(reqs) != 0 {
+		h.t.Fatalf("unexpected resolution requests: %+v", reqs)
+	}
+}
+
+// missThree consumes all three probes without replies, leaving the final
+// deadline for the test to observe as a switch, request, or backoff.
+func (h *engineHarness) missThree(p PeerConfig, endpoint netip.AddrPort, from time.Duration) {
+	h.t.Helper()
+	for _, offset := range []time.Duration{0, 10, 15} {
+		at := from + offset*time.Second
+		h.at(at)
+		h.takeProbe(p, endpoint, at)
+		h.noProbeOrUpdate()
+	}
+}
+
+// TestResolutionBackoffAndCap pins request expiry, successive failed-round
+// delays, and the list used by the next scan after accepted results.
+func TestResolutionBackoffAndCap(t *testing.T) {
+	t.Run("expiry and backoff", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			p := enginePeer(1, engineA)
+			p.Resolve = true
+			h := startEngine(t, 0, nil, p)
+			var at time.Duration
+			var previous ResolveRequest
+			for i, delay := range []time.Duration{5, 10, 20, 40, 60, 60} {
+				h.missThree(p, engineA, at)
+				at += 20 * time.Second
+				h.at(at - time.Nanosecond)
+				h.noRequests()
+				h.at(at)
+				req := h.request(p)
+				if req.ID <= previous.ID || h.session.SubmitResolution(previous, nil) {
+					t.Fatalf("stale or non-increasing token: old %+v, new %+v", previous, req)
+				}
+				previous = req
+				switch i {
+				case 0:
+					at += 8 * time.Second
+					h.at(at - time.Nanosecond)
+					h.noProbeOrUpdate()
+					h.noRequests()
+					h.at(at)
+					if h.session.SubmitResolution(req, []netip.AddrPort{engineB}) {
+						t.Fatal("accepted resolution at the 8 s deadline")
+					}
+				case 1:
+					at += 8*time.Second - time.Nanosecond
+					h.at(at)
+					fallthrough
+				default:
+					if !h.session.SubmitResolution(req, nil) || h.session.SubmitResolution(req, nil) {
+						t.Fatal("expected exactly one acknowledgement for an empty live result")
+					}
+					synctest.Wait()
+				}
+				at += delay * time.Second
+				h.at(at - time.Nanosecond)
+				h.noProbeOrUpdate()
+				h.noRequests()
+				h.at(at)
+			}
+			h.reply(h.takeProbe(p, engineA, at))
+			for _, offset := range []time.Duration{30, 35, 40} {
+				h.at(at + offset*time.Second)
+				h.takeProbe(p, engineA, at+offset*time.Second)
+			}
+			at += 45 * time.Second
+			h.at(at)
+			if !h.session.SubmitResolution(h.request(p), nil) {
+				t.Fatal("could not acknowledge next round")
+			}
+			synctest.Wait()
+			h.at(at + 5*time.Second - time.Nanosecond)
+			h.noProbeOrUpdate()
+			h.at(at + 5*time.Second)
+			h.takeProbe(p, engineA, at+5*time.Second)
+		})
+	})
+
+	t.Run("fresh result copied and capped", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			p := enginePeer(1, engineA)
+			p.Resolve = true
+			h := startEngine(t, 0, nil, p)
+			h.missThree(p, engineA, 0)
+			h.at(20 * time.Second)
+			req := h.request(p)
+			wrong := req
+			wrong.PublicKeyHex = enginePeer(2, engineA).PublicKeyHex
+			if h.session.SubmitResolution(wrong, []netip.AddrPort{engineA}) {
+				t.Fatal("different peer accepted the request")
+			}
+			candidates := []netip.AddrPort{engineB}
+			for i := 3; i <= 21; i++ {
+				candidates = append(candidates, netip.AddrPortFrom(netip.AddrFrom4([4]byte{192, 0, 2, byte(i)}), 51820))
+			}
+			addresses := append([]netip.AddrPort{engineB, netip.MustParseAddrPort("[2001:db8::1]:51820")}, candidates...)
+			if !h.session.SubmitResolution(req, addresses) {
+				t.Fatal("live request rejected")
+			}
+			for i := range addresses {
+				addresses[i] = engineA
+			}
+			synctest.Wait()
+			at := 25 * time.Second
+			for _, endpoint := range candidates[:16] {
+				h.at(at)
+				h.update(p, endpoint)
+				h.missThree(p, endpoint, at)
+				h.noRequests()
+				at += 20 * time.Second
+			}
+			h.at(at)
+			h.request(p)
+			h.noProbeOrUpdate()
+		})
+	})
+
+	t.Run("literal skips resolution", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			p := enginePeer(1, engineA)
+			h := startEngine(t, 0, nil, p)
+			h.missThree(p, engineA, 0)
+			h.at(20 * time.Second)
+			h.noRequests()
+			h.at(25*time.Second - time.Nanosecond)
+			h.noProbeOrUpdate()
+			h.at(25 * time.Second)
+			h.takeProbe(p, engineA, 25*time.Second)
+			h.noRequests()
+		})
+	})
+}
+
+// TestNetworkResetRetiresPendingWork requires a new trial on the live endpoint
+// and cancellation of unaccepted requests without losing already committed data.
+func TestNetworkResetRetiresPendingWork(t *testing.T) {
+	t.Run("probe and scan position", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			p := enginePeer(1, engineA, engineB, engineC)
+			h := startEngine(t, 0, nil, p)
+			h.missThree(p, engineA, 0)
+			h.at(20 * time.Second)
+			h.update(p, engineB)
+			old := h.takeProbe(p, engineB, 20*time.Second)
+			h.at(21 * time.Second)
+			h.session.Reset()
+			synctest.Wait()
+			checkRetired(t, old)
+			h.takeProbe(p, engineB, 21*time.Second)
+			h.reply(old)
+			for _, at := range []time.Duration{31 * time.Second, 36 * time.Second} {
+				h.at(at)
+				h.takeProbe(p, engineB, at)
+				h.noProbeOrUpdate()
+			}
+			h.at(41 * time.Second)
+			h.update(p, engineC)
+			h.missThree(p, engineC, 41*time.Second)
+			h.at(61 * time.Second)
+			h.update(p, engineA)
+			h.missThree(p, engineA, 61*time.Second)
+			h.at(81 * time.Second)
+			h.request(p)
+			h.noProbeOrUpdate()
+		})
+	})
+
+	t.Run("token invalidated but accepted list retained", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			p := enginePeer(1, engineA)
+			p.Resolve = true
+			h := startEngine(t, 0, nil, p)
+			h.missThree(p, engineA, 0)
+			h.at(20 * time.Second)
+			retired := h.request(p)
+			h.session.Reset()
+			if h.session.SubmitResolution(retired, []netip.AddrPort{engineC}) {
+				t.Fatal("reset did not invalidate the unresolved token")
+			}
+			h.missThree(p, engineA, 20*time.Second)
+			h.at(40 * time.Second)
+			req := h.request(p)
+			if !h.session.SubmitResolution(req, []netip.AddrPort{engineB}) {
+				t.Fatal("live request rejected")
+			}
+			h.session.Reset()
+			h.missThree(p, engineA, 40*time.Second)
+			h.at(60 * time.Second)
+			h.update(p, engineB)
+			h.takeProbe(p, engineB, 60*time.Second)
+			h.noRequests()
+		})
+	})
+
+	t.Run("coalesces while native apply is stalled", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			p := enginePeer(1, engineA, engineB)
+			unblock := make(chan struct{})
+			release := sync.OnceFunc(func() { close(unblock) })
+			defer release()
+			h := startEngine(t, 0, func(_ string, _ netip.AddrPort) error {
+				<-unblock
+				return nil
+			}, p)
+			h.missThree(p, engineA, 0)
+			h.at(20 * time.Second)
+			h.update(p, engineB)
+			for range 10 {
+				h.session.Reset()
+				h.noRequests()
+				if h.session.SubmitResolution(ResolveRequest{p.PublicKeyHex, 1}, nil) {
+					t.Fatal("accepted a token without a request")
+				}
+			}
+			release()
+			synctest.Wait()
+			h.takeProbe(p, engineB, 20*time.Second)
+			h.noProbeOrUpdate()
+		})
+	})
+
+	t.Run("retains the backoff level", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			p := enginePeer(1, engineA)
+			h := startEngine(t, 0, nil, p)
+			h.missThree(p, engineA, 0)
+			h.at(20 * time.Second)
+			h.at(22 * time.Second)
+			h.session.Reset()
+			h.missThree(p, engineA, 22*time.Second)
+			h.at(42 * time.Second)
+			h.at(52*time.Second - time.Nanosecond)
+			h.noProbeOrUpdate()
+			h.at(52 * time.Second)
+			h.takeProbe(p, engineA, 52*time.Second)
+		})
 	})
 }

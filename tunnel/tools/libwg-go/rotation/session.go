@@ -6,8 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
-	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -27,7 +27,8 @@ type PeerConfig struct {
 	Resolve      bool
 }
 
-// ResolveRequest identifies one attempt to refresh a peer's candidates.
+// ResolveRequest identifies one attempt to refresh a peer's candidates. The
+// token is single-use and expires 8 seconds after the request is issued.
 type ResolveRequest struct {
 	PublicKeyHex string
 	ID           int64
@@ -73,6 +74,7 @@ type Session struct {
 	probe        ProbeFunc
 	apply        ApplyEndpoint
 	log          Log
+	peers        map[string]*rotationPeer
 	stop         chan struct{}
 	stopOnce     sync.Once
 	workers      sync.WaitGroup
@@ -92,44 +94,87 @@ func Start(clock Clock, source netip.Addr, rekeyTimeout time.Duration, peers []P
 	if rekeyTimeout == 0 {
 		rekeyTimeout = 5 * time.Second
 	}
-	s := &Session{clock: clock, source: source, trialTimeout: max(10*time.Second, 2*rekeyTimeout), probe: probe, apply: apply, log: log, stop: make(chan struct{})}
-	keys := make(map[string]bool, len(peers))
+	s := &Session{
+		clock: clock, source: source, trialTimeout: max(10*time.Second, 2*rekeyTimeout),
+		probe: probe, apply: apply, log: log, stop: make(chan struct{}),
+		peers: make(map[string]*rotationPeer, len(peers)),
+	}
 	targets := make(map[netip.Addr]bool, len(peers))
-	workers := make([]*rotationPeer, 0, len(peers))
 	for _, p := range peers {
-		if p.PublicKeyHex == "" || keys[p.PublicKeyHex] || !p.Target.Is4() || targets[p.Target] {
+		if p.PublicKeyHex == "" || s.peers[p.PublicKeyHex] != nil || !p.Target.Is4() || targets[p.Target] {
 			return nil, fmt.Errorf("invalid or duplicate rotation peer or target: %q, %v", p.PublicKeyHex, p.Target)
 		}
-		if len(p.Candidates) == 0 || len(p.Candidates) > MaxCandidates {
-			return nil, fmt.Errorf("rotation peer %q requires 1 to %d candidates", p.PublicKeyHex, MaxCandidates)
+		if len(p.Candidates) == 0 || !p.Candidates[0].Addr().Is4() {
+			return nil, fmt.Errorf("rotation peer %q requires an applied IPv4 candidate", p.PublicKeyHex)
 		}
-		for _, addr := range p.Candidates {
-			if !addr.Addr().Is4() {
-				return nil, fmt.Errorf("rotation peer %q has a non-IPv4 candidate: %v", p.PublicKeyHex, addr)
-			}
+		targets[p.Target] = true
+		s.peers[p.PublicKeyHex] = &rotationPeer{
+			session: s, key: p.PublicKeyHex, target: p.Target, resolve: p.Resolve,
+			applied: p.Candidates[0], candidates: copyCandidates(p.Candidates), reset: make(chan struct{}, 1),
 		}
-		keys[p.PublicKeyHex], targets[p.Target] = true, true
-		p.Candidates = slices.Clone(p.Candidates)
-		workers = append(workers, &rotationPeer{session: s, config: p, applied: p.Candidates[0]})
 	}
-	for _, p := range workers {
+	for _, p := range s.peers {
 		s.workers.Go(p.run)
 	}
 	return s, nil
 }
 
-// PollResolutionRequests returns no requests; resolution is not yet enabled.
-// It never waits on a peer worker.
-func (s *Session) PollResolutionRequests() []ResolveRequest { return nil }
-
-// SubmitResolution returns false because this session does not yet issue
-// resolution requests. It never waits on a peer worker.
-func (s *Session) SubmitResolution(request ResolveRequest, addresses []netip.AddrPort) bool {
-	return false
+// PollResolutionRequests claims and returns the live, unclaimed requests.
+// Concurrent polls cannot claim the same request. It never waits on peer I/O.
+func (s *Session) PollResolutionRequests() []ResolveRequest {
+	var requests []ResolveRequest
+	for _, p := range s.peers {
+		p.requestMu.Lock()
+		r := p.pending
+		if r != nil && !r.claimed && !s.stopped() && s.clock.Now().Before(r.deadline) {
+			r.claimed = true
+			requests = append(requests, r.request)
+		}
+		p.requestMu.Unlock()
+	}
+	return requests
 }
 
-// Reset signals a network change. Network reset handling is not yet enabled.
-func (s *Session) Reset() {}
+// SubmitResolution acknowledges a matching live request only once and commits
+// a private copy of up to MaxCandidates unique IPv4 endpoints, in input order.
+// An empty result keeps the existing list. It never waits on peer I/O.
+func (s *Session) SubmitResolution(request ResolveRequest, addresses []netip.AddrPort) bool {
+	p := s.peers[request.PublicKeyHex]
+	if p == nil || s.stopped() {
+		return false
+	}
+	candidates := copyCandidates(addresses)
+	p.requestMu.Lock()
+	defer p.requestMu.Unlock()
+	r := p.pending
+	if r == nil || r.request != request || s.stopped() || !s.clock.Now().Before(r.deadline) {
+		return false
+	}
+	if len(candidates) != 0 {
+		p.candidates = candidates
+		r.updated = true
+	}
+	p.pending = nil
+	close(r.done)
+	return true
+}
+
+// Reset retires unresolved tokens and coalesces network-change notifications.
+// Each worker starts a fresh trial of its applied endpoint; committed lists
+// survive the reset. Reset never waits on peer I/O and is inert after Stop.
+func (s *Session) Reset() {
+	for _, p := range s.peers {
+		p.requestMu.Lock()
+		if !s.stopped() {
+			p.pending = nil
+			select {
+			case p.reset <- struct{}{}:
+			default:
+			}
+		}
+		p.requestMu.Unlock()
+	}
+}
 
 // Stop signals every worker before joining any of them. It is idempotent.
 // An in-flight synchronous endpoint update may delay the join.
@@ -145,4 +190,77 @@ func (s *Session) stopped() bool {
 	default:
 		return false
 	}
+}
+
+const resolutionExpiry = 8 * time.Second
+
+// IDs are not recycled between sessions, even for the same public key.
+var nextResolutionID atomic.Int64
+
+type peerResolution struct {
+	request  ResolveRequest
+	deadline time.Time
+	done     chan struct{}
+	claimed  bool
+	updated  bool
+}
+
+// requestMu protects token publication, claiming and list commits. The timer
+// and every blocking operation run without the lock.
+func (p *rotationPeer) awaitResolution() bool {
+	s := p.session
+	p.requestMu.Lock()
+	if !p.ready() {
+		p.requestMu.Unlock()
+		return false
+	}
+	r := &peerResolution{
+		request:  ResolveRequest{PublicKeyHex: p.key, ID: nextResolutionID.Add(1)},
+		deadline: s.clock.Now().Add(resolutionExpiry),
+		done:     make(chan struct{}),
+	}
+	p.pending = r
+	p.requestMu.Unlock()
+
+	timer := s.clock.NewTimer(r.deadline.Sub(s.clock.Now()))
+	defer timer.Stop()
+	interrupted := false
+	select {
+	case <-s.stop:
+		interrupted = true
+	case <-p.reset:
+		interrupted = true
+	case <-r.done:
+	case <-timer.C():
+	}
+
+	p.requestMu.Lock()
+	if p.pending == r {
+		p.pending = nil
+	}
+	updated := r.updated
+	p.requestMu.Unlock()
+	if interrupted || !p.ready() {
+		return false
+	}
+	if !updated && s.log.Warnf != nil {
+		s.log.Warnf("rotation peer %s received no fresh IPv4 candidates", p.key)
+	}
+	return true
+}
+
+func copyCandidates(addresses []netip.AddrPort) []netip.AddrPort {
+	candidates := make([]netip.AddrPort, 0, min(len(addresses), MaxCandidates))
+	seen := make(map[netip.AddrPort]bool, cap(candidates))
+	for _, addr := range addresses {
+		if !addr.Addr().Is4() || seen[addr] {
+			continue
+		}
+		seen[addr] = true
+		candidates = append(candidates, addr)
+		if len(candidates) == MaxCandidates {
+			break
+		}
+	}
+	return candidates
 }
