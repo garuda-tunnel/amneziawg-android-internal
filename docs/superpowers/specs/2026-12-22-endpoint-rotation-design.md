@@ -44,12 +44,12 @@ The previous design inferred liveness from `rx_bytes` growth and handshake timer
 - **Server side.** An in-place switch keeps the client's source port. If several public addresses DNAT to one `server:port`, the conntrack reply tuple collides. Deployments must DNAT each public address to a distinct server address, or SNAT at ingress. The server needs no keepalive setting for rotation. It must answer ICMP Echo for the chosen probe target, either its tunnel IP or the egress path to an external target.
 - Re-resolution uses the underlying (non-VPN) network, because the app's own DNS goes into the tunnel while it is up. Go cannot reach that network on its own, so resolution stays in Java.
 - One tunnel is active at a time (`GoBackend.currentTunnel`).
-- Rotation is a `GoBackend` (userspace) feature. `AwgQuickBackend` refuses UP of a config with any probe target, with `BackendException.Reason.ENDPOINT_ROTATION_UNSUPPORTED`. This is kept from the current branch.
+- Rotation is a `GoBackend` (userspace) feature. `AwgQuickBackend` refuses UP of a config with any probe target, with `BackendException.Reason.ENDPOINT_ROTATION_UNSUPPORTED`. This is kept from the superseded rx/handshake implementation.
 
 ## Configuration
 
 - `[Peer]` key `EndpointRotationProbe = <IPv4 address>`. Its presence enables rotation for that peer. It is written by `toAwgQuickString()` only when set, and never passed to UAPI.
-- The interface-level `EndpointRotation` flag of the current branch is removed. It was never released, so there is no backward compatibility to keep. The keepalive requirement and its validation are removed. `PersistentKeepalive` is again an independent WireGuard option.
+- The interface-level `EndpointRotation` flag of the superseded rx/handshake implementation is removed. It was never released, so there is no backward compatibility to keep. The keepalive requirement and its validation are removed. `PersistentKeepalive` is again an independent WireGuard option.
 - Validation reports a `BadConfigException`, so the editor and importer show it like any other config error. A peer with a probe target must satisfy all of these:
   1. the peer has an `Endpoint` with a nonzero port;
   2. the target is a valid IPv4 address;
@@ -80,8 +80,8 @@ The previous design inferred liveness from `rx_bytes` growth and handshake timer
 
 ### Java side
 
-- **UP:** before `establish()`, resolve each rotating peer's host with the ordinary resolver, using the existing retry, at most 16 IPv4 addresses, shuffled. No IPv4 address fails UP with `DNS_RESOLUTION_FAILURE`. UAPI is built with the first chosen address; the current branch already does this. After `awgTurnOn`, hand each rotating peer's target, interface source address, and candidate list to Go.
-- **Re-resolution on request.** Go raises a per-peer request. The Java session picks it up within about 1 s. It resolves on the underlying network, trying INTERNET + NOT_VPN networks with VALIDATED ones first, as on the current branch. It does this on a worker separate from other peers and with a timeout, then hands the result to Go. An empty result or a timeout is reported to Go as "no new list".
+- **UP:** before `establish()`, resolve each rotating peer's host with the ordinary resolver, using the existing retry, at most 16 IPv4 addresses, shuffled. No IPv4 address fails UP with `DNS_RESOLUTION_FAILURE`. UAPI is built with the first chosen address; the superseded implementation already did this. After `awgTurnOn`, hand each rotating peer's target, interface source address, and candidate list to Go.
+- **Re-resolution on request.** Go raises a per-peer request. The Java session picks it up within about 1 s. It resolves on the underlying network, trying INTERNET + NOT_VPN networks with VALIDATED ones first, as in the superseded implementation. It does this on a worker separate from other peers and with a timeout, then hands the result to Go. An empty result or a timeout is reported to Go as "no new list".
 - **Network change** (`Application.onNetworkChange`):
   - A tunnel with at least one rotating peer is not restarted. On a network-change event, Java tells Go to reset every rotating peer's miss count, so the current address gets fresh probes.
   - The event is only a hint. If it never comes, for example because Android cannot validate a network where Google is blocked, ordinary probing still finds a dead path.
@@ -103,7 +103,7 @@ The previous design inferred liveness from `rx_bytes` growth and handshake timer
   - the resolver workers;
   - the candidate lists.
 
-  Cleanup of a failed or stale startup touches only its own session. It never touches the status job or callbacks of a newer session. This matters against `onDestroy`, the one path outside the manager's mutex. An internal DOWN before a replacement UP does not stop the VPN service; this is kept from the current branch.
+  Cleanup of a failed or stale startup touches only its own session. It never touches the status job or callbacks of a newer session. This matters against `onDestroy`, the one path outside the manager's mutex. An internal DOWN before a replacement UP does not stop the VPN service; this is kept from the superseded implementation.
 - The manager's ordering and the backend's session ownership live in JVM-testable units, with Android and native calls behind narrow seams, so their races are pinned by tests.
 
 ## Architecture
@@ -115,11 +115,11 @@ The previous design inferred liveness from `rx_bytes` growth and handshake timer
 | `api-android.go` + `jni.c` | Thin exports to: start rotation for a handle with per-peer target, source, and candidates; poll pending resolution requests; deliver a resolution result; signal network reset. Rotation stops inside `awgTurnOff`. The existing `awgSetEndpoint` export is removed if Go no longer needs Java to call it. |
 | Java session unit (`org.amnezia.awg.backend`) | Session ownership, status job, resolver workers, candidate lists for display. Pure Java with seams for JNI and Android. |
 | `GoBackend` | Android glue: `VpnService`, `ConnectivityManager`, JNI. Delegates ownership to the unit above. |
-| `InetEndpoint` | `resolveAllIpv4(resolver, max)`, kept from the branch. |
+| `InetEndpoint` | `resolveAllIpv4(resolver, max)`, kept from the superseded implementation. |
 | `Peer` / `Config` | `EndpointRotationProbe` parsing, serialization, and the validation above. |
 | UI: `PeerProxy`, peer editor/detail layouts, `TunnelDetailFragment`, `Application`, `TunnelManager` | Probe target field in the peer editor (empty = off). Details rows. Network-change routing. The operation mutex and the save-reads-actual-state rule. |
 
-Removed from the branch: `EndpointRotationPolicy`, `EndpointRotationMonitor` and their tests, the interface flag and its UI switch, the keepalive validation and its tests, the Go "gate" test, and `testOptions.unitTests.isReturnDefaultValues`.
+Removed from the superseded implementation: `EndpointRotationPolicy`, `EndpointRotationMonitor` and their tests, the interface flag and its UI switch, the keepalive validation and its tests, the Go "gate" test, and `testOptions.unitTests.isReturnDefaultValues`.
 
 ## Approaches (considered, A chosen)
 
