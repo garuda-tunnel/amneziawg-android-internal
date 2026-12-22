@@ -15,8 +15,8 @@
 //     (device/uapi.go, handlePeerLine).
 //   - Roaming stays disabled after an endpoint change: disableRoaming is set
 //     by Device.DisableSomeRoamingForBrokenMobileSemantics (device/mobilequirks.go,
-//     called from awgTurnOn) and only re-evaluated for newly created peers
-//     (device/uapi.go, handlePostConfig).
+//     called from awgTurnOn after configuring peers) and only re-evaluated for
+//     newly created peers (device/uapi.go, handlePostConfig).
 //   - IpcGet and IpcSetOperation are serialized by device.ipcMutex, so this is
 //     safe to call concurrently with UI statistics reads.
 package rotation

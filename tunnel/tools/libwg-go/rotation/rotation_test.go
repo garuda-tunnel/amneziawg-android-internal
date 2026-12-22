@@ -97,16 +97,17 @@ type countedTUN struct {
 	closes atomic.Int32
 }
 
-func (tun *countedTUN) Close() error {
-	tun.closes.Add(1)
-	return tun.Device.Close()
+func (raw *countedTUN) Close() error {
+	raw.closes.Add(1)
+	return raw.Device.Close()
 }
 
 // Timer registration is an engine barrier independent of native scheduling.
 // A healthy timer after a reply proves the engine accepted that reply.
 type integrationClock struct {
 	engineClock
-	armed chan time.Duration
+	armed    chan time.Duration
+	overflow atomic.Bool
 }
 
 func (c *integrationClock) NewTimer(d time.Duration) Timer {
@@ -114,7 +115,7 @@ func (c *integrationClock) NewTimer(d time.Duration) Timer {
 	select {
 	case c.armed <- d:
 	default:
-		panic("test did not drain engine timer registrations")
+		c.overflow.Store(true)
 	}
 	return timer
 }
@@ -126,16 +127,9 @@ func (c *integrationClock) expectTimer(t *testing.T, want time.Duration) {
 	}
 }
 
-func (c *integrationClock) advance(d time.Duration) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.now = c.now.Add(d)
-	for timer, deadline := range c.timers {
-		if !deadline.After(c.now) {
-			timer.ch <- c.now
-			delete(c.timers, timer)
-		}
-	}
+func (c *integrationClock) advance(t *testing.T, d time.Duration) {
+	t.Helper()
+	c.setTime(t, c.Now().Add(d))
 }
 
 func (c *integrationClock) active() int {
@@ -175,10 +169,10 @@ func genTestPair(t *testing.T) *testPair {
 	wrapped, probe := WrapTUN(raw, true, 17, clock.Now)
 	client := newTestNode(t, clientTUN, wrapped, clientBind, clientIP, "client")
 	responder := newTestNode(t, responderTUN, responderTUN.TUN(), responderBind, responderIP, "responder")
-	// The client must keep its explicitly selected endpoint, even though the
-	// test bind always reports the other alias as its received source address.
-	client.dev.DisableSomeRoamingForBrokenMobileSemantics()
 	configurePeer(t, client.dev, responder.key, firstPort, netip.PrefixFrom(responderIP, 32))
+	// Like awgTurnOn, disable roaming after IpcSet creates the client peer.
+	// The test bind reports the replacement alias even on the first path.
+	client.dev.DisableSomeRoamingForBrokenMobileSemantics()
 	configurePeer(t, responder.dev, client.key, clientPort, netip.PrefixFrom(clientIP, 32))
 	return &testPair{client, responder, clientBind, raw, probe, path, clock}
 }
@@ -232,7 +226,12 @@ func (p *testPair) start(t *testing.T, probe ProbeFunc) *Session {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(session.Stop)
+	t.Cleanup(func() {
+		session.Stop()
+		if p.clock.overflow.Load() {
+			t.Error("test did not drain engine timer registrations")
+		}
+	})
 	return session
 }
 
@@ -378,7 +377,7 @@ func TestRotationProbeTraversesPeerAndHealthyIdleNeedsNoKeepalive(t *testing.T) 
 	p.start(t, p.probe.Probe)
 	p.acceptProbe(t, 10*time.Second)
 	for range 4 {
-		p.clock.advance(30 * time.Second)
+		p.clock.advance(t, 30*time.Second)
 		p.acceptProbe(t, 5*time.Second)
 		p.expectEndpoint(t, firstEndpoint.String())
 	}
@@ -404,7 +403,7 @@ func TestRotationMovesAfterDirectionalPathFailure(t *testing.T) {
 			p.path.mu.Lock()
 			p.path.cut = tc.cut
 			p.path.mu.Unlock()
-			p.clock.advance(30 * time.Second)
+			p.clock.advance(t, 30*time.Second)
 			for misses := 0; misses < 3; misses++ {
 				p.clock.expectTimer(t, 5*time.Second)
 				if tc.cut == inbound {
@@ -412,7 +411,7 @@ func TestRotationMovesAfterDirectionalPathFailure(t *testing.T) {
 				}
 				await(t, p.path.dropped, "one-direction probe payload drop")
 				p.expectEndpoint(t, firstEndpoint.String())
-				p.clock.advance(5 * time.Second)
+				p.clock.advance(t, 5*time.Second)
 			}
 			p.acceptProbe(t, 10*time.Second)
 			p.expectEndpoint(t, secondEndpoint.String())
@@ -452,6 +451,9 @@ func TestRotationRejectsEchoFromWrongPeerOrWrongSource(t *testing.T) {
 				control := pingPacket(p.client.ip, otherSourceIP)
 				p.responder.send(t, control)
 				p.client.expectPacket(t, control)
+				if got := peerValue(t, mustIpcGet(t, p.client.dev), alternateKey, "endpoint"); got != firstEndpoint.String() {
+					t.Fatalf("alternate peer roamed to %s, want %s", got, firstEndpoint)
+				}
 			} else {
 				forged := echoResponse(request, otherSourceIP)
 				p.responder.send(t, forged)
@@ -459,11 +461,11 @@ func TestRotationRejectsEchoFromWrongPeerOrWrongSource(t *testing.T) {
 				// app, not be consumed as a probe reply.
 				p.client.expectPacket(t, forged)
 			}
-			p.clock.advance(10 * time.Second)
+			p.clock.advance(t, 10*time.Second)
 			for range 2 {
 				p.clock.expectTimer(t, 5*time.Second)
 				p.expectEndpoint(t, firstEndpoint.String())
-				p.clock.advance(5 * time.Second)
+				p.clock.advance(t, 5*time.Second)
 			}
 			p.clock.expectTimer(t, 10*time.Second)
 			p.expectEndpoint(t, secondEndpoint.String())
@@ -491,6 +493,8 @@ func TestSetEndpointDoesNotInitiateAndRejectsBadApply(t *testing.T) {
 	p.expectEndpoint(t, unreachable)
 }
 
+// TestSetEndpointKeepsPeerAndSession ensures traffic can continue immediately
+// after an update without recreating the peer or re-establishing its session.
 func TestSetEndpointKeepsPeerAndSession(t *testing.T) {
 	p := genTestPair(t)
 	ping(t, p.client, p.responder)
@@ -506,18 +510,23 @@ func TestSetEndpointKeepsPeerAndSession(t *testing.T) {
 	}
 }
 
+// TestSetEndpointKeepsRoamingDisabled ensures authenticated traffic cannot
+// overwrite the selected endpoint of a peer configured before roaming was disabled.
 func TestSetEndpointKeepsRoamingDisabled(t *testing.T) {
 	p := genTestPair(t)
 	ping(t, p.client, p.responder)
 	if err := SetEndpoint(p.client.dev, p.responder.key, unreachable); err != nil {
 		t.Fatal(err)
 	}
+	p.expectEndpoint(t, unreachable)
 	// The responder still reaches the client. Its authenticated traffic
 	// reports a source endpoint different from the one now selected.
 	ping(t, p.responder, p.client)
 	p.expectEndpoint(t, unreachable)
 }
 
+// TestSetEndpointRejectsMultilineEndpoint prevents arguments from introducing
+// extra UAPI fields and mutating unrelated configuration.
 func TestSetEndpointRejectsMultilineEndpoint(t *testing.T) {
 	p := genTestPair(t)
 	dev, key := p.client.dev, p.responder.key
@@ -536,6 +545,8 @@ func TestSetEndpointRejectsMultilineEndpoint(t *testing.T) {
 	}
 }
 
+// TestSetEndpointUnknownPeerFails prevents an update for a stale peer key
+// from creating an unintended peer.
 func TestSetEndpointUnknownPeerFails(t *testing.T) {
 	p := genTestPair(t)
 	_, unknown := testKeys(t)

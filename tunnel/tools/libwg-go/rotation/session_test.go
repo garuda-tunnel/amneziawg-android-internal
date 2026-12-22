@@ -44,6 +44,23 @@ func (c *engineClock) NewTimer(d time.Duration) Timer {
 	return timer
 }
 
+// setTime advances virtual time and fires all timers due at the new time.
+func (c *engineClock) setTime(t *testing.T, target time.Time) {
+	t.Helper()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if target.Before(c.now) {
+		t.Fatalf("cannot rewind clock from %v to %v", c.now, target)
+	}
+	c.now = target
+	for timer, deadline := range c.timers {
+		if !deadline.After(target) {
+			timer.ch <- target
+			delete(c.timers, timer)
+		}
+	}
+}
+
 func (tm *engineTimer) C() <-chan time.Time { return tm.ch }
 
 func (tm *engineTimer) Stop() {
@@ -148,20 +165,7 @@ func startEngineWithProbeError(t *testing.T, rekey time.Duration, apply ApplyEnd
 // at fires the fake timers at an exact timestamp and waits for all workers to park.
 func (h *engineHarness) at(offset time.Duration) {
 	h.t.Helper()
-	h.clock.mu.Lock()
-	target := engineEpoch.Add(offset)
-	if target.Before(h.clock.now) {
-		h.clock.mu.Unlock()
-		h.t.Fatalf("cannot rewind clock to %v", offset)
-	}
-	h.clock.now = target
-	for tm, deadline := range h.clock.timers {
-		if !deadline.After(target) {
-			tm.ch <- target
-			delete(h.clock.timers, tm)
-		}
-	}
-	h.clock.mu.Unlock()
+	h.clock.setTime(h.t, engineEpoch.Add(offset))
 	synctest.Wait()
 }
 
