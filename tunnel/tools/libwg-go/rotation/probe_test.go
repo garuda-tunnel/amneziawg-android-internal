@@ -1,0 +1,290 @@
+/* SPDX-License-Identifier: Apache-2.0
+ *
+ * Copyright © 2017-2025 WireGuard LLC. All Rights Reserved.
+ */
+
+// This file tests the IPv4 ICMP Echo probe codec of probe.go, whose
+// functions are not exported, so it is part of package rotation.
+//
+// Every frame handed to parseEchoReply is assembled here byte by byte with a
+// checksum routine written from RFC 1071 that shares no code with
+// internetChecksum: a request built by echoRequest is never the only input
+// the parser is proven to accept.
+//
+// Not covered: sending or receiving a probe (Task 3, the TUN wrapper) and
+// matching a reply to an outstanding probe.
+//
+// Run: cd tunnel/tools/libwg-go && go test ./rotation/ -run 'Test(InternetChecksum|Echo)'
+
+package rotation
+
+import (
+	"encoding/binary"
+	"net/netip"
+	"testing"
+)
+
+// rfc1071Checksum is the reference checksum for building and verifying test
+// frames. It follows RFC 1071: 16-bit words in a wider accumulator, a final
+// odd octet padded with zero on the right (equation [2]), folded with
+// end-around carry, complemented.
+func rfc1071Checksum(b []byte) uint16 {
+	var sum uint32
+	for len(b) >= 2 {
+		sum += uint32(binary.BigEndian.Uint16(b))
+		b = b[2:]
+	}
+	if len(b) == 1 {
+		sum += uint32(b[0]) << 8
+	}
+	for sum>>16 != 0 {
+		sum = (sum & 0xffff) + (sum >> 16)
+	}
+	return ^uint16(sum)
+}
+
+// TestInternetChecksumVectors pins internetChecksum to RFC 1071 section 3
+// and to odd-length inputs.
+//
+// Validates: the one's-complement sum with end-around carry, and the padded
+// final octet of an odd-length input (RFC 1071 equation [2]).
+// Code: probe.go::internetChecksum
+// Assertion: the checksum equals the published or hand-computed value, never
+// a value derived from the implementation.
+func TestInternetChecksumVectors(t *testing.T) {
+	cases := []struct {
+		name string
+		data []byte
+		want uint16
+	}{
+		// RFC 1071 section 3, "Normal Order": 0001 +' f203 +' f4f5 +' f6f7 = ddf2.
+		{"RFC 1071 section 3", []byte{0x00, 0x01, 0xf2, 0x03, 0xf4, 0xf5, 0xf6, 0xf7}, 0x220d},
+		// Hand computation, equation [2]: the octet 01 is summed as 0100; its
+		// complement is feff.
+		{"single octet", []byte{0x01}, 0xfeff},
+		// Hand computation: 3 x ffff = 2fffd, folded to ffff; the checksum
+		// 0000 is what IP carries, with no UDP-style 0000 -> ffff substitution.
+		{"all ones", []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff}, 0x0000},
+	}
+	for _, c := range cases {
+		if got := internetChecksum(c.data); got != c.want {
+			t.Errorf("internetChecksum(% x) = %#04x, want %#04x (%s)", c.data, got, c.want, c.name)
+		}
+	}
+}
+
+// TestEchoRequestIsIPv4ICMP pins the wire layout echoRequest produces.
+//
+// Validates: a 20-byte IPv4 header (version 4, IHL 5, total length, TTL 64,
+// protocol ICMP, source and destination in place, verifying checksum) and an
+// Echo Request (type 8, code 0, verifying checksum) with the identifier, the
+// low 16 bits of the serial as sequence and the 8-byte big-endian serial as
+// payload (RFC 791, RFC 792).
+// Code: probe.go::echoRequest
+// Assertion: every field is at its RFC offset and both checksums verify with
+// the reference routine; serial 65536 wraps the sequence to 0 without
+// touching the payload.
+func TestEchoRequestIsIPv4ICMP(t *testing.T) {
+	source := netip.MustParseAddr("192.0.2.10")
+	target := netip.MustParseAddr("198.51.100.20")
+
+	request := echoRequest(source, target, 0x1234, 0x0102030405060708)
+	if len(request) != 36 {
+		t.Fatalf("request is %d bytes, want 36 (20 IPv4 + 8 ICMP + 8 serial)", len(request))
+	}
+	if request[0] != 0x45 {
+		t.Errorf("IPv4 version/IHL = %#02x, want 0x45", request[0])
+	}
+	if got := binary.BigEndian.Uint16(request[2:]); got != 36 {
+		t.Errorf("IPv4 total length = %d, want 36", got)
+	}
+	if request[8] != 64 {
+		t.Errorf("IPv4 TTL = %d, want 64", request[8])
+	}
+	if request[9] != 1 {
+		t.Errorf("IPv4 protocol = %d, want 1 (ICMP)", request[9])
+	}
+	if got := netip.AddrFrom4([4]byte(request[12:16])); got != source {
+		t.Errorf("IPv4 source = %v, want %v", got, source)
+	}
+	if got := netip.AddrFrom4([4]byte(request[16:20])); got != target {
+		t.Errorf("IPv4 destination = %v, want %v", got, target)
+	}
+	if got := rfc1071Checksum(request[:20]); got != 0 {
+		t.Errorf("IPv4 header does not verify: checksum sum = %#04x, want 0", got)
+	}
+
+	if request[20] != 8 || request[21] != 0 {
+		t.Errorf("ICMP type/code = %d/%d, want 8/0 (Echo Request)", request[20], request[21])
+	}
+	if got := binary.BigEndian.Uint16(request[24:]); got != 0x1234 {
+		t.Errorf("ICMP identifier = %#x, want 0x1234", got)
+	}
+	if got := binary.BigEndian.Uint16(request[26:]); got != 0x0708 {
+		t.Errorf("ICMP sequence = %#x, want 0x0708 (low 16 bits of the serial)", got)
+	}
+	if got := binary.BigEndian.Uint64(request[28:]); got != 0x0102030405060708 {
+		t.Errorf("payload serial = %#x, want 0x0102030405060708", got)
+	}
+	if got := rfc1071Checksum(request[20:]); got != 0 {
+		t.Errorf("ICMP message does not verify: checksum sum = %#04x, want 0", got)
+	}
+
+	wrapped := echoRequest(source, target, 0x1234, 65536)
+	if got := binary.BigEndian.Uint16(wrapped[26:]); got != 0 {
+		t.Errorf("ICMP sequence for serial 65536 = %d, want 0", got)
+	}
+	if got := binary.BigEndian.Uint64(wrapped[28:]); got != 65536 {
+		t.Errorf("payload serial for serial 65536 = %d, want 65536", got)
+	}
+}
+
+// echoReplyFrame is an IPv4 Echo Reply assembled independently of
+// echoRequest, the way the replying host builds it from a request.
+type echoReplyFrame struct {
+	source, destination netip.Addr // of the reply: the request's target and source
+	id, sequence        uint16
+	serial              uint64 // echoed payload
+	options             []byte // IPv4 options after the destination address
+	padding             int    // zero bytes after the datagram (link-layer padding)
+
+	// mutate edits the header and the ICMP message before the checksums are
+	// filled in, so a case changes one field and nothing else.
+	mutate func(header, icmp []byte)
+}
+
+// build returns the frame with both checksums computed over the final bytes.
+func (f echoReplyFrame) build() []byte {
+	const icmpLen = 16 // Echo header plus the echoed serial
+	headerLen := 20 + len(f.options)
+	packet := make([]byte, headerLen+icmpLen+f.padding)
+	header, icmp := packet[:headerLen], packet[headerLen:headerLen+icmpLen]
+	header[0] = byte(0x40 | headerLen/4)
+	binary.BigEndian.PutUint16(header[2:], uint16(headerLen+icmpLen))
+	header[8], header[9] = 64, 1
+	source, destination := f.source.As4(), f.destination.As4()
+	copy(header[12:16], source[:])
+	copy(header[16:20], destination[:])
+	copy(header[20:], f.options)
+	icmp[0], icmp[1] = 0, 0 // Echo Reply
+	binary.BigEndian.PutUint16(icmp[4:], f.id)
+	binary.BigEndian.PutUint16(icmp[6:], f.sequence)
+	binary.BigEndian.PutUint64(icmp[8:], f.serial)
+	if f.mutate != nil {
+		f.mutate(header, icmp)
+	}
+	binary.BigEndian.PutUint16(header[10:], rfc1071Checksum(header))
+	binary.BigEndian.PutUint16(icmp[2:], rfc1071Checksum(icmp))
+	return packet
+}
+
+// flipBit returns packet with bit 0 of packet[offset] flipped, a corruption
+// after the checksums were computed.
+func flipBit(packet []byte, offset int) []byte {
+	packet[offset] ^= 0x01
+	return packet
+}
+
+// TestEchoReplyParsingRejectsMalformedFrames proves parseEchoReply accepts a
+// complete, intact Echo Reply and nothing else.
+//
+// Validates: IPv4 version, IHL, total length, protocol, fragment flags and
+// offset, both checksums, ICMP type and code, and agreement of the ICMP
+// sequence with the echoed serial, each checked before the identity is
+// reported. Link-layer padding after the datagram is ignored, as the Linux
+// IP receive path ignores it.
+// Code: probe.go::parseEchoReply
+// Assertion: only an intact reply yields ok and its identity; every
+// malformed frame yields ok == false with zero values.
+func TestEchoReplyParsingRejectsMalformedFrames(t *testing.T) {
+	source := netip.MustParseAddr("198.51.100.20") // the probed address
+	destination := netip.MustParseAddr("192.0.2.10")
+	const id, serial = 0x1234, uint64(0x0102030405060708)
+
+	// 0x0102030405060708 mod 2^16 is 0x0708: the wire sequence of serial 65536*n + 0x0708.
+	frame := echoReplyFrame{source: source, destination: destination, id: id, sequence: 0x0708, serial: serial}
+	withOptions := frame
+	withOptions.options = []byte{0x94, 0x04, 0x00, 0x00} // router alert, observe
+	withPadding := frame
+	withPadding.padding = 6
+	mutated := func(mutate func(header, icmp []byte)) []byte {
+		f := frame
+		f.mutate = mutate
+		return f.build()
+	}
+
+	cases := []struct {
+		name   string
+		packet []byte
+		wantOK bool
+	}{
+		{"intact reply", frame.build(), true},
+		{"reply with IPv4 options", withOptions.build(), true},
+		{"padding after the datagram", withPadding.build(), true},
+		{"don't fragment set", mutated(func(h, _ []byte) { h[6] |= 0x40 }), true},
+		{"shorter than an IPv4 header", frame.build()[:19], false},
+		{"one byte", frame.build()[:1], false},
+		{"empty", nil, false},
+		{"shorter than IHL says", withOptions.build()[:22], false},
+		{"shorter than the total length", frame.build()[:35], false},
+		{"total length short of the serial", mutated(func(h, _ []byte) { binary.BigEndian.PutUint16(h[2:], 20+15) }), false},
+		{"wrong IP version", mutated(func(h, _ []byte) { h[0] = 0x65 }), false},
+		{"IHL below 5", mutated(func(h, _ []byte) { h[0] = 0x44 }), false},
+		{"not ICMP", mutated(func(h, _ []byte) { h[9] = 6 }), false},
+		{"more fragments set", mutated(func(h, _ []byte) { h[6] |= 0x20 }), false},
+		{"fragment offset", mutated(func(h, _ []byte) { h[7] = 8 }), false},
+		{"reserved flag set", mutated(func(h, _ []byte) { h[6] |= 0x80 }), false},
+		{"corrupted header (TTL bit)", flipBit(frame.build(), 8), false},
+		{"corrupted payload (last serial byte)", flipBit(frame.build(), 35), false},
+		{"echo request, not a reply", mutated(func(_, m []byte) { m[0] = 8 }), false},
+		{"nonzero code", mutated(func(_, m []byte) { m[1] = 1 }), false},
+		{"sequence differs from the serial", mutated(func(_, m []byte) { m[6] ^= 0x01 }), false},
+	}
+	for _, c := range cases {
+		gotSource, gotDestination, gotID, gotSerial, ok := parseEchoReply(c.packet)
+		if ok != c.wantOK {
+			t.Errorf("%s: parseEchoReply ok = %v, want %v", c.name, ok, c.wantOK)
+		}
+		if !c.wantOK {
+			if ok || gotSource.IsValid() || gotDestination.IsValid() || gotID != 0 || gotSerial != 0 {
+				t.Errorf("%s: rejected reply returned %v, %v, %#x, %#x; want zero values", c.name, gotSource, gotDestination, gotID, gotSerial)
+			}
+			continue
+		}
+		if gotSource != source || gotDestination != destination || gotID != id || gotSerial != serial {
+			t.Errorf("%s: parseEchoReply = %v, %v, %#x, %#x; want %v, %v, %#x, %#x", c.name, gotSource, gotDestination, gotID, gotSerial, source, destination, id, serial)
+		}
+	}
+}
+
+// TestEchoReplySerialSurvivesSequenceWrap proves a reply is identified by the
+// echoed serial, not by the 16-bit wire sequence.
+//
+// Validates: two probes 65536 apart share a wire sequence; their replies are
+// both recognized and tell apart by the full serial, so a late reply to the
+// retired probe can never pass for the current one.
+// Code: probe.go::parseEchoReply
+// Assertion: the parsed serials are the full 64-bit values and differ.
+func TestEchoReplySerialSurvivesSequenceWrap(t *testing.T) {
+	source := netip.MustParseAddr("198.51.100.20")
+	destination := netip.MustParseAddr("192.0.2.10")
+	const id, retiredSerial, currentSerial = 0x1234, uint64(7), uint64(7 + 65536)
+
+	retired := echoReplyFrame{source: source, destination: destination, id: id, sequence: 7, serial: retiredSerial}.build()
+	current := echoReplyFrame{source: source, destination: destination, id: id, sequence: 7, serial: currentSerial}.build()
+	if a, b := binary.BigEndian.Uint16(retired[26:]), binary.BigEndian.Uint16(current[26:]); a != b {
+		t.Fatalf("fixture: wire sequences %d and %d differ, want equal", a, b)
+	}
+
+	_, _, _, gotRetired, ok := parseEchoReply(retired)
+	if !ok || gotRetired != retiredSerial {
+		t.Errorf("reply to the retired probe = serial %d, ok %v; want %d, true", gotRetired, ok, retiredSerial)
+	}
+	_, _, _, gotCurrent, ok := parseEchoReply(current)
+	if !ok || gotCurrent != currentSerial {
+		t.Errorf("reply to the current probe = serial %d, ok %v; want %d, true", gotCurrent, ok, currentSerial)
+	}
+	if gotRetired == gotCurrent {
+		t.Errorf("both replies parsed as serial %d; the full serial does not survive the sequence wrap", gotRetired)
+	}
+}
