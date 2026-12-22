@@ -35,10 +35,10 @@ import (
 //     must agree after each is folded and one is byte-swapped; they are
 //     compared, and the routine panics if they do not. A mistake in pairing
 //     bytes into 16-bit words cannot therefore hide in both lanes at once.
-//   - carries are not folded until the end (RFC 1071 section 2 (C)(1)): with
-//     a 64-bit accumulator, at most 15 bits of carry accumulate for any
-//     packet under 2^32 bytes, so one fold step suffices for those; a
-//     second pass covers the one further carry it can produce.
+//   - carries are not folded until the end (RFC 1071 section 2 (C)(1)), and
+//     then folded for as long as a carry remains: a wide accumulator can
+//     hold a carry above bit 16 that a fixed number of fold steps would
+//     silently truncate.
 //   - an odd final octet is summed as the high byte of its word (equation
 //     [2]) in the big-endian lane and as the low byte in the other.
 func onesComplementSum(b []byte) uint16 {
@@ -61,9 +61,10 @@ func onesComplementSum(b []byte) uint16 {
 		little += uint64(b[0])
 	}
 	fold := func(v uint64) uint16 {
-		v = (v & 0xffff) + (v >> 16)
-		v = (v & 0xffff) + (v >> 16)
-		return uint16(v & 0xffff)
+		for v>>16 != 0 {
+			v = (v & 0xffff) + (v >> 16)
+		}
+		return uint16(v)
 	}
 	fromBig := fold(big)
 	fromLittle := fold(little)
@@ -83,11 +84,12 @@ func setChecksums(header, icmp []byte) {
 }
 
 // TestOnesComplementSumIsRFC1071 pins the reference routine itself to the
-// RFC 1071 section 3 worked example in every word split it uses (4+4, 4+2,
-// 4+1, 4+3, 2), so a broken oracle cannot quietly agree with a broken
+// RFC 1071 section 3 worked example in every word split it uses (8, 6, 5, 7,
+// 3, 1 bytes), so a broken oracle cannot quietly agree with a broken
 // internetChecksum. Expected values are hand sums of 16-bit words with
 // end-around carry; the vectors are the RFC bytes with whole words removed
-// from the front.
+// from the front, plus one vector that forces a carry the fold must chase to
+// the end.
 //
 // Code: probe_test.go::onesComplementSum
 func TestOnesComplementSumIsRFC1071(t *testing.T) {
@@ -108,6 +110,17 @@ func TestOnesComplementSumIsRFC1071(t *testing.T) {
 		{"1 byte", []byte{0x01}, 0x0100},
 		// Three ffff words: 2fffd -> fffd +' 2 = ffff.
 		{"6 bytes of ff", []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff}, 0xffff},
+		// Four 32-bit words 00000000 80000000 ffffffff 80000000: the raw
+		// accumulator is 1_ffffffff. Folding twice leaves 1_0000, which the
+		// 16-bit mask would turn into 0000; only folding until no carry
+		// remains gives 0001. Regression for a fold that stopped early.
+		{"16 bytes with a carry into bit 48", []byte{
+			0x00, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00,
+			0xff, 0xff, 0xff, 0xff, 0x80, 0x00, 0x00, 0x00,
+		}, 0x0001},
+		// 4+3 split, f203 f4f5 f6f7 01 (last octet padded, equation [2]):
+		// f203 +' f4f5 +' f6f7 = ddf1 (6-byte case above); ddf1 +' 0100 = def1.
+		{"7 bytes (01 padded)", []byte{0xf2, 0x03, 0xf4, 0xf5, 0xf6, 0xf7, 0x01}, 0xdef1},
 	}
 	for _, c := range cases {
 		if got := onesComplementSum(c.data); got != c.want {
