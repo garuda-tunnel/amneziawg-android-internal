@@ -37,8 +37,21 @@ func NewControl(clock Clock, probe ProbeFunc, stopPump func() error, apply Apply
 	return &Control{clock: clock, probe: probe, stopPump: stopPump, apply: apply, log: log}
 }
 
-// Start validates the entire ASCII spec before starting any peer. The first
-// candidate of each peer must already be applied. A successful start is final.
+// Start validates the entire ASCII spec before starting any peer. The wire
+// format is one header followed by one or more peer rows:
+//
+//	<source IPv4> TAB <RekeyTimeout seconds> LF
+//	<public key> TAB <target IPv4> TAB <DNS flag> TAB <candidates> LF
+//
+// TAB and LF are literal bytes (0x09 and 0x0a); the final LF is mandatory.
+// The timeout is an unsigned 32-bit decimal number of seconds (0 selects the
+// default). Each key is exactly 64 lowercase hexadecimal digits. The DNS flag
+// is 0 for a literal endpoint (one candidate) or 1 for DNS resolution.
+// Candidates are 1–16 comma-separated numeric IPv4:port pairs, without spaces
+// and with the same nonzero port. The first candidate must already be applied.
+//
+// Start may succeed only once. JNI maps nil to 0, [ErrControlNotLive] or
+// a missing control to -1, and any other rejection to -2.
 func (c *Control) Start(spec string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -64,30 +77,39 @@ func (c *Control) Start(spec string) error {
 	return nil
 }
 
-// Live reports whether Start succeeded and shutdown has not begun.
-func (c *Control) Live() bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.session != nil
-}
-
-// Poll claims pending requests as ASCII rows, or returns empty when none
-// are available. Live distinguishes an idle control from an inactive one.
-func (c *Control) Poll() string {
+// Poll claims pending requests and reports liveness in the same snapshot.
+// Each ASCII row is:
+//
+//	<public key> TAB <request ID> LF
+//
+// The key is exactly 64 lowercase hexadecimal digits and the ID is a positive
+// decimal int64. The separators are literal TAB and LF, including a mandatory
+// LF after the last row. No rows yields "". JNI returns rows if live (including
+// "" when idle), or null if there is no live control.
+func (c *Control) Poll() (rows string, live bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.session == nil {
-		return ""
+		return "", false
 	}
-	var rows strings.Builder
+	var output strings.Builder
 	for _, request := range c.session.PollResolutionRequests() {
-		fmt.Fprintf(&rows, "%s\t%d\n", request.PublicKeyHex, request.ID)
+		fmt.Fprintf(&output, "%s\t%d\n", request.PublicKeyHex, request.ID)
 	}
-	return rows.String()
+	return output.String(), true
 }
 
-// Submit accepts only a live token. Empty endpoints acknowledge the request
-// without replacing candidates. Malformed input cannot consume the token.
+// Submit takes the 64-digit lowercase hexadecimal key and positive int64 ID
+// from [Control.Poll] as separate arguments. The third argument is ASCII:
+//
+//	<IPv4>:<port>[,<IPv4>:<port>...]
+//
+// The list has at most 16 numeric IPv4:port pairs, with the peer's original
+// nonzero port, and no spaces, TAB or trailing LF. An empty list acknowledges
+// the request without replacing candidates. Malformed input cannot consume it.
+//
+// JNI maps (true, nil) to 0, (false, nil) for a stale token to 1, a missing
+// control or [ErrControlNotLive] to -1, and any other error to -2.
 func (c *Control) Submit(publicKeyHex string, id int64, endpoints string) (bool, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()

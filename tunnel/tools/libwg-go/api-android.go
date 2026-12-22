@@ -134,9 +134,7 @@ func awgTurnOn(interfaceName string, tunFd int32, settings string, rotating bool
 		}
 	}
 
-	// The pinned constructor sets nonblocking before adopting the fd into
-	// os.File. Check that step before transferring ownership: errors after
-	// adoption leave the os.File to clean up, so raw-closing would double-close.
+	// Pre-check nonblocking before transferring fd ownership; see docs/workarounds.md.
 	if err := unix.SetNonblock(int(tunFd), true); err != nil {
 		unix.Close(int(tunFd))
 		logger.Errorf("Set TUN nonblocking: %v", err)
@@ -251,6 +249,7 @@ func awgStartRotation(tunnelHandle int32, spec string) int32 {
 		if errors.Is(err, rotation.ErrControlNotLive) {
 			return -1
 		}
+		AndroidLogger{level: C.ANDROID_LOG_WARN, tag: cstring("AmneziaWG/GoBackend")}.Printf("tunnel %d awgStartRotation: %v", tunnelHandle, err)
 		return -2
 	}
 	return 0
@@ -264,10 +263,14 @@ func awgPollRotationRequests(tunnelHandle int32) *C.char {
 	tunnelHandlesMutex.RLock()
 	defer tunnelHandlesMutex.RUnlock()
 	control := tunnelHandles[tunnelHandle].control
-	if control == nil || !control.Live() {
+	if control == nil {
 		return nil
 	}
-	return C.CString(control.Poll())
+	rows, live := control.Poll()
+	if !live {
+		return nil
+	}
+	return C.CString(rows)
 }
 
 // awgSubmitRotationResolution acknowledges a live token. It reports 1 for
@@ -286,6 +289,7 @@ func awgSubmitRotationResolution(tunnelHandle int32, publicKeyHex string, id int
 	case errors.Is(err, rotation.ErrControlNotLive):
 		return -1
 	case err != nil:
+		AndroidLogger{level: C.ANDROID_LOG_WARN, tag: cstring("AmneziaWG/GoBackend")}.Printf("tunnel %d awgSubmitRotationResolution: %v", tunnelHandle, err)
 		return -2
 	case !accepted:
 		return 1

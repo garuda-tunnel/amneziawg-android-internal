@@ -34,9 +34,9 @@ func TestControlRejectsMalformedStartWithoutWork(t *testing.T) {
 		{"source", strings.Replace(controlSpec, "198.51.100.1\t", "::1\t", 1)},
 		{"timeout sign", strings.Replace(controlSpec, "\t5\n", "\t+5\n", 1)},
 		{"timeout overflow", strings.Replace(controlSpec, "\t5\n", "\t4294967296\n", 1)},
-		{"key length", controlHeader + controlRow + controlRow[1:]},
-		{"key uppercase", controlHeader + controlRow + strings.ToUpper(controlRow[:64]) + controlRow[64:]},
-		{"key hex digit", controlHeader + controlRow + "g" + controlRow[1:]},
+		{"key length", controlHeader + controlRow[1:]},
+		{"key uppercase", controlHeader + strings.ToUpper(controlKey) + controlRow[len(controlKey):]},
+		{"key hex digit", controlHeader + "g" + controlRow[1:]},
 		{"duplicate key", controlSpec + strings.Replace(controlRow, "198.51.100.11", "198.51.100.12", 1)},
 		{"duplicate target", controlSpec + strings.Replace(controlRow, controlKey, otherKey, 1)},
 		{"target", controlSpec + otherKey + "\t::1\t1\t192.0.2.2:51820\n"},
@@ -73,6 +73,9 @@ func TestControlRejectsMalformedStartWithoutWork(t *testing.T) {
 // misses (10s, 5s, 5s), leaving one claimed resolution request.
 func startControlRequest(t *testing.T, c *Control, clock *engineClock) int64 {
 	t.Helper()
+	if rows, live := c.Poll(); rows != "" || live {
+		t.Fatalf("poll before start = (%q, %t), want empty and inactive", rows, live)
+	}
 	if err := c.Start(controlSpec); err != nil {
 		t.Fatal(err)
 	}
@@ -83,15 +86,15 @@ func startControlRequest(t *testing.T, c *Control, clock *engineClock) int64 {
 		synctest.Wait()
 	}
 	wantPrefix := controlKey + "\t"
-	firstPoll := c.Poll()
+	firstPoll, live := c.Poll()
 	idText, ok := strings.CutPrefix(firstPoll, wantPrefix)
 	idText, hasNewline := strings.CutSuffix(idText, "\n")
 	id, err := strconv.ParseInt(idText, 10, 64)
-	if !ok || !hasNewline || err != nil || id <= 0 || strconv.FormatInt(id, 10) != idText {
-		t.Fatalf("poll returned %q, want %q followed by one positive ID and a newline", firstPoll, wantPrefix)
+	if !live || !ok || !hasNewline || err != nil || id <= 0 || strconv.FormatInt(id, 10) != idText {
+		t.Fatalf("poll = (%q, %t), want %q followed by one positive ID and a newline, and live", firstPoll, live, wantPrefix)
 	}
-	if secondPoll := c.Poll(); secondPoll != "" {
-		t.Fatalf("second poll returned %q, want empty", secondPoll)
+	if rows, live := c.Poll(); rows != "" || !live {
+		t.Fatalf("second poll = (%q, %t), want empty and live", rows, live)
 	}
 	return id
 }
@@ -111,6 +114,18 @@ func TestControlPollClaimsAndSubmitAcknowledgesOnlyLiveToken(t *testing.T) {
 		id := startControlRequest(t, c, clock)
 		if err := c.Start(controlSpec); err == nil {
 			t.Error("second start accepted")
+		}
+		for _, tt := range []struct {
+			name, key string
+			id        int64
+		}{
+			{"uppercase key", strings.ToUpper(controlKey), id},
+			{"63-character key", controlKey[1:], id},
+			{"zero ID", controlKey, 0},
+		} {
+			if accepted, err := c.Submit(tt.key, tt.id, ""); accepted || err == nil {
+				t.Errorf("submit with %s = (%t, %v), want (false, error)", tt.name, accepted, err)
+			}
 		}
 		for _, endpoints := range []string{"192.0.2.2:51821", "192.0.2.2:51820,", "[::1]:51820", "example.com:51820"} {
 			if accepted, err := c.Submit(controlKey, id, endpoints); accepted || err == nil {
@@ -181,8 +196,11 @@ func TestControlStopQuiescesBeforeClosingPump(t *testing.T) {
 		if accepted, err := c.Submit(controlKey, 1, ""); accepted || err == nil {
 			t.Errorf("submit during stop = (%t, %v), want (false, error)", accepted, err)
 		}
-		if c.Reset() || c.Poll() != "" {
-			t.Error("control still responds during stop")
+		if rows, live := c.Poll(); rows != "" || live {
+			t.Errorf("poll during stop = (%q, %t), want empty and inactive", rows, live)
+		}
+		if c.Reset() {
+			t.Error("reset accepted during stop")
 		}
 		select {
 		case err := <-results:

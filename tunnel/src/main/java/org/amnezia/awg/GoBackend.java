@@ -21,15 +21,16 @@ public class GoBackend {
     public static native int awgTurnOn(String ifName, int tunFd, String settings, boolean rotating);
 
     /**
-     * Starts rotation for a wrapped handle using an ASCII spec with source and
-     * timeout in its header and one key, target, DNS flag and candidate list per peer.
+     * Starts rotation for a wrapped handle. The ASCII spec's exact grammar is
+     * documented in {@code rotation.Control.Start} in libwg-go.
      *
-     * @return 0 on success, -1 if the handle has no control, -2 for rejected settings
+     * @return 0 on success, -1 if the control is missing or stopped, -2 if start was rejected
      */
     public static native int awgStartRotation(int handle, String spec);
 
     /**
-     * Claims pending requests as ASCII {@code key<TAB>id<LF>} rows.
+     * Claims pending requests as ASCII rows. See {@code rotation.Control.Poll}
+     * in libwg-go for the wire grammar.
      *
      * @return the claimed rows, empty if idle, or null if rotation is not live
      */
@@ -37,8 +38,9 @@ public class GoBackend {
     public static native String awgPollRotationRequests(int handle);
 
     /**
-     * Resolves a request with comma-separated numeric IPv4 endpoints, or keeps
-     * the old list if {@code endpoints} is empty.
+     * Acknowledges a request from {@link #awgPollRotationRequests(int)}. Pass
+     * an empty {@code endpoints} string to keep the old list. See
+     * {@code rotation.Control.Submit} in libwg-go for the wire grammar.
      *
      * @return 0 if accepted, 1 if stale, -1 if rotation is not live, -2 if malformed
      */
