@@ -1,6 +1,6 @@
 # Endpoint rotation across A records (Android), ICMP-probe design
 
-Status: design, pending approval. Supersedes the 2026-12-19 rx/handshake design, which is implemented on branch `feat/endpoint-rotation` (PR #1) and rejected in its review. Base: upstream `amnezia-vpn/amneziawg-android` at `ff15093b`, amneziawg-go pinned at `v3.1.20260814`.
+Status: approved, implemented on this branch. Supersedes the 2026-12-19 rx/handshake design. Base: upstream `amnezia-vpn/amneziawg-android` at `ff15093b`, amneziawg-go pinned at `v3.1.20260814`.
 
 ## Why
 
@@ -51,7 +51,7 @@ The previous design inferred liveness from `rx_bytes` growth and handshake timer
 - `[Peer]` key `EndpointRotationProbe = <IPv4 address>`. Its presence enables rotation for that peer. It is written by `toAwgQuickString()` only when set, and never passed to UAPI.
 - The interface-level `EndpointRotation` flag of the current branch is removed. It was never released, so there is no backward compatibility to keep. The keepalive requirement and its validation are removed. `PersistentKeepalive` is again an independent WireGuard option.
 - Validation reports a `BadConfigException`, so the editor and importer show it like any other config error. A peer with a probe target must satisfy all of these:
-  1. the peer has an `Endpoint`;
+  1. the peer has an `Endpoint` with a nonzero port;
   2. the target is a valid IPv4 address;
   3. the interface has at least one IPv4 `Address`, which is the probe's source;
   4. the target is routed to this peer. Over the effective AllowedIPs of the whole config, the longest-prefix owner of the target is this peer. "Effective" means what amneziawg-go builds: sections are applied in order, repeated public-key sections merge into one peer, and a later identical prefix for another peer takes the prefix over;
@@ -93,7 +93,7 @@ The previous design inferred liveness from `rx_bytes` growth and handshake timer
   - WARN when a full round fails or a resolution returns nothing.
   - Nothing per probe.
 
-### Lifecycle (all tunnels; review findings on PR #1)
+### Lifecycle (all tunnels)
 
 - **Operations are serialized in `TunnelManager`**, the one place every user intent passes through: state changes, config saves, rename, delete, restore, network-change handling and the Always-on callback. A single coroutine mutex covers each operation from config selection through the backend call to persistence, for both backends. `VpnService.onDestroy` is backend-internal, runs on the main thread and does not take it.
 - **A config save is not a power command.** Inside the mutex, `setTunnelConfig` reads the backend's actual state of the tunnel. If the tunnel is UP, it re-applies UP with the new config; either way it then persists. The UI's earlier view of the state is never passed as a command, so a save during an in-flight UP is applied after it and never turns into a DOWN.
@@ -129,7 +129,7 @@ Removed from the branch: `EndpointRotationPolicy`, `EndpointRotationMonitor` and
 
 ## Decided in discussion
 
-ICMP probe criterion, per-peer probe target in `[Peer]`, three consecutive misses, no keepalive requirement (approved in the PR #1 review). In-place behaviour on network change for rotating tunnels: reset misses on a network change (the offline pause was later dropped, see the calls below), the event is only a hint, and non-rotating tunnels are unchanged. Detection of about 90 s is acceptable, to be tuned later. The details screen shows the active endpoint and the candidates, with no probe status. Approach A.
+ICMP probe criterion, per-peer probe target in `[Peer]`, three consecutive misses, no keepalive requirement. In-place behaviour on network change for rotating tunnels: reset misses on a network change (the offline pause was later dropped, see the calls below), the event is only a hint, and non-rotating tunnels are unchanged. Detection of about 90 s is acceptable, to be tuned later. The details screen shows the active endpoint and the candidates, with no probe status. Approach A.
 
 ## Design author's calls (open to challenge)
 

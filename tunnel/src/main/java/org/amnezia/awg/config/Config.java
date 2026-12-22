@@ -234,9 +234,9 @@ public final class Config {
         /**
          * Builds the {@code Config}. Fails if no interface was set, or if a peer with an
          * {@code EndpointRotationProbe} does not satisfy the probe prerequisites: it has an
-         * {@code Endpoint}, the interface has an IPv4 {@code Address} (the probe's source), the
-         * target is routed to this peer over the effective {@code AllowedIPs} of the whole
-         * config, and the peer's public key appears in exactly one section. "Effective" is what
+         * {@code Endpoint} with a nonzero port, the interface has an IPv4 {@code Address} (the
+         * probe's source), the target is routed to this peer over the whole config's effective
+         * {@code AllowedIPs}, and the peer's public key appears in exactly one section. "Effective" is what
          * amneziawg-go builds from the startup UAPI: sections are applied in order, repeated
          * public-key sections merge into one peer, the longest matching IPv4 prefix wins and an
          * equal-length prefix is taken over by the later one; sections with the interface's own
@@ -245,7 +245,8 @@ public final class Config {
          *
          * @return the built {@code Config}
          * @throws BadConfigException for a probe peer: {@code Location.ENDPOINT} with
-         *                            {@code Reason.MISSING_ATTRIBUTE}, {@code Section.INTERFACE},
+         *                            {@code Reason.MISSING_ATTRIBUTE} or {@code Reason.INVALID_VALUE},
+         *                            {@code Section.INTERFACE},
          *                            {@code Location.ADDRESS} with {@code Reason.MISSING_ATTRIBUTE},
          *                            {@code Location.ALLOWED_IPS} or {@code Location.PUBLIC_KEY}
          *                            with {@code Reason.INVALID_VALUE}
@@ -270,9 +271,11 @@ public final class Config {
             for (final Peer peer : peers) {
                 if (peer.getEndpointRotationProbe().isEmpty())
                     continue;
-                if (peer.getEndpoint().isEmpty())
+                final InetEndpoint endpoint = peer.getEndpoint().orElseThrow(() ->
+                        new BadConfigException(Section.PEER, Location.ENDPOINT, Reason.MISSING_ATTRIBUTE, null));
+                if (endpoint.getPort() == 0)
                     throw new BadConfigException(Section.PEER, Location.ENDPOINT,
-                            Reason.MISSING_ATTRIBUTE, null);
+                            Reason.INVALID_VALUE, endpoint.toString());
                 final Key publicKey = peer.getPublicKey();
                 // Count matching entries rather than comparing Peer objects: the same instance may
                 // be added more than once.

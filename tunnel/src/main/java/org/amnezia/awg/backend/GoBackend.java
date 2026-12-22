@@ -70,18 +70,7 @@ public final class GoBackend implements Backend {
         this.context = context;
         scheduler.setRemoveOnCancelPolicy(true);
         final Handler main = new Handler(Looper.getMainLooper());
-        final GoBackendSession.Resolver resolver = new GoBackendSession.Resolver() {
-            @Override
-            public List<Inet4Address> resolve(final InetEndpoint endpoint) {
-                return resolveOnUnderlyingNetwork(endpoint, () -> false);
-            }
-
-            @Override
-            public List<Inet4Address> resolve(final InetEndpoint endpoint, final BooleanSupplier cancelled) {
-                return resolveOnUnderlyingNetwork(endpoint, cancelled);
-            }
-        };
-        sessions = new GoBackendSession.Owner(new NativeCalls(), resolver, scheduler,
+        sessions = new GoBackendSession.Owner(new NativeCalls(), this::resolveOnUnderlyingNetwork, scheduler,
                 Executors.newCachedThreadPool(), main::post, (tunnel, connected) -> {
                     final StatusCallback callback = statusCallback;
                     if (callback != null)

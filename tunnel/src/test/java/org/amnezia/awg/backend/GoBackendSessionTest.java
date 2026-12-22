@@ -27,7 +27,6 @@ import java.util.concurrent.FutureTask;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
-import java.util.function.Function;
 import java.util.function.Supplier;
 
 import static org.junit.Assert.assertEquals;
@@ -193,7 +192,7 @@ public class GoBackendSessionTest {
         final Map<Key, List<String>> currentCandidates = new HashMap<>();
         final List<Long> timeoutTimes = new ArrayList<>();
 
-        f.resolver = endpoint -> {
+        f.resolver = (endpoint, cancelled) -> {
             if (endpoint.equals(f.planA.endpoint())) {
                 f.nativeCalls.request(f.peerB, 2);
                 f.scheduler.advance(1000);
@@ -242,9 +241,9 @@ public class GoBackendSessionTest {
         f.rotating(OLD_HANDLE);
         final RuntimeException runtime = new IllegalStateException("resolver");
         final Error error = new AssertionError("resolver error");
-        f.resolver = endpoint -> { throw runtime; };
+        f.resolver = (endpoint, cancelled) -> { throw runtime; };
         f.resolve(f.peerA, 1);
-        f.resolver = endpoint -> { throw error; };
+        f.resolver = (endpoint, cancelled) -> { throw error; };
         f.resolve(f.peerA, 2);
 
         assertEquals(List.of(runtime, error), f.causes);
@@ -267,7 +266,7 @@ public class GoBackendSessionTest {
 
         f.nativeCalls.readConfig = () -> "last_handshake_time_sec=123\n";
         f.nativeCalls.onPoll = () -> { };
-        f.resolver = endpoint -> List.of(ip(198, 51, 100, 1));
+        f.resolver = (endpoint, cancelled) -> List.of(ip(198, 51, 100, 1));
         f.resolve(f.peerA, 1);
         f.deliver();
 
@@ -281,7 +280,7 @@ public class GoBackendSessionTest {
         final Fixture f = new Fixture();
         final GoBackendSession session = f.rotating(OLD_HANDLE);
         f.nativeCalls.result = -2;
-        f.resolver = endpoint -> List.of(ip(198, 51, 100, 1));
+        f.resolver = (endpoint, cancelled) -> List.of(ip(198, 51, 100, 1));
         f.resolve(f.peerA, 1);
 
         assertEquals(1, f.warnings.size());
@@ -296,7 +295,7 @@ public class GoBackendSessionTest {
         final List<Inet4Address> addresses = new ArrayList<>();
         for (int i = 1; i <= 17; ++i)
             addresses.add(ip(198, 51, 100, i));
-        f.resolver = endpoint -> addresses;
+        f.resolver = (endpoint, cancelled) -> addresses;
         f.resolve(f.peerA, 1);
         addresses.clear();
 
@@ -307,13 +306,13 @@ public class GoBackendSessionTest {
         assertThrows(UnsupportedOperationException.class, beforeRejectedToken::clear);
         assertThrows(UnsupportedOperationException.class, acceptedCandidates::clear);
         f.nativeCalls.result = 1;
-        f.resolver = endpoint -> List.of(ip(203, 0, 113, 1));
+        f.resolver = (endpoint, cancelled) -> List.of(ip(203, 0, 113, 1));
         f.resolve(f.peerA, 2);
         final Map<Key, List<String>> afterRejectedToken = session.candidates();
         assertEquals(beforeRejectedToken, afterRejectedToken);
 
         f.nativeCalls.result = 0;
-        f.resolver = endpoint -> List.of();
+        f.resolver = (endpoint, cancelled) -> List.of();
         f.resolve(f.peerA, 3);
         assertEquals(beforeRejectedToken, session.candidates());
         assertEquals(new Submission(OLD_HANDLE, f.peerA.toHex(), 3, ""), f.nativeCalls.submissions.get(2));
@@ -331,7 +330,7 @@ public class GoBackendSessionTest {
         f.nativeCalls.request(f.peerA, 1);
         f.scheduler.advance(1000);
 
-        f.resolver = endpoint -> List.of(ip(198, 51, 100, 1));
+        f.resolver = (endpoint, cancelled) -> List.of(ip(198, 51, 100, 1));
         while (!f.work.isEmpty())
             f.work.remove().run();
 
@@ -401,9 +400,10 @@ public class GoBackendSessionTest {
                 InetEndpoint.parse("a.example.com:51820"), ip(10, 0, 0, 2), List.of(ip(192, 0, 2, 1)));
         private final GoBackendSession.PeerPlan planB = new GoBackendSession.PeerPlan(
                 InetEndpoint.parse("b.example.com:51820"), ip(10, 0, 0, 3), List.of(ip(192, 0, 2, 2)));
-        private Function<InetEndpoint, List<Inet4Address>> resolver = endpoint -> List.of();
-        private final GoBackendSession.Owner owner = new GoBackendSession.Owner(nativeCalls, endpoint -> resolver.apply(endpoint),
-                scheduler, work, callbacks::add, (tunnel, connected) -> {
+        private GoBackendSession.Resolver resolver = (endpoint, cancelled) -> List.of();
+        private final GoBackendSession.Owner owner = new GoBackendSession.Owner(nativeCalls,
+                (endpoint, cancelled) -> resolver.resolve(endpoint, cancelled), scheduler, work,
+                callbacks::add, (tunnel, connected) -> {
                     assertTrue(connected);
                     deliveredConnectedCallbacks.add(tunnel);
                 }, (message, cause) -> {

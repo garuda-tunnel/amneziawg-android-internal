@@ -24,10 +24,10 @@ import static org.junit.Assert.fail;
 
 /**
  * Covers {@link InetEndpoint#resolveAllIpv4(Resolver, int)} and {@link InetEndpoint#isResolved()}:
- * the candidate list endpoint rotation tries before giving up on a peer. Fake resolver answers are
- * documentation addresses (RFC 5737 / RFC 3849) built with {@link InetAddress#getByAddress},
- * so the tests never touch DNS. Does not cover {@link InetEndpoint#getResolved()}, which keeps
- * its single-address behaviour, or the rotation policy that consumes the list.
+ * candidate lists for {@code GoBackendStartup} and {@code GoBackendDns}. Fake resolver answers
+ * use documentation addresses (RFC 5737 / RFC 3849), so the tests never touch DNS. These tests
+ * don't cover single-address {@link InetEndpoint#getResolved()} or the Go engine that keeps
+ * cycling through candidates with backoff rather than giving up on the peer.
  */
 public class InetEndpointTest {
     private static final int PORT = 51820;
@@ -93,7 +93,7 @@ public class InetEndpointTest {
 
     @Test
     public void resolver_null_answer_returns_empty() throws Exception {
-        // A null array is "no candidates", not a programming error to crash the rotation monitor on.
+        // GoBackendStartup and GoBackendDns treat a null answer as no usable candidates.
         final InetEndpoint endpoint = InetEndpoint.parse("vpn.example.com:51820");
         assertEquals(List.of(), endpoint.resolveAllIpv4(host -> null, 16));
     }

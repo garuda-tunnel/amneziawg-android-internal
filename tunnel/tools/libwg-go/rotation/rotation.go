@@ -6,9 +6,8 @@
 // Package rotation probes paths through peers and switches their endpoints in
 // place on a running device.
 //
-// SetEndpoint relies on guarantees amneziawg-go gives at the pinned version
-// (v3.1.20260814); rotation_test.go pins them so that a version bump that
-// breaks one fails here and not in the field:
+// SetEndpoint relies on the following amneziawg-go behavior at the pinned
+// version (v3.1.20260814), exercised by rotation_test.go:
 //   - IpcSet with an existing peer's public_key looks it up via LookupPeer and
 //     does not recreate it (device/uapi.go, handlePublicKeyLine); endpoint=
 //     only replaces peer.endpoint.val, keys and session are kept
@@ -17,8 +16,9 @@
 //     by Device.DisableSomeRoamingForBrokenMobileSemantics (device/mobilequirks.go,
 //     called from awgTurnOn after configuring peers) and only re-evaluated for
 //     newly created peers (device/uapi.go, handlePostConfig).
-//   - IpcGet and IpcSetOperation are serialized by device.ipcMutex, so this is
-//     safe to call concurrently with UI statistics reads.
+//   - SetEndpoint is safe alongside IpcGet (the UI statistics read path).
+//     In the pinned device/uapi.go, device.ipcMutex serializes reads against
+//     writes; the test checks behavior, not the choice of lock.
 package rotation
 
 import (

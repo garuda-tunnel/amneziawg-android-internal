@@ -510,6 +510,36 @@ func TestSetEndpointKeepsPeerAndSession(t *testing.T) {
 	}
 }
 
+// TestSetEndpointConcurrentIpcGet exercises the UI statistics read path while
+// the real device applies endpoint updates. Run with -race to check synchronization.
+func TestSetEndpointConcurrentIpcGet(t *testing.T) {
+	p := genTestPair(t)
+	dev, key := p.client.dev, p.responder.key
+	endpoints := [2]string{firstEndpoint.String(), secondEndpoint.String()}
+	const iterations = 128
+
+	var writer sync.WaitGroup
+	writer.Add(1)
+	defer writer.Wait()
+	go func() {
+		defer writer.Done()
+		for i := range iterations {
+			if err := SetEndpoint(dev, key, endpoints[i%len(endpoints)]); err != nil {
+				t.Errorf("SetEndpoint at iteration %d: %v", i, err)
+				return
+			}
+		}
+	}()
+	for range iterations {
+		endpoint := peerValue(t, mustIpcGet(t, dev), key, "endpoint")
+		if endpoint != endpoints[0] && endpoint != endpoints[1] {
+			t.Fatalf("IpcGet returned endpoint %q, want one of %v", endpoint, endpoints)
+		}
+	}
+	writer.Wait()
+	p.expectEndpoint(t, endpoints[1])
+}
+
 // TestSetEndpointKeepsRoamingDisabled ensures authenticated traffic cannot
 // overwrite the selected endpoint of a peer configured before roaming was disabled.
 func TestSetEndpointKeepsRoamingDisabled(t *testing.T) {

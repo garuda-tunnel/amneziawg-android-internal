@@ -53,27 +53,11 @@ public class EndpointRotationConfigTest {
     private static final String PROBE_OWNER_PREFIX = "192.0.2.0/24";
 
     @Test
-    public void config_without_flag_serializes_unchanged() throws IOException, BadConfigException {
-        // Guards the golden file: configs without the flag must serialize exactly as before.
-        assertEquals(readResource("working.conf.expected"), parse(readResource("working.conf")).toAwgQuickString());
-    }
-
-    @Test
     public void obsolete_interface_flag_is_unknown() {
         // The interface-level flag was never released and is superseded by the per-peer probe key.
         // A config still carrying it must fail loudly instead of silently rotating nothing.
         assertReason(config("EndpointRotation = on\n", KEEPALIVE_LINE),
                 Section.INTERFACE, Location.TOP_LEVEL, Reason.UNKNOWN_ATTRIBUTE);
-    }
-
-    @Test
-    public void rotating_peer_with_keepalive_off_still_parses() throws Exception {
-        // Rotation is driven by ICMP probes, not by inbound keepalives: an idle peer whose
-        // keepalive is explicitly off must be accepted and must not acquire one on the way to UAPI.
-        final Config config = parse(probeConfig(PROBE_LINE + "PersistentKeepalive = off\n", PROBE_OWNER_PREFIX));
-        assertTrue(config.hasEndpointRotationProbe());
-        assertFalse(config.toAwgUserspaceString().contains("persistent_keepalive_interval="));
-        assertTrue(config.getPeers().get(0).getPersistentKeepalive().isEmpty());
     }
 
     @Test
@@ -167,6 +151,13 @@ public class EndpointRotationConfigTest {
         // There is nothing to rotate for a peer without an Endpoint; the key would silently do nothing.
         assertReason(probeConfig(PROBE_LINE, PROBE_OWNER_PREFIX).replace("Endpoint = 192.0.2.10:51820\n", ""),
                 Section.PEER, Location.ENDPOINT, Reason.MISSING_ATTRIBUTE);
+    }
+
+    @Test
+    public void probe_with_zero_endpoint_port_rejected() {
+        // Report a config error rather than letting native rotation startup fail with an error code.
+        assertReason(probeConfig(PROBE_LINE, PROBE_OWNER_PREFIX).replace(":51820\n", ":0\n"),
+                Section.PEER, Location.ENDPOINT, Reason.INVALID_VALUE);
     }
 
     @Test

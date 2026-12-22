@@ -58,14 +58,10 @@ final class GoBackendSession {
     }
 
     /** Resolves an endpoint off the owner lock and scheduler, returning empty on no usable answer. */
+    @FunctionalInterface
     interface Resolver {
-        /** Should respect interruption; a platform lookup that ignores it may finish late. */
-        List<Inet4Address> resolve(InetEndpoint endpoint);
-
-        /** Advisory interrupt users can distinguish a canceled job from an expired DNS slice. */
-        default List<Inet4Address> resolve(final InetEndpoint endpoint, final BooleanSupplier cancelled) {
-            return resolve(endpoint);
-        }
+        /** The cancellation supplier distinguishes a retired job from an expired DNS slice. */
+        List<Inet4Address> resolve(InetEndpoint endpoint, BooleanSupplier cancelled);
     }
 
     /** Reports backend warnings with the original cause when there is one. */
