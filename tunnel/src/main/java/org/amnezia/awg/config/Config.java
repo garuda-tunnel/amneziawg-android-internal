@@ -8,16 +8,19 @@ package org.amnezia.awg.config;
 import org.amnezia.awg.config.BadConfigException.Location;
 import org.amnezia.awg.config.BadConfigException.Reason;
 import org.amnezia.awg.config.BadConfigException.Section;
+import org.amnezia.awg.crypto.Key;
 import org.amnezia.awg.util.NonNullForAll;
 
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.net.Inet4Address;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 
 import androidx.annotation.Nullable;
@@ -138,6 +141,20 @@ public final class Config {
         return peers;
     }
 
+    /**
+     * Returns whether any peer has an {@code EndpointRotationProbe}, i.e. whether this config uses
+     * endpoint rotation. The kernel module cannot rotate, so the awg-quick backend refuses such a
+     * config with {@code BackendException.Reason.ENDPOINT_ROTATION_UNSUPPORTED}.
+     *
+     * @return {@code true} if at least one peer rotates
+     */
+    public boolean hasEndpointRotationProbe() {
+        for (final Peer peer : peers)
+            if (peer.getEndpointRotationProbe().isPresent())
+                return true;
+        return false;
+    }
+
     @Override
     public int hashCode() {
         return 31 * interfaze.hashCode() + peers.hashCode();
@@ -174,11 +191,26 @@ public final class Config {
      * @return the {@code Config} represented as a series of "key=value" lines
      */
     public String toAwgUserspaceString() {
+        return toAwgUserspaceString(Collections.emptyMap());
+    }
+
+    /**
+     * Serializes the {@code Config} for use with the AmneziaWG cross-platform userspace API, as
+     * {@link #toAwgUserspaceString()} does, but the endpoint of every peer whose public key is in
+     * {@code endpointOverrides} is written as the given numeric IPv4 address with its configured
+     * port instead of the ordinary resolution; see {@link Peer#toAwgUserspaceString(Map)}.
+     * Endpoint rotation uses this to hand amneziawg-go a chosen address without rewriting the
+     * saved endpoint.
+     *
+     * @param endpointOverrides resolved IPv4 address per peer public key
+     * @return the {@code Config} represented as a series of "key=value" lines
+     */
+    public String toAwgUserspaceString(final Map<Key, Inet4Address> endpointOverrides) {
         final StringBuilder sb = new StringBuilder();
         sb.append(interfaze.toAwgUserspaceString());
         sb.append("replace_peers=true\n");
         for (final Peer peer : peers)
-            sb.append(peer.toAwgUserspaceString());
+            sb.append(peer.toAwgUserspaceString(endpointOverrides));
         return sb.toString();
     }
 
@@ -200,16 +232,30 @@ public final class Config {
         }
 
         /**
-         * Builds the {@code Config}. Fails if no interface was set, or if endpoint rotation is
+         * Builds the {@code Config}. Fails if no interface was set, if endpoint rotation is
          * enabled and a peer with an {@code Endpoint} has no usable {@code PersistentKeepalive}
          * (absent, {@code off}, or an upper bound of 0): rotation detects a dead endpoint by the
          * absence of inbound traffic, which is only a meaningful signal when the server sends
-         * keepalives.
+         * keepalives; and if a peer with an {@code EndpointRotationProbe} does not satisfy the
+         * probe prerequisites: it has an {@code Endpoint}, the interface has an IPv4
+         * {@code Address} (the probe's source), the target is routed to this peer over the
+         * effective {@code AllowedIPs} of the whole config, and the peer's public key appears in
+         * exactly one section. "Effective" is what amneziawg-go builds from the startup UAPI:
+         * sections are applied in order, repeated public-key sections merge into one peer, the
+         * longest matching IPv4 prefix wins and an equal-length prefix is taken over by the later
+         * one; sections with the interface's own public key are ignored (amneziawg-go drops
+         * them). Configs without a probe are not validated.
          *
          * @return the built {@code Config}
          * @throws BadConfigException with {@code Section.PEER}, {@code Location.PERSISTENT_KEEPALIVE},
-         *                            {@code Reason.MISSING_ATTRIBUTE} for such a peer, or
-         *                            {@code Reason.INVALID_NUMBER} for a malformed keepalive value
+         *                            {@code Reason.MISSING_ATTRIBUTE} for a rotating peer without a
+         *                            keepalive (legacy flag), or
+         *                            {@code Reason.INVALID_NUMBER} for a malformed keepalive value;
+         *                            for a probe peer: {@code Location.ENDPOINT} with
+         *                            {@code Reason.MISSING_ATTRIBUTE}, {@code Section.INTERFACE},
+         *                            {@code Location.ADDRESS} with {@code Reason.MISSING_ATTRIBUTE},
+         *                            {@code Location.ALLOWED_IPS} or {@code Location.PUBLIC_KEY}
+         *                            with {@code Reason.INVALID_VALUE}
          */
         public Config build() throws BadConfigException {
             if (interfaze == null)
@@ -230,7 +276,78 @@ public final class Config {
                                 Reason.MISSING_ATTRIBUTE, keepalive);
                 }
             }
+            validateEndpointRotationProbes();
             return new Config(this);
+        }
+
+        private void validateEndpointRotationProbes() throws BadConfigException {
+            boolean probing = false;
+            for (final Peer peer : peers)
+                probing |= peer.getEndpointRotationProbe().isPresent();
+            if (!probing)
+                return;
+            if (!hasIpv4Address())
+                throw new BadConfigException(Section.INTERFACE, Location.ADDRESS,
+                        Reason.MISSING_ATTRIBUTE, null);
+            final Key ownKey = interfaze.getKeyPair().getPublicKey();
+            for (final Peer peer : peers) {
+                if (peer.getEndpointRotationProbe().isEmpty())
+                    continue;
+                if (peer.getEndpoint().isEmpty())
+                    throw new BadConfigException(Section.PEER, Location.ENDPOINT,
+                            Reason.MISSING_ATTRIBUTE, null);
+                final Key publicKey = peer.getPublicKey();
+                for (final Peer other : peers)
+                    if (other != peer && other.getPublicKey().equals(publicKey))
+                        throw new BadConfigException(Section.PEER, Location.PUBLIC_KEY,
+                                Reason.INVALID_VALUE, publicKey.toBase64());
+                if (!ownsTarget(peer, ownKey))
+                    throw new BadConfigException(Section.PEER, Location.ALLOWED_IPS,
+                            Reason.INVALID_VALUE, peer.getEndpointRotationProbe().get().getHostAddress());
+            }
+        }
+
+        private boolean hasIpv4Address() {
+            for (final InetNetwork address : interfaze.getAddresses())
+                if (address.getAddress() instanceof Inet4Address)
+                    return true;
+            return false;
+        }
+
+        /**
+         * Whether amneziawg-go routes the probe target of {@code probePeer} to it: the owner of
+         * the longest IPv4 prefix matching the target over the effective AllowedIPs, where an
+         * equal-length prefix is taken over by the later section.
+         */
+        private boolean ownsTarget(final Peer probePeer, final Key ownKey) {
+            final byte[] target = probePeer.getEndpointRotationProbe().get().getAddress();
+            Key owner = null;
+            int ownerMask = -1;
+            for (final Peer peer : peers) {
+                // amneziawg-go ignores a peer section carrying the device's own public key.
+                if (peer.getPublicKey().equals(ownKey))
+                    continue;
+                for (final InetNetwork allowedIp : peer.getAllowedIps()) {
+                    final int mask = allowedIp.getMask();
+                    // A shorter prefix never displaces the current owner; an equal one does.
+                    if (!(allowedIp.getAddress() instanceof Inet4Address) || mask < ownerMask
+                            || !matchesPrefix(target, allowedIp.getAddress().getAddress(), mask))
+                        continue;
+                    owner = peer.getPublicKey();
+                    ownerMask = mask;
+                }
+            }
+            return probePeer.getPublicKey().equals(owner);
+        }
+
+        /** Whether the first {@code mask} bits of {@code address} and {@code network} are equal. */
+        private static boolean matchesPrefix(final byte[] address, final byte[] network, final int mask) {
+            for (int i = 0; i < mask; i++) {
+                final int bit = 0x80 >>> (i % 8);
+                if ((address[i / 8] & bit) != (network[i / 8] & bit))
+                    return false;
+            }
+            return true;
         }
 
         public Builder parseInterface(final Iterable<? extends CharSequence> lines)

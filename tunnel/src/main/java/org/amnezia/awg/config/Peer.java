@@ -12,10 +12,13 @@ import org.amnezia.awg.crypto.Key;
 import org.amnezia.awg.crypto.KeyFormatException;
 import org.amnezia.awg.util.NonNullForAll;
 
+import java.net.Inet4Address;
+import java.net.InetAddress;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
@@ -32,6 +35,7 @@ import androidx.annotation.Nullable;
 public final class Peer {
     private final Set<InetNetwork> allowedIps;
     private final Optional<InetEndpoint> endpoint;
+    private final Optional<Inet4Address> endpointRotationProbe;
     private final Optional<String> persistentKeepalive;
     private final Optional<Key> preSharedKey;
     private final Key publicKey;
@@ -40,6 +44,7 @@ public final class Peer {
         // Defensively copy to ensure immutability even if the Builder is reused.
         allowedIps = Collections.unmodifiableSet(new LinkedHashSet<>(builder.allowedIps));
         endpoint = builder.endpoint;
+        endpointRotationProbe = builder.endpointRotationProbe;
         persistentKeepalive = builder.persistentKeepalive;
         preSharedKey = builder.preSharedKey;
         publicKey = Objects.requireNonNull(builder.publicKey, "Peers must have a public key");
@@ -66,6 +71,9 @@ public final class Peer {
                 case "endpoint":
                     builder.parseEndpoint(attribute.getValue());
                     break;
+                case "endpointrotationprobe":
+                    builder.parseEndpointRotationProbe(attribute.getValue());
+                    break;
                 case "persistentkeepalive":
                     builder.parsePersistentKeepalive(attribute.getValue());
                     break;
@@ -90,6 +98,7 @@ public final class Peer {
         final Peer other = (Peer) obj;
         return allowedIps.equals(other.allowedIps)
                 && endpoint.equals(other.endpoint)
+                && endpointRotationProbe.equals(other.endpointRotationProbe)
                 && persistentKeepalive.equals(other.persistentKeepalive)
                 && preSharedKey.equals(other.preSharedKey)
                 && publicKey.equals(other.publicKey);
@@ -112,6 +121,20 @@ public final class Peer {
      */
     public Optional<InetEndpoint> getEndpoint() {
         return endpoint;
+    }
+
+    /**
+     * Returns the IPv4 target this peer's endpoint is rotated against (the
+     * {@code EndpointRotationProbe} key). Its presence enables endpoint rotation for this peer.
+     * The target is probed with ICMP Echo through the tunnel, so it must be routed to this peer
+     * by the effective {@code AllowedIPs} (validated by {@link Config.Builder#build()}). It is an
+     * Android-only extension of this fork: it is written to the awg-quick config and never passed
+     * to the AmneziaWG userspace API.
+     *
+     * @return the probe target, or {@code Optional.empty()} if this peer does not rotate
+     */
+    public Optional<Inet4Address> getEndpointRotationProbe() {
+        return endpointRotationProbe;
     }
 
     /**
@@ -147,6 +170,7 @@ public final class Peer {
         int hash = 1;
         hash = 31 * hash + allowedIps.hashCode();
         hash = 31 * hash + endpoint.hashCode();
+        hash = 31 * hash + endpointRotationProbe.hashCode();
         hash = 31 * hash + persistentKeepalive.hashCode();
         hash = 31 * hash + preSharedKey.hashCode();
         hash = 31 * hash + publicKey.hashCode();
@@ -170,7 +194,8 @@ public final class Peer {
 
     /**
      * Converts the {@code Peer} into a string suitable for inclusion in a {@code awg-quick}
-     * configuration file.
+     * configuration file. The {@code EndpointRotationProbe} key is written only when set, right
+     * after {@code Endpoint}.
      *
      * @return the {@code Peer} represented as a series of "Key = Value" lines
      */
@@ -179,6 +204,8 @@ public final class Peer {
         if (!allowedIps.isEmpty())
             sb.append("AllowedIPs = ").append(Attribute.join(allowedIps)).append('\n');
         endpoint.ifPresent(ep -> sb.append("Endpoint = ").append(ep).append('\n'));
+        endpointRotationProbe.ifPresent(probe -> sb.append("EndpointRotationProbe = ")
+                .append(probe.getHostAddress()).append('\n'));
         persistentKeepalive.ifPresent(pk -> sb.append("PersistentKeepalive = ").append(pk).append('\n'));
         preSharedKey.ifPresent(psk -> sb.append("PreSharedKey = ").append(psk.toBase64()).append('\n'));
         sb.append("PublicKey = ").append(publicKey.toBase64()).append('\n');
@@ -187,17 +214,37 @@ public final class Peer {
 
     /**
      * Serializes the {@code Peer} for use with the AmneziaWG cross-platform userspace API. Note
-     * that not all attributes are included in this representation.
+     * that not all attributes are included in this representation: {@code EndpointRotationProbe}
+     * is never passed to the API.
      *
      * @return the {@code Peer} represented as a series of "key=value" lines
      */
     public String toAwgUserspaceString() {
+        return toAwgUserspaceString(Collections.emptyMap());
+    }
+
+    /**
+     * Serializes the {@code Peer} for use with the AmneziaWG cross-platform userspace API, as
+     * {@link #toAwgUserspaceString()} does, but the {@code endpoint} of this peer is written as
+     * the numeric {@code address} from {@code endpointOverrides} (keyed by public key) with the
+     * configured port, instead of the ordinary resolution. Any other key in the map, and a key
+     * whose peer has no {@code Endpoint}, has no effect. The saved endpoint itself is not changed.
+     *
+     * @param endpointOverrides resolved IPv4 address per public key, applied only when present
+     * @return the {@code Peer} represented as a series of "key=value" lines
+     */
+    public String toAwgUserspaceString(final Map<Key, Inet4Address> endpointOverrides) {
         final StringBuilder sb = new StringBuilder();
         // The order here is important: public_key signifies the beginning of a new peer.
         sb.append("public_key=").append(publicKey.toHex()).append('\n');
         for (final InetNetwork allowedIp : allowedIps)
             sb.append("allowed_ip=").append(allowedIp).append('\n');
-        endpoint.flatMap(InetEndpoint::getResolved).ifPresent(ep -> sb.append("endpoint=").append(ep).append('\n'));
+        final Inet4Address override = endpointOverrides.get(publicKey);
+        if (override != null && endpoint.isPresent())
+            sb.append("endpoint=").append(override.getHostAddress()).append(':')
+                    .append(endpoint.get().getPort()).append('\n');
+        else
+            endpoint.flatMap(InetEndpoint::getResolved).ifPresent(ep -> sb.append("endpoint=").append(ep).append('\n'));
         persistentKeepalive.ifPresent(pk -> sb.append("persistent_keepalive_interval=").append(pk).append('\n'));
         preSharedKey.ifPresent(psk -> sb.append("preshared_key=").append(psk.toHex()).append('\n'));
         return sb.toString();
@@ -209,6 +256,8 @@ public final class Peer {
         private final Set<InetNetwork> allowedIps = new LinkedHashSet<>();
         // Defaults to not present.
         private Optional<InetEndpoint> endpoint = Optional.empty();
+        // Defaults to not present.
+        private Optional<Inet4Address> endpointRotationProbe = Optional.empty();
         // Defaults to not present.
         private Optional<String> persistentKeepalive = Optional.empty();
         // Defaults to not present.
@@ -251,6 +300,31 @@ public final class Peer {
             }
         }
 
+        /**
+         * Sets the probe target from a dotted IPv4 literal, e.g. {@code "192.0.2.9"}. Only that
+         * form is accepted: a host name would have to be resolved from inside the tunnel, and any
+         * text with a colon (IPv6, {@code "::ffff:192.0.2.9"} included) is rejected before parsing
+         * because Java collapses an IPv4-mapped address to an {@link Inet4Address}.
+         *
+         * @throws BadConfigException with {@code Location.ENDPOINT_ROTATION_PROBE} and
+         *                            {@code Reason.INVALID_VALUE} for an empty or non-IPv4-literal value
+         */
+        public Builder parseEndpointRotationProbe(final String probe) throws BadConfigException {
+            if (probe.indexOf(':') != -1)
+                throw new BadConfigException(Section.PEER, Location.ENDPOINT_ROTATION_PROBE,
+                        Reason.INVALID_VALUE, probe);
+            final InetAddress address;
+            try {
+                address = InetAddresses.parse(probe);
+            } catch (final ParseException e) {
+                throw new BadConfigException(Section.PEER, Location.ENDPOINT_ROTATION_PROBE, e);
+            }
+            if (!(address instanceof Inet4Address))
+                throw new BadConfigException(Section.PEER, Location.ENDPOINT_ROTATION_PROBE,
+                        Reason.INVALID_VALUE, probe);
+            return setEndpointRotationProbe((Inet4Address) address);
+        }
+
         public Builder parsePersistentKeepalive(final String persistentKeepalive)
                 throws BadConfigException {
             return setPersistentKeepalive(persistentKeepalive);
@@ -274,6 +348,17 @@ public final class Peer {
 
         public Builder setEndpoint(final InetEndpoint endpoint) {
             this.endpoint = Optional.of(endpoint);
+            return this;
+        }
+
+        /**
+         * Sets the IPv4 target this peer's endpoint is rotated against; see
+         * {@link Peer#getEndpointRotationProbe()} for the contract. The prerequisites (an
+         * {@code Endpoint}, an IPv4 interface address and ownership of the target) are validated
+         * by {@link Config.Builder#build()}.
+         */
+        public Builder setEndpointRotationProbe(final Inet4Address probe) {
+            this.endpointRotationProbe = Optional.of(probe);
             return this;
         }
 
