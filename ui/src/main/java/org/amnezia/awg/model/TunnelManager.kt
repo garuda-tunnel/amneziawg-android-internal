@@ -115,19 +115,15 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
             try {
                 val backend = getBackend()
                 val statusCallback = object : StatusCallback {
-                    override fun onStatusChanged(connected: Boolean) {
-                        applicationScope.launch(Dispatchers.Main) {
-                            // Find the currently active tunnel
-                            val activeTunnel = tunnelMap.firstOrNull { it.state == Tunnel.State.UP }
-                            if (activeTunnel != null) {
-                                val newStatus = if (connected) {
-                                    ObservableTunnel.ConnectionStatus.CONNECTED
-                                } else {
-                                    ObservableTunnel.ConnectionStatus.CONNECTING
-                                }
-                                activeTunnel.onConnectionStatusChanged(newStatus)
-                            }
+                    override fun onStatusChanged(tunnel: Tunnel, connected: Boolean) {
+                        if (tunnel !is ObservableTunnel)
+                            return
+                        val newStatus = if (connected) {
+                            ObservableTunnel.ConnectionStatus.CONNECTED
+                        } else {
+                            ObservableTunnel.ConnectionStatus.CONNECTING
                         }
+                        tunnel.onConnectionStatusChanged(newStatus)
                     }
                 }
                 

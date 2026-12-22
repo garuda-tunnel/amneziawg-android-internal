@@ -363,22 +363,6 @@ func awgGetConfig(tunnelHandle int32) *C.char {
 	return C.CString(settings)
 }
 
-//export awgSetEndpoint
-func awgSetEndpoint(tunnelHandle int32, publicKeyHex string, endpoint string) int32 {
-	tunnelHandlesMutex.RLock()
-	defer tunnelHandlesMutex.RUnlock()
-	handle, ok := tunnelHandles[tunnelHandle]
-	if !ok {
-		return -1
-	}
-	err := rotation.SetEndpoint(handle.device, publicKeyHex, endpoint)
-	if err != nil {
-		AndroidLogger{level: C.ANDROID_LOG_ERROR, tag: cstring("AmneziaWG/GoBackend")}.Printf("awgSetEndpoint: %v", err)
-		return -2
-	}
-	return 0
-}
-
 //export awgVersion
 func awgVersion() *C.char {
 	info, ok := debug.ReadBuildInfo()

@@ -1,0 +1,469 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+
+package org.amnezia.awg.backend;
+
+import org.amnezia.awg.config.Config;
+import org.amnezia.awg.config.InetEndpoint;
+import org.amnezia.awg.crypto.Key;
+
+import org.junit.Test;
+
+import java.io.BufferedReader;
+import java.io.StringReader;
+import java.net.Inet4Address;
+import java.net.InetAddress;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.PriorityQueue;
+import java.util.Queue;
+import java.util.concurrent.AbstractExecutorService;
+import java.util.concurrent.Callable;
+import java.util.concurrent.Delayed;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
+import static org.junit.Assert.assertThrows;
+import static org.junit.Assert.assertTrue;
+
+/** Drives the real session owner with fake JNI, manual queues and a virtual scheduler. */
+public class GoBackendSessionTest {
+    private static final int OLD_HANDLE = 7;
+    private static final int NEW_HANDLE = 8;
+    private static final String OLD_A = "192.0.2.1:51820";
+    private static final String OLD_B = "192.0.2.2:51820";
+    private static final String NEW_A = "198.51.100.1:51820";
+    private static final String NEW_B = "198.51.100.2:51820";
+
+    /** A failed startup's finally block cannot close the newly active handle or stop its status job. */
+    @Test
+    public void staleStartupCleanupCannotStopReplacementStatusJob() throws Exception {
+        final Fixture f = new Fixture();
+        final Object oldService = new Object();
+        final GoBackendSession oldSession = f.begin(oldService, new TestTunnel(), OLD_HANDLE);
+        assertNull(f.owner.current());
+        f.owner.destroyService(oldService);
+
+        final TestTunnel newTunnel = new TestTunnel();
+        f.publish(new Object(), newTunnel, NEW_HANDLE);
+        f.owner.close(oldSession);
+        f.scheduler.advance(0);
+        f.deliver();
+
+        assertEquals(List.of(OLD_HANDLE), f.nativeCalls.handlesClosed);
+        assertEquals(List.of(newTunnel), f.deliveredConnectedCallbacks);
+    }
+
+    /** A handle returned by a stalled activation still has to be closed after its service dies. */
+    @Test
+    public void onDestroyDuringStartupRejectsLateHandleAndEmitsNoUp() throws Exception {
+        final Fixture f = new Fixture();
+        final Object service = new Object();
+        final TestTunnel tunnel = new TestTunnel();
+        final GoBackendSession destroyedSession = f.owner.begin(service, tunnel, f.config);
+        f.owner.destroyService(service);
+
+        assertFalse(f.owner.attachHandle(destroyedSession, OLD_HANDLE));
+        assertFalse(f.owner.publish(destroyedSession));
+        f.owner.close(destroyedSession);
+        f.deliver();
+        assertEquals(List.of(OLD_HANDLE), f.nativeCalls.handlesClosed);
+        assertNull(f.owner.current());
+        assertEquals(List.of(), tunnel.states);
+    }
+
+    /** A late onDestroy is scoped to the exact service object, not to the backend instance. */
+    @Test
+    public void lateOnDestroyFromALeavesBRunning() throws Exception {
+        final Fixture f = new Fixture();
+        final Object serviceA = new Object();
+        f.owner.close(f.publish(serviceA, new TestTunnel(), OLD_HANDLE));
+        final TestTunnel bTunnel = new TestTunnel();
+        final GoBackendSession bSession = f.publish(new Object(), bTunnel, NEW_HANDLE);
+
+        f.owner.destroyService(serviceA);
+        f.scheduler.advance(0);
+        f.deliver();
+
+        assertSame(bSession, f.owner.current());
+        assertEquals(List.of(bTunnel), f.deliveredConnectedCallbacks);
+        assertEquals(List.of(OLD_HANDLE), f.nativeCalls.handlesClosed);
+    }
+
+    /** Queued status cannot follow a different tunnel; only an already published A is marked down. */
+    @Test
+    public void staleQueuedStatusDoesNotFollowActiveTunnel() throws Exception {
+        final Fixture f = new Fixture();
+        final TestTunnel aTunnel = new TestTunnel();
+        final GoBackendSession aSession = f.publish(new Object(), aTunnel, OLD_HANDLE);
+        f.scheduler.advance(0);
+        f.owner.close(aSession);
+        final TestTunnel bTunnel = new TestTunnel();
+        final GoBackendSession bSession = f.publish(new Object(), bTunnel, NEW_HANDLE);
+
+        f.scheduler.advance(0);
+        f.deliver();
+
+        assertSame(bSession, f.owner.current());
+        assertEquals(List.of(bTunnel), f.deliveredConnectedCallbacks);
+        assertEquals(List.of(Tunnel.State.DOWN), aTunnel.states);
+        assertEquals(List.of(Tunnel.State.UP), bTunnel.states);
+    }
+
+    /** A replacement for the same tunnel must not see either the old UP or the old DOWN. */
+    @Test
+    public void sameTunnelReplacementDropsQueuedOldState() throws Exception {
+        final Fixture f = new Fixture();
+        final TestTunnel tunnel = new TestTunnel();
+        f.owner.close(f.publish(new Object(), tunnel, OLD_HANDLE));
+        f.publish(new Object(), tunnel, NEW_HANDLE);
+
+        f.scheduler.advance(0);
+        f.deliver();
+
+        assertEquals(List.of(Tunnel.State.UP), tunnel.states);
+    }
+
+    /** A DNS call that ignores interruption cannot block another peer or deliver into a replacement. */
+    @Test
+    public void blockedDnsDoesNotDelayOtherPeerAndLateResultCannotAlterCandidates() throws Exception {
+        final Fixture f = new Fixture();
+        final GoBackendSession old = f.rotating(OLD_HANDLE);
+        f.nativeCalls.request(f.peerA, 1);
+        f.scheduler.advance(1000);
+        final long requestPollPeriodMillis = f.nativeCalls.polls.get(1) - f.nativeCalls.polls.get(0);
+        assertEquals(1000, requestPollPeriodMillis);
+        final long startedAt = f.scheduler.now;
+        final List<String> newPeerBEndpoints = List.of(NEW_B);
+        final String oldPeerAEndpoint = OLD_A;
+
+        f.resolver = endpoint -> {
+            if (endpoint.equals(f.planA.endpoint())) {
+                f.nativeCalls.request(f.peerB, 2);
+                f.scheduler.advance(1000);
+                f.work.remove().run();
+                f.scheduler.advance(3999);
+                assertEquals(List.of(new Submission(OLD_HANDLE, f.peerB.toHex(), 2, NEW_B)), f.nativeCalls.submissions);
+                f.scheduler.advance(1);
+                final Submission timedOut = f.nativeCalls.submissions.get(1);
+                final long timeoutMillis = f.scheduler.now - startedAt;
+                final String submittedTimedOutAnswer = timedOut.endpoints();
+                assertEquals(5000, timeoutMillis);
+                assertEquals("", submittedTimedOutAnswer);
+                assertEquals(new Submission(OLD_HANDLE, f.peerA.toHex(), 1, ""), timedOut);
+                final Map<Key, List<String>> currentCandidates = old.candidates();
+                assertEquals(newPeerBEndpoints, currentCandidates.get(f.peerB));
+                assertEquals(List.of(oldPeerAEndpoint), currentCandidates.get(f.peerA));
+
+                f.nativeCalls.request(f.peerA, 3);
+                f.scheduler.advance(1000);
+                assertTrue(f.work.isEmpty());
+                assertEquals(new Submission(OLD_HANDLE, f.peerA.toHex(), 3, ""), f.nativeCalls.submissions.get(2));
+                f.owner.close(old);
+                f.rotating(NEW_HANDLE);
+                return List.of(ip(198, 51, 100, 1));
+            }
+            return List.of(ip(198, 51, 100, 2));
+        };
+        try {
+            f.work.remove().run();
+        } finally {
+            Thread.interrupted(); // The manual worker ran on the JUnit thread.
+        }
+
+        final List<Submission> lateSubmissionsToReplacement = new ArrayList<>(f.nativeCalls.submissions.subList(3, f.nativeCalls.submissions.size()));
+        assertEquals(List.of(), lateSubmissionsToReplacement);
+        assertEquals(NEW_HANDLE, f.owner.current().handle());
+        assertEquals(List.of(OLD_A), f.owner.current().candidates().get(f.peerA));
+        assertEquals(2, f.warnings.size());
+    }
+
+    /** The display changes only for accepted nonempty results and never shares mutable lists. */
+    @Test
+    public void onlyAcceptedNonemptyResultsReplaceImmutableCandidates() throws Exception {
+        final Fixture f = new Fixture();
+        final GoBackendSession session = f.rotating(OLD_HANDLE);
+        final List<Inet4Address> addresses = new ArrayList<>();
+        for (int i = 1; i <= 17; ++i)
+            addresses.add(ip(198, 51, 100, i));
+        f.resolver = endpoint -> addresses;
+        f.resolve(f.peerA, 1);
+        addresses.clear();
+
+        final Map<Key, List<String>> beforeRejectedToken = session.candidates();
+        final List<String> acceptedCandidates = beforeRejectedToken.get(f.peerA);
+        assertEquals(16, acceptedCandidates.size());
+        assertEquals(NEW_A, acceptedCandidates.get(0));
+        assertThrows(UnsupportedOperationException.class, beforeRejectedToken::clear);
+        assertThrows(UnsupportedOperationException.class, acceptedCandidates::clear);
+        f.nativeCalls.result = 1;
+        f.resolver = endpoint -> List.of(ip(203, 0, 113, 1));
+        f.resolve(f.peerA, 2);
+        final Map<Key, List<String>> afterRejectedToken = session.candidates();
+        assertEquals(beforeRejectedToken, afterRejectedToken);
+
+        f.nativeCalls.result = 0;
+        f.resolver = endpoint -> List.of();
+        f.resolve(f.peerA, 3);
+        assertEquals(beforeRejectedToken, session.candidates());
+        assertEquals(new Submission(OLD_HANDLE, f.peerA.toHex(), 3, ""), f.nativeCalls.submissions.get(2));
+    }
+
+    /** A newer request supersedes a queued worker, and a duplicate or older token cannot revive it. */
+    @Test
+    public void newerTokenCancelsOlderQueuedWork() throws Exception {
+        final Fixture f = new Fixture();
+        final GoBackendSession session = f.rotating(OLD_HANDLE);
+        f.nativeCalls.request(f.peerA, 1);
+        f.scheduler.advance(1000);
+        f.nativeCalls.request(f.peerA, 2);
+        f.scheduler.advance(1000);
+        f.nativeCalls.request(f.peerA, 1);
+        f.scheduler.advance(1000);
+
+        f.resolver = endpoint -> List.of(ip(198, 51, 100, 1));
+        while (!f.work.isEmpty())
+            f.work.remove().run();
+
+        assertEquals(List.of(new Submission(OLD_HANDLE, f.peerA.toHex(), 2, NEW_A)), f.nativeCalls.submissions);
+        assertEquals(List.of(NEW_A), session.candidates().get(f.peerA));
+    }
+
+    /** Long rekey values and first-candidate order cross the JNI boundary unchanged. */
+    @Test
+    public void usesExactNativeStartWireFormat() throws Exception {
+        final Fixture f = new Fixture();
+        final GoBackendSession session = f.begin(new Object(), new TestTunnel(), OLD_HANDLE);
+        final GoBackendSession.PeerPlan literal = new GoBackendSession.PeerPlan(
+                InetEndpoint.parse("192.0.2.2:51820"), f.planB.target(), f.planB.initialCandidates());
+
+        session.enableRotation(ip(10, 0, 0, 1), 4294967295L, Map.of(f.peerB, literal));
+        assertFalse(session.resetRotation());
+        assertTrue(f.owner.publish(session));
+        assertTrue(session.resetRotation());
+        assertEquals("10.0.0.1\t4294967295\n" + f.peerB.toHex() + "\t10.0.0.3\t0\t" + OLD_B + "\n", f.nativeCalls.spec);
+        assertEquals(List.of(OLD_HANDLE), f.nativeCalls.resets);
+    }
+
+    /** A reset that loses the session is still consumed as a hint, not an invitation to restart it. */
+    @Test
+    public void rotatingResetIsConsumedWhenSessionStopsInsideNativeCall() throws Exception {
+        final Fixture f = new Fixture();
+        final GoBackendSession session = f.rotating(OLD_HANDLE);
+        f.nativeCalls.onReset = () -> f.owner.close(session);
+        f.nativeCalls.result = -1;
+
+        assertTrue(session.resetRotation());
+        assertFalse(session.resetRotation());
+        assertEquals(List.of(OLD_HANDLE), f.nativeCalls.resets);
+    }
+
+    private static Inet4Address ip(final int a, final int b, final int c, final int d) {
+        try {
+            return (Inet4Address) InetAddress.getByAddress(new byte[]{(byte) a, (byte) b, (byte) c, (byte) d});
+        } catch (final java.net.UnknownHostException impossible) {
+            throw new AssertionError(impossible);
+        }
+    }
+
+    private static final class TestTunnel implements Tunnel {
+        private final List<State> states = new ArrayList<>();
+
+        @Override public String getName() { return "test"; }
+        @Override public void onStateChange(final State state) { states.add(state); }
+    }
+
+    private record Submission(int handle, String key, long token, String endpoints) { }
+
+    private static final class Fixture {
+        private final ManualScheduler scheduler = new ManualScheduler();
+        private final ManualExecutor work = new ManualExecutor();
+        private final Queue<Runnable> callbacks = new ArrayDeque<>();
+        private final List<Tunnel> deliveredConnectedCallbacks = new ArrayList<>();
+        private final List<String> warnings = new ArrayList<>();
+        private final FakeNative nativeCalls = new FakeNative(scheduler);
+        private final Config config = Config.parse(new BufferedReader(
+                new StringReader("[Interface]\nPrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n")));
+        private final Key peerA = Key.fromHex("01".repeat(32));
+        private final Key peerB = Key.fromHex("02".repeat(32));
+        private final GoBackendSession.PeerPlan planA = new GoBackendSession.PeerPlan(
+                InetEndpoint.parse("a.example.com:51820"), ip(10, 0, 0, 2), List.of(ip(192, 0, 2, 1)));
+        private final GoBackendSession.PeerPlan planB = new GoBackendSession.PeerPlan(
+                InetEndpoint.parse("b.example.com:51820"), ip(10, 0, 0, 3), List.of(ip(192, 0, 2, 2)));
+        private Function<InetEndpoint, List<Inet4Address>> resolver = endpoint -> List.of();
+        private final GoBackendSession.Owner owner = new GoBackendSession.Owner(nativeCalls, endpoint -> resolver.apply(endpoint),
+                scheduler, work, callbacks::add, (tunnel, connected) -> {
+                    assertTrue(connected);
+                    deliveredConnectedCallbacks.add(tunnel);
+                }, warnings::add);
+
+        private Fixture() throws Exception { }
+
+        private GoBackendSession begin(final Object service, final TestTunnel tunnel, final int handle) {
+            final GoBackendSession session = owner.begin(service, tunnel, config);
+            assertTrue(owner.attachHandle(session, handle));
+            return session;
+        }
+
+        private GoBackendSession publish(final Object service, final TestTunnel tunnel, final int handle) {
+            final GoBackendSession session = begin(service, tunnel, handle);
+            assertTrue(owner.publish(session));
+            return session;
+        }
+
+        private GoBackendSession rotating(final int handle) {
+            final GoBackendSession session = begin(new Object(), new TestTunnel(), handle);
+            session.enableRotation(ip(10, 0, 0, 1), 5, Map.of(peerA, planA, peerB, planB));
+            assertTrue(owner.publish(session));
+            scheduler.advance(0);
+            return session;
+        }
+
+        private void resolve(final Key peer, final long token) {
+            nativeCalls.request(peer, token);
+            scheduler.advance(1000);
+            work.remove().run();
+        }
+
+        private void deliver() {
+            while (!callbacks.isEmpty())
+                callbacks.remove().run();
+        }
+    }
+
+    private static final class FakeNative implements GoBackendSession.Native {
+        private final ManualScheduler scheduler;
+        private final List<Integer> handlesClosed = new ArrayList<>();
+        private final List<Long> polls = new ArrayList<>();
+        private final List<Submission> submissions = new ArrayList<>();
+        private final List<Integer> resets = new ArrayList<>();
+        private final Map<Key, Long> requests = new HashMap<>();
+        private String spec = "";
+        private int result;
+        private Runnable onReset = () -> { };
+
+        private FakeNative(final ManualScheduler scheduler) {
+            this.scheduler = scheduler;
+        }
+
+        private void request(final Key key, final long token) {
+            requests.put(key, token);
+        }
+
+        @Override public void turnOff(final int handle) { handlesClosed.add(handle); }
+        @Override public String getConfig(final int handle) { return "last_handshake_time_sec=123\n"; }
+        @Override public int startRotation(final int handle, final String spec) { this.spec = spec; return 0; }
+
+        @Override
+        public String pollRotationRequests(final int handle) {
+            polls.add(scheduler.now);
+            final StringBuilder rows = new StringBuilder();
+            requests.forEach((key, token) -> rows.append(key.toHex()).append('\t').append(token).append('\n'));
+            requests.clear();
+            return rows.toString();
+        }
+
+        @Override
+        public int submitResolution(final int handle, final String key, final long token, final String endpoints) {
+            submissions.add(new Submission(handle, key, token, endpoints));
+            return result;
+        }
+
+        @Override
+        public int resetRotation(final int handle) {
+            resets.add(handle);
+            onReset.run();
+            return result;
+        }
+    }
+
+    private static class ManualExecutor extends AbstractExecutorService {
+        private final Queue<Runnable> pending = new ArrayDeque<>();
+
+        @Override public void execute(final Runnable task) { pending.add(task); }
+        @Override public boolean isShutdown() { return false; }
+        @Override public boolean isTerminated() { return false; }
+        @Override public void shutdown() { throw new UnsupportedOperationException(); }
+        @Override public List<Runnable> shutdownNow() { throw new UnsupportedOperationException(); }
+        @Override public boolean awaitTermination(final long timeout, final TimeUnit unit) { throw new UnsupportedOperationException(); }
+        final Runnable remove() { return pending.remove(); }
+        final boolean isEmpty() { return pending.isEmpty(); }
+    }
+
+    private static final class ManualScheduler extends ManualExecutor implements ScheduledExecutorService {
+        private final Queue<Job<?>> jobs = new PriorityQueue<>(
+                Comparator.<Job<?>>comparingLong(job -> job.due).thenComparingLong(job -> job.order));
+        private long now;
+        private long order;
+
+        private void advance(final long millis) {
+            final long target = now + millis;
+            while (!jobs.isEmpty() && jobs.peek().due <= target) {
+                final Job<?> job = jobs.remove();
+                now = job.due;
+                job.fire();
+            }
+            now = target;
+        }
+
+        private <V> Job<V> add(final Callable<V> call, final long delay, final long period, final TimeUnit unit) {
+            final Job<V> job = new Job<>(call, unit.toMillis(delay), unit.toMillis(period));
+            jobs.add(job);
+            return job;
+        }
+
+        @Override
+        public ScheduledFuture<?> schedule(final Runnable task, final long delay, final TimeUnit unit) {
+            return schedule(() -> { task.run(); return null; }, delay, unit);
+        }
+
+        @Override
+        public <V> ScheduledFuture<V> schedule(final Callable<V> task, final long delay, final TimeUnit unit) {
+            return add(task, delay, 0, unit);
+        }
+
+        @Override
+        public ScheduledFuture<?> scheduleWithFixedDelay(final Runnable task, final long first, final long delay, final TimeUnit unit) {
+            return add(() -> { task.run(); return null; }, first, delay, unit);
+        }
+
+        @Override
+        public ScheduledFuture<?> scheduleAtFixedRate(final Runnable task, final long first, final long period, final TimeUnit unit) {
+            return scheduleWithFixedDelay(task, first, period, unit);
+        }
+
+        private final class Job<V> extends FutureTask<V> implements ScheduledFuture<V> {
+            private final long period;
+            private final long order = ManualScheduler.this.order++;
+            private long due;
+
+            private Job(final Callable<V> call, final long delay, final long period) {
+                super(call);
+                due = now + delay;
+                this.period = period;
+            }
+
+            private void fire() {
+                if (period == 0)
+                    run();
+                else if (runAndReset()) {
+                    due += period;
+                    jobs.add(this);
+                }
+            }
+
+            @Override public long getDelay(final TimeUnit unit) { return unit.convert(due - now, TimeUnit.MILLISECONDS); }
+            @Override public int compareTo(final Delayed other) { return Long.compare(getDelay(TimeUnit.MILLISECONDS), other.getDelay(TimeUnit.MILLISECONDS)); }
+        }
+    }
+}

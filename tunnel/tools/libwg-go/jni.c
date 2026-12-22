@@ -109,21 +109,3 @@ JNIEXPORT jstring JNICALL Java_org_amnezia_awg_GoBackend_awgVersion(JNIEnv *env,
 {
 	return take_string(env, awgVersion());
 }
-
-JNIEXPORT jint JNICALL Java_org_amnezia_awg_GoBackend_awgSetEndpoint(JNIEnv *env, jclass c, jint handle, jstring public_key_hex, jstring endpoint)
-{
-	if (!public_key_hex || !endpoint)
-		return -2;
-	GoString key = get_string(env, public_key_hex);
-	if (!key.p)
-		return -2;
-	GoString address = get_string(env, endpoint);
-	if (!address.p) {
-		(*env)->ReleaseStringUTFChars(env, public_key_hex, key.p);
-		return -2;
-	}
-	jint ret = awgSetEndpoint(handle, key, address);
-	(*env)->ReleaseStringUTFChars(env, endpoint, address.p);
-	(*env)->ReleaseStringUTFChars(env, public_key_hex, key.p);
-	return ret;
-}

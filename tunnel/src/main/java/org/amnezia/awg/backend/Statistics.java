@@ -10,8 +10,13 @@ import android.os.SystemClock;
 import org.amnezia.awg.crypto.Key;
 import org.amnezia.awg.util.NonNullForAll;
 
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.function.BooleanSupplier;
+import java.util.function.LongSupplier;
 
 import androidx.annotation.Nullable;
 
@@ -20,27 +25,45 @@ import androidx.annotation.Nullable;
  */
 @NonNullForAll
 public class Statistics {
-    public record PeerStats(long rxBytes, long txBytes, long latestHandshakeEpochMillis) { }
-    private final Map<Key, PeerStats> stats = new HashMap<>();
-    private long lastTouched = SystemClock.elapsedRealtime();
-
-    Statistics() {
+    /**
+     * Transfer counters, latest handshake, the applied numeric endpoint (if any), and an immutable
+     * snapshot of the latest candidates (empty for nonrotating peers).
+     */
+    public record PeerStats(long rxBytes, long txBytes, long latestHandshakeEpochMillis,
+                            @Nullable String appliedEndpoint, List<String> endpointCandidates) {
+        /** Copies the candidates so callers cannot mutate the snapshot. */
+        public PeerStats {
+            endpointCandidates = Collections.unmodifiableList(new ArrayList<>(endpointCandidates));
+        }
     }
 
-    /**
-     * Add a peer and its current stats to the internal map.
-     *
-     * @param key               An AmneziaWG public key bound to a particular peer
-     * @param rxBytes           The received traffic for the {@link org.amnezia.config.Peer} referenced by
-     *                          the provided {@link Key}. This value is in bytes
-     * @param txBytes           The transmitted traffic for the {@link org.amnezia.config.Peer} referenced by
-     *                          the provided {@link Key}. This value is in bytes.
-     * @param latestHandshake   The timestamp of the latest handshake for the {@link org.amnezia.config.Peer}
-     *                          referenced by the provided {@link Key}. The value is in epoch milliseconds.
-     */
-    void add(final Key key, final long rxBytes, final long txBytes, final long latestHandshake) {
-        stats.put(key, new PeerStats(rxBytes, txBytes, latestHandshake));
-        lastTouched = SystemClock.elapsedRealtime();
+    private final Map<Key, PeerStats> stats = new HashMap<>();
+    private final LongSupplier elapsedMillis;
+    private final BooleanSupplier current;
+    private long lastTouched;
+
+    /** Creates a kernel snapshot, which expires by age only. */
+    Statistics() {
+        this(SystemClock::elapsedRealtime, () -> true);
+    }
+
+    /** Creates a snapshot using a monotonic clock and a predicate for its source session. */
+    Statistics(final LongSupplier elapsedMillis, final BooleanSupplier current) {
+        this.elapsedMillis = elapsedMillis;
+        this.current = current;
+        lastTouched = elapsedMillis.getAsLong();
+    }
+
+    /** Records one peer's statistics and refreshes the snapshot's age. */
+    void add(final Key key, final long rxBytes, final long txBytes, final long latestHandshake,
+             @Nullable final String appliedEndpoint, final List<String> candidates) {
+        stats.put(key, new PeerStats(rxBytes, txBytes, latestHandshake, appliedEndpoint, candidates));
+        lastTouched = elapsedMillis.getAsLong();
+    }
+
+    /** Returns whether the backend session that produced this snapshot is still current. */
+    public boolean isCurrent() {
+        return current.getAsBoolean();
     }
 
     /**
@@ -49,13 +72,13 @@ public class Statistics {
      * @return boolean indicating if the current statistics instance has stale values.
      */
     public boolean isStale() {
-        return SystemClock.elapsedRealtime() - lastTouched > 900;
+        return !isCurrent() || elapsedMillis.getAsLong() - lastTouched > 900;
     }
 
     /**
-     * Get the statistics for the {@link org.amnezia.config.Peer} referenced by the provided {@link Key}
+     * Get the statistics for the {@link org.amnezia.awg.config.Peer} referenced by the provided {@link Key}
      *
-     * @param peer A {@link Key} representing a {@link org.amnezia.config.Peer}.
+     * @param peer A {@link Key} representing a {@link org.amnezia.awg.config.Peer}.
      * @return a {@link PeerStats} representing various statistics about this peer.
      */
     @Nullable
@@ -67,7 +90,7 @@ public class Statistics {
      * Get the list of peers being tracked by this instance.
      *
      * @return An array of {@link Key} instances representing AmneziaWG
-     * {@link org.amnezia.config.Peer}s
+     * {@link org.amnezia.awg.config.Peer}s
      */
     public Key[] peers() {
         return stats.keySet().toArray(new Key[0]);

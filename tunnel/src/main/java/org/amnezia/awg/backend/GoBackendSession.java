@@ -1,0 +1,469 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+
+package org.amnezia.awg.backend;
+
+import org.amnezia.awg.config.Config;
+import org.amnezia.awg.config.InetEndpoint;
+import org.amnezia.awg.crypto.Key;
+import org.amnezia.awg.crypto.KeyFormatException;
+import org.amnezia.awg.util.NonNullForAll;
+
+import java.net.Inet4Address;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.IdentityHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.function.Consumer;
+
+import androidx.annotation.Nullable;
+
+import static java.util.concurrent.TimeUnit.MILLISECONDS;
+
+/** Owns one native handle and the Java jobs that may act on it. */
+@NonNullForAll
+final class GoBackendSession {
+    static final int MAX_CANDIDATES = 16;
+    static final long DNS_TIMEOUT_MILLIS = 5000;
+    private static final long POLL_MILLIS = 1000;
+
+    /** Initial, already resolved rotation settings for a single peer. */
+    record PeerPlan(InetEndpoint endpoint, Inet4Address target, List<Inet4Address> initialCandidates) {
+        /** Captures the initial candidate order independently of the caller. */
+        PeerPlan {
+            initialCandidates = Collections.unmodifiableList(new ArrayList<>(initialCandidates));
+        }
+    }
+
+    /** Handle-scoped operations; retired handles are never reused by the native table. */
+    interface Native {
+        /** Closes the device and stops native rotation. */
+        void turnOff(int handle);
+        /** Starts native rotation using the {@code Control.Start} wire format. */
+        int startRotation(int handle, String spec);
+        /** Claims requests in {@code Control.Poll} format; null means rotation is not live. */
+        @Nullable String pollRotationRequests(int handle);
+        /** Returns zero only when the native controller accepts this token and answer. */
+        int submitResolution(int handle, String publicKeyHex, long token, String endpoints);
+        /** Retires pending tokens and restarts probing of the applied endpoints. */
+        int resetRotation(int handle);
+        /** Reads a UAPI snapshot, or null when the handle cannot provide one. */
+        @Nullable String getConfig(int handle);
+    }
+
+    /** Resolves an endpoint off the owner lock and scheduler, returning empty on no usable answer. */
+    interface Resolver {
+        /** Should respect interruption; a platform lookup that ignores it may finish late. */
+        List<Inet4Address> resolve(InetEndpoint endpoint);
+    }
+
+    /** Serializes ownership, not native I/O. Executors live for the backend, not for a session. */
+    static final class Owner {
+        private final Object lock = new Object();
+        private final Native nativeCalls;
+        private final Resolver resolver;
+        private final ScheduledExecutorService scheduler;
+        private final ExecutorService dnsExecutor;
+        private final Executor callbackExecutor;
+        private final StatusCallback statusCallback;
+        private final Consumer<String> warn;
+        // Keep a published generation only while it is current or its DOWN is awaiting delivery.
+        private final Map<Tunnel, GoBackendSession> latestPublished = new IdentityHashMap<>();
+        @Nullable private GoBackendSession active;
+
+        /** Uses a serial delivery executor and workers that can serve different peers concurrently. */
+        Owner(final Native nativeCalls, final Resolver resolver, final ScheduledExecutorService scheduler,
+              final ExecutorService dnsExecutor, final Executor callbackExecutor,
+              final StatusCallback statusCallback, final Consumer<String> warn) {
+            this.nativeCalls = nativeCalls;
+            this.resolver = resolver;
+            this.scheduler = scheduler;
+            this.dnsExecutor = dnsExecutor;
+            this.callbackExecutor = callbackExecutor;
+            this.statusCallback = statusCallback;
+            this.warn = warn;
+        }
+
+        /**
+         * Registers a pending session without I/O. The caller must close a previous session
+         * before replacing it and serialize registration with destruction of its service token.
+         */
+        GoBackendSession begin(final Object serviceToken, final Tunnel tunnel, final Config config) {
+            synchronized (lock) {
+                if (active != null)
+                    throw new IllegalStateException("A VPN session is already registered");
+                active = new GoBackendSession(this, serviceToken, tunnel, config);
+                return active;
+            }
+        }
+
+        /** Adopts one newly returned handle, or closes it if the startup no longer owns the slot. */
+        boolean attachHandle(final GoBackendSession session, final int handle) {
+            if (handle < 0)
+                throw new IllegalArgumentException("Cannot attach a failed native activation");
+            synchronized (lock) {
+                if (active == session && session.handle < 0) {
+                    session.handle = handle;
+                    return true;
+                }
+                // The same handle is already owned or was closed by this session.
+                if (session.handle == handle)
+                    return false;
+            }
+            nativeCalls.turnOff(handle);
+            return false;
+        }
+
+        /** Publishes a still-pending, activated session and schedules its captured-handle jobs. */
+        boolean publish(final GoBackendSession session) {
+            synchronized (lock) {
+                if (active != session || session.published || session.handle < 0)
+                    return false;
+                session.published = true;
+                latestPublished.put(session.tunnel, session);
+            }
+            callbackExecutor.execute(() -> {
+                if (isCurrent(session))
+                    session.tunnel.onStateChange(Tunnel.State.UP);
+            });
+            synchronized (lock) {
+                if (active != session)
+                    return false;
+                session.statusPoll = scheduler.scheduleWithFixedDelay(
+                        session::pollStatus, 0, POLL_MILLIS, MILLISECONDS);
+                if (!session.peers.isEmpty())
+                    session.rotationPoll = scheduler.scheduleWithFixedDelay(
+                            session::pollRotation, 0, POLL_MILLIS, MILLISECONDS);
+                return true;
+            }
+        }
+
+        /** Returns the published session only; an incomplete startup is not UP. */
+        @Nullable GoBackendSession current() {
+            synchronized (lock) {
+                return active != null && active.published ? active : null;
+            }
+        }
+
+        /** Checks the exact published generation, not just the tunnel identity. */
+        boolean isCurrent(final GoBackendSession session) {
+            synchronized (lock) {
+                return active == session && session.published;
+            }
+        }
+
+        /** Retires only this generation; repeating cleanup is a no-op. */
+        void close(final GoBackendSession session) {
+            synchronized (lock) {
+                if (active != session)
+                    return;
+                active = null;
+            }
+            session.finishClose();
+        }
+
+        /** Retires only the pending or published generation registered by this service instance. */
+        void destroyService(final Object serviceToken) {
+            final GoBackendSession session;
+            synchronized (lock) {
+                if (active == null || active.serviceToken != serviceToken)
+                    return;
+                session = active;
+                active = null;
+            }
+            session.finishClose();
+        }
+
+        private void deliverDown(final GoBackendSession session) {
+            callbackExecutor.execute(() -> {
+                synchronized (lock) {
+                    if (latestPublished.get(session.tunnel) != session)
+                        return;
+                    latestPublished.remove(session.tunnel);
+                }
+                session.tunnel.onStateChange(Tunnel.State.DOWN);
+            });
+        }
+    }
+
+    private static final class RotatingPeer {
+        private final InetEndpoint endpoint;
+        private List<String> candidates;
+        private long latestToken;
+        @Nullable private Resolution request;
+        @Nullable private Resolution worker;
+
+        private RotatingPeer(final PeerPlan plan) {
+            endpoint = plan.endpoint();
+            candidates = endpointStrings(endpoint, plan.initialCandidates());
+        }
+    }
+
+    private final class Resolution {
+        private final Key key;
+        private final RotatingPeer peer;
+        private final long token;
+        private final FutureTask<Void> task;
+        @Nullable private Future<?> deadline;
+        private boolean running;
+
+        private Resolution(final Key key, final RotatingPeer peer, final long token) {
+            this.key = key;
+            this.peer = peer;
+            this.token = token;
+            task = new FutureTask<>(() -> resolve(this), null);
+        }
+    }
+
+    private final Owner owner;
+    private final Object serviceToken;
+    private final Tunnel tunnel;
+    private final Config config;
+    // Owner.lock protects all mutable session and peer state. A handle, once attached, is immutable.
+    private int handle = -1;
+    private boolean published;
+    @Nullable private Future<?> statusPoll;
+    @Nullable private Future<?> rotationPoll;
+    private Map<Key, RotatingPeer> peers = Map.of();
+
+    private GoBackendSession(final Owner owner, final Object serviceToken, final Tunnel tunnel, final Config config) {
+        this.owner = owner;
+        this.serviceToken = serviceToken;
+        this.tunnel = tunnel;
+        this.config = config;
+    }
+
+    /** Returns the exact service instance that registered this session. */
+    Object serviceToken() {
+        return serviceToken;
+    }
+
+    /** Returns the tunnel captured at startup. */
+    Tunnel tunnel() {
+        return tunnel;
+    }
+
+    /** Returns the configuration captured at startup. */
+    Config config() {
+        return config;
+    }
+
+    /** Returns the handle snapshot, or -1 before adoption. A retired handle cannot be reused. */
+    int handle() {
+        synchronized (owner.lock) {
+            return handle;
+        }
+    }
+
+    /** Returns an immutable snapshot of each rotating peer's latest acknowledged candidates. */
+    Map<Key, List<String>> candidates() {
+        final Map<Key, List<String>> snapshot = new HashMap<>();
+        synchronized (owner.lock) {
+            peers.forEach((key, peer) -> snapshot.put(key, peer.candidates));
+        }
+        return Collections.unmodifiableMap(snapshot);
+    }
+
+    /** Starts native rotation for this pending handle after protection and before publication. */
+    void enableRotation(final Inet4Address source, final long rekeyTimeoutSeconds, final Map<Key, PeerPlan> plans) {
+        final Map<Key, RotatingPeer> rotating = new HashMap<>();
+        final StringBuilder spec = new StringBuilder()
+                .append(source.getHostAddress()).append('\t').append(rekeyTimeoutSeconds).append('\n');
+        plans.forEach((key, plan) -> {
+            final RotatingPeer peer = new RotatingPeer(plan);
+            rotating.put(key, peer);
+            spec.append(key.toHex()).append('\t').append(plan.target().getHostAddress()).append('\t')
+                    .append(plan.endpoint().isResolved() ? '0' : '1').append('\t')
+                    .append(String.join(",", peer.candidates)).append('\n');
+        });
+        synchronized (owner.lock) {
+            if (owner.active != this || published || handle < 0 || !peers.isEmpty())
+                throw new IllegalStateException("Rotation requires a pending VPN session with a native handle");
+        }
+        final int result = owner.nativeCalls.startRotation(handle, spec.toString());
+        if (result != 0)
+            throw new IllegalStateException("Native rotation start failed: " + result);
+        synchronized (owner.lock) {
+            if (owner.active != this)
+                throw new IllegalStateException("VPN session stopped during rotation start");
+            peers = rotating;
+        }
+    }
+
+    /** Consumes the hint if this is a rotating current session when the call starts. */
+    boolean resetRotation() {
+        synchronized (owner.lock) {
+            if (owner.active != this || !published || peers.isEmpty())
+                return false;
+        }
+        owner.nativeCalls.resetRotation(handle);
+        return true;
+    }
+
+    private void finishClose() {
+        final List<Resolution> jobs = new ArrayList<>();
+        synchronized (owner.lock) {
+            for (final RotatingPeer peer : peers.values()) {
+                if (peer.request != null) {
+                    jobs.add(peer.request);
+                    peer.request = null;
+                }
+                if (peer.worker != null) {
+                    if (!jobs.contains(peer.worker))
+                        jobs.add(peer.worker);
+                    peer.worker = null;
+                }
+            }
+        }
+        cancel(statusPoll, false);
+        cancel(rotationPoll, false);
+        jobs.forEach(GoBackendSession::cancelResolution);
+        try {
+            if (handle >= 0)
+                owner.nativeCalls.turnOff(handle);
+        } finally {
+            if (published)
+                owner.deliverDown(this);
+        }
+    }
+
+    private void pollStatus() {
+        if (!owner.isCurrent(this) || GoBackendStatistics.firstHandshake(owner.nativeCalls.getConfig(handle)) <= 0)
+            return;
+        final Future<?> poll;
+        synchronized (owner.lock) {
+            poll = statusPoll;
+        }
+        cancel(poll, false);
+        owner.callbackExecutor.execute(() -> {
+            if (owner.isCurrent(this))
+                owner.statusCallback.onStatusChanged(tunnel, true);
+        });
+    }
+
+    private void pollRotation() {
+        if (!owner.isCurrent(this))
+            return;
+        final String requests = owner.nativeCalls.pollRotationRequests(handle);
+        if (requests == null) {
+            final Future<?> poll;
+            synchronized (owner.lock) {
+                poll = rotationPoll;
+            }
+            cancel(poll, false);
+            return;
+        }
+        for (final String row : requests.split("\n")) {
+            final int separator = row.indexOf('\t');
+            if (separator < 0)
+                continue;
+            try {
+                final Key key = Key.fromHex(row.substring(0, separator));
+                requestResolution(key, Long.parseLong(row.substring(separator + 1)));
+            } catch (final KeyFormatException | NumberFormatException ignored) {
+                owner.warn.accept("Ignoring malformed native rotation request");
+            }
+        }
+    }
+
+    private void requestResolution(final Key key, final long token) {
+        final Resolution previous;
+        final Resolution job;
+        final boolean startWorker;
+        synchronized (owner.lock) {
+            final RotatingPeer peer = peers.get(key);
+            if (owner.active != this || peer == null || peer.endpoint.isResolved() || token <= peer.latestToken)
+                return;
+            peer.latestToken = token;
+            previous = peer.request;
+            if (previous != null && peer.worker == previous && !previous.running)
+                peer.worker = null;
+            job = new Resolution(key, peer, token);
+            peer.request = job;
+            startWorker = peer.worker == null;
+            if (startWorker) {
+                peer.worker = job;
+                job.deadline = owner.scheduler.schedule(() -> finishResolution(job, List.of(), true),
+                        DNS_TIMEOUT_MILLIS, MILLISECONDS);
+            }
+        }
+        if (previous != null)
+            cancelResolution(previous);
+        if (startWorker)
+            owner.dnsExecutor.execute(job.task);
+        else
+            finishResolution(job, List.of(), false);
+    }
+
+    private void resolve(final Resolution job) {
+        synchronized (owner.lock) {
+            if (owner.active != this || job.peer.request != job)
+                return;
+            job.running = true;
+        }
+        List<String> endpoints = List.of();
+        try {
+            endpoints = endpointStrings(job.peer.endpoint, owner.resolver.resolve(job.peer.endpoint));
+        } finally {
+            synchronized (owner.lock) {
+                // A timed-out FutureTask is done logically, but the platform lookup may still be running.
+                if (job.peer.worker == job)
+                    job.peer.worker = null;
+            }
+            finishResolution(job, endpoints, false);
+        }
+    }
+
+    private void finishResolution(final Resolution job, final List<String> endpoints, final boolean timedOut) {
+        synchronized (owner.lock) {
+            if (owner.active != this || job.peer.request != job)
+                return;
+            job.peer.request = null;
+            if (job.peer.worker == job && !job.running)
+                job.peer.worker = null;
+        }
+        if (timedOut)
+            job.task.cancel(true);
+        else
+            cancel(job.deadline, false);
+        if (endpoints.isEmpty())
+            owner.warn.accept("Rotation DNS for peer " + job.key.toHex()
+                    + (timedOut ? " timed out" : " yielded no usable IPv4 addresses"));
+        final int result = owner.nativeCalls.submitResolution(handle, job.key.toHex(), job.token,
+                String.join(",", endpoints));
+        if (result == 0 && !endpoints.isEmpty()) {
+            synchronized (owner.lock) {
+                if (owner.active == this && job.peer.latestToken == job.token)
+                    job.peer.candidates = endpoints;
+            }
+        }
+    }
+
+    private static void cancelResolution(final Resolution job) {
+        cancel(job.deadline, false);
+        job.task.cancel(true);
+    }
+
+    private static void cancel(@Nullable final Future<?> task, final boolean interrupt) {
+        if (task != null)
+            task.cancel(interrupt);
+    }
+
+    private static List<String> endpointStrings(final InetEndpoint endpoint, final List<Inet4Address> addresses) {
+        final List<String> endpoints = new ArrayList<>();
+        for (final Inet4Address address : addresses) {
+            final String numeric = address.getHostAddress() + ':' + endpoint.getPort();
+            if (!endpoints.contains(numeric))
+                endpoints.add(numeric);
+            if (endpoints.size() == MAX_CANDIDATES)
+                break;
+        }
+        return Collections.unmodifiableList(endpoints);
+    }
+}
