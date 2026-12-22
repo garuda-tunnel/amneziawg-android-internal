@@ -31,14 +31,16 @@ jobs:
         packages: platform-tools
 
     - name: Unit tests and debug build
-      run: ./gradlew --no-daemon --stacktrace :tunnel:testDebugUnitTest :ui:assembleDebug
+      run: ./gradlew --no-daemon --stacktrace :tunnel:testDebugUnitTest :ui:testDebugUnitTest :ui:assembleDebug
 
     - name: Upload test reports
       if: ${{ always() }}
       uses: actions/upload-artifact@v4
       with:
         name: unit-test-reports
-        path: tunnel/build/reports/tests/
+        path: |
+          tunnel/build/reports/tests/
+          ui/build/reports/tests/
         if-no-files-found: ignore
 
   go:
