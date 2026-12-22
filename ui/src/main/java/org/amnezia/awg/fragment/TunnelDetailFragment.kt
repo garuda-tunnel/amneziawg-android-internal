@@ -23,6 +23,7 @@ import org.amnezia.awg.databinding.TunnelDetailFragmentBinding
 import org.amnezia.awg.databinding.TunnelDetailPeerBinding
 import org.amnezia.awg.model.ObservableTunnel
 import org.amnezia.awg.util.QuantityFormatter
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -80,6 +81,8 @@ class TunnelDetailFragment : BaseFragment(), MenuProvider {
             viewLifecycleOwner.lifecycleScope.launch {
                 val config = try {
                     newTunnel.getConfigAsync()
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (_: Throwable) {
                     null
                 }
@@ -108,6 +111,8 @@ class TunnelDetailFragment : BaseFragment(), MenuProvider {
         // DOWN, a failed read, or statistics from a session that is no longer current: paint nothing.
         val snapshot = try {
             if (state != Tunnel.State.UP) null else tunnel.getStatisticsAsync()
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Throwable) {
             null
         }

@@ -89,7 +89,7 @@ class PeerProxy : BaseObservable, Parcelable {
     constructor(other: Peer) {
         allowedIps = Attribute.join(other.allowedIps)
         endpoint = other.endpoint.map { it.toString() }.orElse("")
-        endpointRotationProbe = other.endpointRotationProbe.map { it.hostAddress }.orElse("")
+        endpointRotationProbe = other.endpointRotationProbe.orElse(null)?.hostAddress.orEmpty()
         persistentKeepalive = other.persistentKeepalive.map { it.toString() }.orElse("")
         preSharedKey = other.preSharedKey.map { it.toBase64() }.orElse("")
         publicKey = other.publicKey.toBase64()

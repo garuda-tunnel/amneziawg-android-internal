@@ -716,36 +716,18 @@ public final class Interface {
      * amneziawg-go uses {@code strconv.ParseBool} and rejects "on"/"off".
      */
     private static String toUapiBool(final String value) {
-        return Boolean.TRUE.equals(parseBool(value)) ? "1" : "0";
-    }
-
-    /**
-     * Recognises the awg-quick boolean words: {@code on/1/true/t/yes} and {@code off/0/false/f/no},
-     * case-insensitive and trimmed.
-     *
-     * @param value the raw attribute value; {@code null} is treated as unknown
-     * @return the recognised value, or {@code null} if {@code value} is none of the words
-     */
-    @Nullable
-    private static Boolean parseBool(@Nullable final String value) {
         if (value == null) {
-            return null;
+            return "0";
         }
-        switch (value.trim().toLowerCase(Locale.ROOT)) {
+        switch (value.trim().toLowerCase()) {
             case "on":
             case "1":
             case "true":
             case "t":
             case "yes":
-                return Boolean.TRUE;
-            case "off":
-            case "0":
-            case "false":
-            case "f":
-            case "no":
-                return Boolean.FALSE;
+                return "1";
             default:
-                return null;
+                return "0";
         }
     }
 

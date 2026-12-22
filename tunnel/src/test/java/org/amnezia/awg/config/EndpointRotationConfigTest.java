@@ -59,7 +59,7 @@ public class EndpointRotationConfigTest {
     }
 
     @Test
-    public void obsoleteInterfaceFlagIsUnknown() {
+    public void obsolete_interface_flag_is_unknown() {
         // The interface-level flag was never released and is superseded by the per-peer probe key.
         // A config still carrying it must fail loudly instead of silently rotating nothing.
         assertReason(config("EndpointRotation = on\n", KEEPALIVE_LINE),
@@ -67,10 +67,10 @@ public class EndpointRotationConfigTest {
     }
 
     @Test
-    public void rotatingPeerWithKeepaliveOffStillParses() throws Exception {
-        // Rotation is driven by ICMP probes, not by inbound keepalives: an idle peer without a
-        // keepalive must be accepted and must not acquire one on the way to UAPI.
-        final Config config = parse(probeConfig(PROBE_LINE, PROBE_OWNER_PREFIX));
+    public void rotating_peer_with_keepalive_off_still_parses() throws Exception {
+        // Rotation is driven by ICMP probes, not by inbound keepalives: an idle peer whose
+        // keepalive is explicitly off must be accepted and must not acquire one on the way to UAPI.
+        final Config config = parse(probeConfig(PROBE_LINE + "PersistentKeepalive = off\n", PROBE_OWNER_PREFIX));
         assertTrue(config.hasEndpointRotationProbe());
         assertFalse(config.toAwgUserspaceString().contains("persistent_keepalive_interval="));
         assertTrue(config.getPeers().get(0).getPersistentKeepalive().isEmpty());
@@ -78,8 +78,8 @@ public class EndpointRotationConfigTest {
 
     @Test
     public void uapi_bool_stays_lenient() throws BadConfigException, KeyFormatException {
-        // toUapiBool must stay lenient like upstream: anything not truthy is "0", and only the
-        // truthy words are "1".
+        // Upstream regression: toUapiBool must stay lenient, anything not truthy is "0" and only
+        // the truthy words are "1"; the strict word list of the removed flag parser is gone.
         for (final String truthy : new String[]{"on", "1", "true", "t", "yes", " ON "})
             assertEquals("truthy '" + truthy + "'", "1", uapiRandomTrailers(truthy));
         for (final String other : new String[]{"off", "0", "false", "no", "maybe", "2"})

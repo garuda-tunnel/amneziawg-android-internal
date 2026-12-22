@@ -164,6 +164,7 @@
                 android:layout_height="wrap_content"
                 android:layout_margin="4dp"
                 android:hint="@string/endpoint_rotation_probe"
+                app:expandedHintEnabled="false"
                 app:helperText="@string/endpoint_rotation_probe_hint"
                 app:layout_constraintStart_toStartOf="parent"
                 app:layout_constraintTop_toBottomOf="@id/endpoint_label_layout">
