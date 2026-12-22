@@ -26,23 +26,25 @@ type rotationPeer struct {
 
 	// The worker owns its scan and applied endpoint. Candidate lists shared
 	// with request methods are immutable once committed under requestMu.
-	applied       netip.AddrPort
-	backoff       time.Duration
-	failureReason string
-	requestMu     sync.Mutex
-	candidates    []netip.AddrPort
-	pending       *peerResolution
+	applied          netip.AddrPort
+	backoff          time.Duration
+	failureReason    string
+	warnedProbeStart bool
+	requestMu        sync.Mutex
+	candidates       []netip.AddrPort
+	pending          *peerResolution
 }
 
 func (p *rotationPeer) run() {
 	s := p.session
-	restart := false
+	interrupted := false
 	p.failureReason = "probe failure"
 	for !s.stopped() {
-		candidates, reset := p.nextScan(restart)
-		restart = true
+		candidates, retryApplied := p.nextScan(interrupted)
+		// Every early continue is due to a reset or stop.
+		interrupted = true
 		start, count := 0, len(candidates)
-		if reset {
+		if retryApplied {
 			if !p.probeAddress() {
 				continue
 			}
@@ -61,19 +63,19 @@ func (p *rotationPeer) run() {
 			continue
 		}
 		p.backoff = min(maxBackoff, max(initialBackoff, 2*p.backoff))
-		restart = !p.waitUntil(s.clock.Now().Add(p.backoff))
+		interrupted = !p.waitUntil(s.clock.Now().Add(p.backoff))
 	}
 }
 
-func (p *rotationPeer) nextScan(restart bool) ([]netip.AddrPort, bool) {
+func (p *rotationPeer) nextScan(interrupted bool) ([]netip.AddrPort, bool) {
 	p.requestMu.Lock()
 	defer p.requestMu.Unlock()
 	select {
 	case <-p.reset:
-		restart = true
+		interrupted = true
 	default:
 	}
-	return p.candidates, restart
+	return p.candidates, interrupted
 }
 
 func (p *rotationPeer) ready() bool {
@@ -99,6 +101,7 @@ func (p *rotationPeer) scan(candidates []netip.AddrPort, start, count int) bool 
 				s.log.Infof("rotation peer %s switched from %v to %v: %s", p.key, p.applied, candidate, p.failureReason)
 			}
 			p.applied = candidate
+			p.warnedProbeStart = false
 		}
 		if !p.probeAddress() {
 			return false
@@ -162,6 +165,12 @@ func (p *rotationPeer) probeOnce(deadline time.Time) probeOutcome {
 	s := p.session
 	replies, cancel, err := s.probe(s.source, p.target)
 	if err != nil {
+		// Keep the normal miss deadline for a local start error, but warn
+		// only once while this endpoint stays applied.
+		if !p.warnedProbeStart && s.log.Warnf != nil {
+			s.log.Warnf("rotation peer %s could not start probe via %v: %v", p.key, p.applied, err)
+			p.warnedProbeStart = true
+		}
 		replies = nil
 	}
 	timer := s.clock.NewTimer(deadline.Sub(s.clock.Now()))
