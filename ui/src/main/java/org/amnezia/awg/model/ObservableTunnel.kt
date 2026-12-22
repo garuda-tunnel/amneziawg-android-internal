@@ -7,15 +7,15 @@ package org.amnezia.awg.model
 import android.util.Log
 import androidx.databinding.BaseObservable
 import androidx.databinding.Bindable
-import org.amnezia.awg.BR
-import org.amnezia.awg.backend.Statistics
-import org.amnezia.awg.backend.Tunnel
-import org.amnezia.awg.databinding.Keyed
-import org.amnezia.awg.util.applicationScope
-import org.amnezia.awg.config.Config
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.amnezia.awg.BR
+import org.amnezia.awg.backend.Statistics
+import org.amnezia.awg.backend.Tunnel
+import org.amnezia.awg.config.Config
+import org.amnezia.awg.databinding.Keyed
+import org.amnezia.awg.util.applicationScope
 
 /**
  * Encapsulates the volatile and nonvolatile state of an AmneziaWG tunnel.
@@ -32,12 +32,7 @@ class ObservableTunnel internal constructor(
     @Bindable
     override fun getName() = name
 
-    suspend fun setNameAsync(name: String): String = withContext(Dispatchers.Main.immediate) {
-        if (name != this@ObservableTunnel.name)
-            manager.setTunnelName(this@ObservableTunnel, name)
-        else
-            this@ObservableTunnel.name
-    }
+    suspend fun setNameAsync(name: String): String = manager.setTunnelName(this, name)
 
     fun onNameChanged(name: String): String {
         this.name = name
@@ -86,19 +81,16 @@ class ObservableTunnel internal constructor(
         CONNECTED
     }
 
-    suspend fun setStateAsync(state: Tunnel.State): Tunnel.State = withContext(Dispatchers.Main.immediate) {
-        if (state != this@ObservableTunnel.state)
-            manager.setTunnelState(this@ObservableTunnel, state)
-        else
-            this@ObservableTunnel.state
-    }
+    suspend fun setStateAsync(state: Tunnel.State): Tunnel.State = manager.setTunnelState(this, state)
 
+    internal var cachedConfig = config
+        private set
 
     @get:Bindable
-    var config = config
+    val config: Config?
         get() {
-            if (field == null)
-            // Opportunistically fetch this if we don't have a cached one, and rely on data bindings to update it eventually
+            // Let data binding request a load without making the manager's cached reads reentrant.
+            if (cachedConfig == null)
                 applicationScope.launch {
                     try {
                         manager.getTunnelConfig(this@ObservableTunnel)
@@ -106,25 +98,15 @@ class ObservableTunnel internal constructor(
                         Log.e(TAG, Log.getStackTraceString(e))
                     }
                 }
-            return field
+            return cachedConfig
         }
-        private set
 
-    suspend fun getConfigAsync(): Config = withContext(Dispatchers.Main.immediate) {
-        config ?: manager.getTunnelConfig(this@ObservableTunnel)
-    }
+    suspend fun getConfigAsync(): Config = manager.getTunnelConfig(this)
 
-    suspend fun setConfigAsync(config: Config): Config = withContext(Dispatchers.Main.immediate) {
-        this@ObservableTunnel.config.let {
-            if (config != it)
-                manager.setTunnelConfig(this@ObservableTunnel, config)
-            else
-                it
-        }
-    }
+    suspend fun setConfigAsync(config: Config): Config = manager.setTunnelConfig(this, config)
 
     fun onConfigChanged(config: Config?): Config? {
-        this.config = config
+        cachedConfig = config
         notifyPropertyChanged(BR.config)
         return config
     }
@@ -133,7 +115,8 @@ class ObservableTunnel internal constructor(
     @get:Bindable
     var statistics: Statistics? = null
         get() {
-            if (field == null || field?.isStale != false)
+            val current = field?.takeIf { it.isCurrent }
+            if (state == Tunnel.State.UP && current?.isStale != false)
             // Opportunistically fetch this if we don't have a cached one, and rely on data bindings to update it eventually
                 applicationScope.launch {
                     try {
@@ -142,7 +125,7 @@ class ObservableTunnel internal constructor(
                         Log.e(TAG, Log.getStackTraceString(e))
                     }
                 }
-            return field
+            return current
         }
         private set
 

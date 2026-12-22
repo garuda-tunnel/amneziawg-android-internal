@@ -12,37 +12,45 @@ import android.util.Log
 import android.widget.Toast
 import androidx.databinding.BaseObservable
 import androidx.databinding.Bindable
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.amnezia.awg.Application.Companion.get
 import org.amnezia.awg.Application.Companion.getBackend
 import org.amnezia.awg.Application.Companion.getTunnelManager
 import org.amnezia.awg.BR
 import org.amnezia.awg.R
+import org.amnezia.awg.backend.Backend
+import org.amnezia.awg.backend.GoBackend
 import org.amnezia.awg.backend.Statistics
 import org.amnezia.awg.backend.StatusCallback
 import org.amnezia.awg.backend.Tunnel
+import org.amnezia.awg.config.Config
 import org.amnezia.awg.configStore.ConfigStore
 import org.amnezia.awg.databinding.ObservableSortedKeyedArrayList
 import org.amnezia.awg.util.ErrorMessages
 import org.amnezia.awg.util.UserKnobs
 import org.amnezia.awg.util.applicationScope
-import org.amnezia.awg.config.Config
-import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
 /**
  * Maintains and mediates changes to the set of available AmneziaWG tunnels,
  */
 class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
+    private val operations = TunnelOperations()
     private val tunnels = CompletableDeferred<ObservableSortedKeyedArrayList<String, ObservableTunnel>>()
     private val context: Context = get()
     private val tunnelMap: ObservableSortedKeyedArrayList<String, ObservableTunnel> = ObservableSortedKeyedArrayList(TunnelComparator)
     private var haveLoaded = false
+    // A successful live edit can precede a failed disk write. Route using the live Go config.
+    private var appliedGoConfig: Pair<ObservableTunnel, Config>? = null
+
+    private suspend fun <T> serializeOnMain(action: suspend () -> T): T =
+        withContext(Dispatchers.Main.immediate) { operations.serialize(action) }
 
     private fun addToList(name: String, config: Config?, state: Tunnel.State): ObservableTunnel {
         val tunnel = ObservableTunnel(this, name, config, state)
@@ -52,37 +60,45 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
 
     suspend fun getTunnels(): ObservableSortedKeyedArrayList<String, ObservableTunnel> = tunnels.await()
 
-    suspend fun create(name: String, config: Config?): ObservableTunnel = withContext(Dispatchers.Main.immediate) {
+    suspend fun create(name: String, config: Config?): ObservableTunnel = serializeOnMain {
         if (Tunnel.isNameInvalid(name))
             throw IllegalArgumentException(context.getString(R.string.tunnel_error_invalid_name))
         if (tunnelMap.containsKey(name))
             throw IllegalArgumentException(context.getString(R.string.tunnel_error_already_exists, name))
-        addToList(name, withContext(Dispatchers.IO) { configStore.create(name, config!!) }, Tunnel.State.DOWN)
+        withContext(NonCancellable) {
+            addToList(name, withContext(Dispatchers.IO) { configStore.create(name, config!!) }, Tunnel.State.DOWN)
+        }
     }
 
-    suspend fun delete(tunnel: ObservableTunnel) = withContext(Dispatchers.Main.immediate) {
-        val originalState = tunnel.state
+    suspend fun delete(tunnel: ObservableTunnel): Unit = serializeOnMain {
+        val backend = getBackend()
+        val originalState = withContext(Dispatchers.IO) { backend.getState(tunnel) }
+        val originalConfig = if (originalState == Tunnel.State.UP) selectConfigLocked(tunnel) else null
         val wasLastUsed = tunnel == lastUsedTunnel
-        // Make sure nothing touches the tunnel.
-        if (wasLastUsed)
-            lastUsedTunnel = null
-        tunnelMap.remove(tunnel)
-        try {
-            if (originalState == Tunnel.State.UP)
-                withContext(Dispatchers.IO) { getBackend().setState(tunnel, Tunnel.State.DOWN, null) }
+        withContext(NonCancellable) {
+            if (wasLastUsed)
+                setLastUsedTunnelLocked(null)
+            tunnelMap.remove(tunnel)
             try {
-                withContext(Dispatchers.IO) { configStore.delete(tunnel.name) }
-            } catch (e: Throwable) {
-                if (originalState == Tunnel.State.UP)
-                    withContext(Dispatchers.IO) { getBackend().setState(tunnel, Tunnel.State.UP, tunnel.config) }
+                if (originalConfig != null)
+                    transitionLocked(backend, tunnel, Tunnel.State.DOWN, originalConfig)
+                try {
+                    withContext(Dispatchers.IO) { configStore.delete(tunnel.name) }
+                } catch (e: Exception) {
+                    try {
+                        if (originalConfig != null)
+                            transitionLocked(backend, tunnel, Tunnel.State.UP, originalConfig)
+                    } catch (rollback: Exception) {
+                        e.addSuppressed(rollback)
+                    }
+                    throw e
+                }
+            } catch (e: Exception) {
+                tunnelMap.add(tunnel)
+                if (wasLastUsed)
+                    setLastUsedTunnelLocked(tunnel)
                 throw e
             }
-        } catch (e: Throwable) {
-            // Failure, put the tunnel back.
-            tunnelMap.add(tunnel)
-            if (wasLastUsed)
-                lastUsedTunnel = tunnel
-            throw e
         }
     }
 
@@ -92,149 +108,229 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
             if (value == field) return
             field = value
             notifyPropertyChanged(BR.lastUsedTunnel)
-            applicationScope.launch { UserKnobs.setLastUsedTunnel(value?.name) }
         }
 
-    suspend fun getTunnelConfig(tunnel: ObservableTunnel): Config = withContext(Dispatchers.Main.immediate) {
-        tunnel.onConfigChanged(withContext(Dispatchers.IO) { configStore.load(tunnel.name) })!!
+    private suspend fun setLastUsedTunnelLocked(tunnel: ObservableTunnel?) {
+        if (tunnel == lastUsedTunnel) return
+        UserKnobs.setLastUsedTunnel(tunnel?.name)
+        lastUsedTunnel = tunnel
     }
+
+    suspend fun getTunnelConfig(tunnel: ObservableTunnel): Config = serializeOnMain {
+        getTunnelConfigLocked(tunnel)
+    }
+
+    private suspend fun getTunnelConfigLocked(tunnel: ObservableTunnel): Config =
+        tunnel.cachedConfig ?: tunnel.onConfigChanged(withContext(Dispatchers.IO) { configStore.load(tunnel.name) })!!
+
+    private suspend fun selectConfigLocked(tunnel: ObservableTunnel): Config =
+        appliedGoConfig?.takeIf { it.first === tunnel }?.second ?: getTunnelConfigLocked(tunnel)
 
     fun onCreate() {
         applicationScope.launch {
             try {
-                onTunnelsLoaded(withContext(Dispatchers.IO) { configStore.enumerate() }, withContext(Dispatchers.IO) { getBackend().runningTunnelNames })
-                setupStatusCallbacks()
-            } catch (e: Throwable) {
+                serializeOnMain {
+                    val backend = getBackend()
+                    val present = withContext(Dispatchers.IO) { configStore.enumerate() }
+                    val running = withContext(Dispatchers.IO) { backend.runningTunnelNames }
+                    for (name in present)
+                        addToList(name, null, Tunnel.State.of(running.contains(name)))
+                    lastUsedTunnel = UserKnobs.lastUsedTunnel.first()?.let { tunnelMap[it] }
+                    setupStatusCallbacksLocked(backend)
+                    // Initial restore must not await the list it is responsible for completing.
+                    restoreStateLocked(backend)
+                    haveLoaded = true
+                    tunnels.complete(tunnelMap)
+                }
+            } catch (e: CancellationException) {
+                tunnels.cancel(e)
+                throw e
+            } catch (e: Exception) {
+                tunnels.completeExceptionally(e)
                 Log.e(TAG, Log.getStackTraceString(e))
             }
         }
     }
 
-    private fun setupStatusCallbacks() {
-        applicationScope.launch {
-            try {
-                val backend = getBackend()
-                val statusCallback = object : StatusCallback {
-                    override fun onStatusChanged(tunnel: Tunnel, connected: Boolean) {
-                        if (tunnel !is ObservableTunnel)
-                            return
-                        val newStatus = if (connected) {
-                            ObservableTunnel.ConnectionStatus.CONNECTED
-                        } else {
-                            ObservableTunnel.ConnectionStatus.CONNECTING
-                        }
-                        tunnel.onConnectionStatusChanged(newStatus)
+    private fun setupStatusCallbacksLocked(backend: Backend) {
+        try {
+            backend.setStatusCallback(object : StatusCallback {
+                override fun onStatusChanged(tunnel: Tunnel, connected: Boolean) {
+                    if (tunnel !is ObservableTunnel)
+                        return
+                    val newStatus = if (connected) {
+                        ObservableTunnel.ConnectionStatus.CONNECTED
+                    } else {
+                        ObservableTunnel.ConnectionStatus.CONNECTING
                     }
+                    tunnel.onConnectionStatusChanged(newStatus)
                 }
-                
-                backend.setStatusCallback(statusCallback)
-            } catch (e: Throwable) {
-                Log.e(TAG, "Failed to setup status callbacks", e)
-            }
+            })
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to setup status callbacks", e)
         }
     }
 
-    private fun onTunnelsLoaded(present: Iterable<String>, running: Collection<String>) {
-        for (name in present)
-            addToList(name, null, if (running.contains(name)) Tunnel.State.UP else Tunnel.State.DOWN)
-        applicationScope.launch {
-            val lastUsedName = UserKnobs.lastUsedTunnel.first()
-            if (lastUsedName != null)
-                lastUsedTunnel = tunnelMap[lastUsedName]
-            haveLoaded = true
-            restoreState(true)
-            tunnels.complete(tunnelMap)
-        }
-    }
-
-    private fun refreshTunnelStates() {
-        applicationScope.launch {
-            try {
+    private suspend fun refreshTunnelStates() = serializeOnMain {
+        try {
+            if (haveLoaded) {
                 val running = withContext(Dispatchers.IO) { getBackend().runningTunnelNames }
                 for (tunnel in tunnelMap)
-                    tunnel.onStateChanged(if (running.contains(tunnel.name)) Tunnel.State.UP else Tunnel.State.DOWN)
-            } catch (e: Throwable) {
-                Log.e(TAG, Log.getStackTraceString(e))
+                    tunnel.onStateChanged(Tunnel.State.of(running.contains(tunnel.name)))
             }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, Log.getStackTraceString(e))
         }
     }
 
-    suspend fun restoreState(force: Boolean) {
-        if (!haveLoaded || (!force && !UserKnobs.restoreOnBoot.first()))
-            return
+    suspend fun restoreState(force: Boolean): Unit = serializeOnMain {
+        if (haveLoaded && (force || UserKnobs.restoreOnBoot.first()))
+            restoreStateLocked(getBackend())
+    }
+
+    private suspend fun restoreStateLocked(backend: Backend) {
         val previouslyRunning = UserKnobs.runningTunnels.first()
-        if (previouslyRunning.isEmpty()) return
-        withContext(Dispatchers.IO) {
+        val toRestore = tunnelMap.filter { it.name in previouslyRunning }
+        for (tunnel in toRestore) {
             try {
-                tunnelMap.filter { previouslyRunning.contains(it.name) }.map { async(Dispatchers.IO + SupervisorJob()) { setTunnelState(it, Tunnel.State.UP) } }
-                    .awaitAll()
-            } catch (e: Throwable) {
-                Log.e(TAG, Log.getStackTraceString(e))
+                setTunnelStateLocked(backend, tunnel, Tunnel.State.UP)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to restore tunnel ${tunnel.name}", e)
             }
         }
     }
 
-    suspend fun saveState() {
+    suspend fun saveState(): Unit = serializeOnMain { saveStateLocked() }
+
+    private suspend fun saveStateLocked() {
         UserKnobs.setRunningTunnels(tunnelMap.filter { it.state == Tunnel.State.UP }.map { it.name }.toSet())
     }
 
-    suspend fun setTunnelConfig(tunnel: ObservableTunnel, config: Config): Config = withContext(Dispatchers.Main.immediate) {
-        tunnel.onConfigChanged(withContext(Dispatchers.IO) {
-            getBackend().setState(tunnel, tunnel.state, config)
-            configStore.save(tunnel.name, config)
-        })!!
+    suspend fun setTunnelConfig(tunnel: ObservableTunnel, config: Config): Config = serializeOnMain {
+        val current = appliedGoConfig
+        val cached = tunnel.cachedConfig
+        if (cached != null && cached == config &&
+            (current == null || current.first !== tunnel || current.second == config))
+            return@serializeOnMain cached
+        val backend = getBackend()
+        withContext(NonCancellable) {
+            val saved = operations.saveLocked(backend, tunnel, config) { applied ->
+                if (current?.first === tunnel)
+                    appliedGoConfig = tunnel to applied
+                withContext(Dispatchers.IO) { configStore.save(tunnel.name, applied) }
+            }
+            tunnel.onConfigChanged(saved)!!
+        }
     }
 
-    suspend fun setTunnelName(tunnel: ObservableTunnel, name: String): String = withContext(Dispatchers.Main.immediate) {
+    suspend fun setTunnelName(tunnel: ObservableTunnel, name: String): String = serializeOnMain {
+        if (name == tunnel.name) return@serializeOnMain tunnel.name
         if (Tunnel.isNameInvalid(name))
             throw IllegalArgumentException(context.getString(R.string.tunnel_error_invalid_name))
         if (tunnelMap.containsKey(name)) {
             throw IllegalArgumentException(context.getString(R.string.tunnel_error_already_exists, name))
         }
-        val originalState = tunnel.state
+        val backend = getBackend()
+        val originalState = withContext(Dispatchers.IO) { backend.getState(tunnel) }
+        val originalConfig = if (originalState == Tunnel.State.UP) selectConfigLocked(tunnel) else null
         val wasLastUsed = tunnel == lastUsedTunnel
-        // Make sure nothing touches the tunnel.
-        if (wasLastUsed)
-            lastUsedTunnel = null
-        tunnelMap.remove(tunnel)
-        var throwable: Throwable? = null
-        var newName: String? = null
-        try {
-            if (originalState == Tunnel.State.UP)
-                withContext(Dispatchers.IO) { getBackend().setState(tunnel, Tunnel.State.DOWN, null) }
-            withContext(Dispatchers.IO) { configStore.rename(tunnel.name, name) }
-            newName = tunnel.onNameChanged(name)
-            if (originalState == Tunnel.State.UP)
-                withContext(Dispatchers.IO) { getBackend().setState(tunnel, Tunnel.State.UP, tunnel.config) }
-        } catch (e: Throwable) {
-            throwable = e
-            // On failure, we don't know what state the tunnel might be in. Fix that.
-            getTunnelState(tunnel)
+        withContext(NonCancellable) {
+            if (wasLastUsed)
+                setLastUsedTunnelLocked(null)
+            tunnelMap.remove(tunnel)
+            try {
+                if (originalConfig != null)
+                    transitionLocked(backend, tunnel, Tunnel.State.DOWN, originalConfig)
+                withContext(Dispatchers.IO) { configStore.rename(tunnel.name, name) }
+                tunnel.onNameChanged(name)
+                if (originalConfig != null)
+                    transitionLocked(backend, tunnel, Tunnel.State.UP, originalConfig)
+                name
+            } catch (e: Exception) {
+                refreshAfterFailureLocked(backend, tunnel, e)
+                throw e
+            } finally {
+                tunnelMap.add(tunnel)
+                if (wasLastUsed)
+                    setLastUsedTunnelLocked(tunnel)
+            }
         }
-        // Add the tunnel back to the manager, under whatever name it thinks it has.
-        tunnelMap.add(tunnel)
-        if (wasLastUsed)
-            lastUsedTunnel = tunnel
-        if (throwable != null)
-            throw throwable
-        newName!!
     }
 
-    suspend fun setTunnelState(tunnel: ObservableTunnel, state: Tunnel.State): Tunnel.State = withContext(Dispatchers.Main.immediate) {
-        var newState = tunnel.state
-        var throwable: Throwable? = null
-        try {
-            newState = withContext(Dispatchers.IO) { getBackend().setState(tunnel, state, tunnel.getConfigAsync()) }
-            if (newState == Tunnel.State.UP)
-                lastUsedTunnel = tunnel
-        } catch (e: Throwable) {
-            throwable = e
+    suspend fun setTunnelState(tunnel: ObservableTunnel, state: Tunnel.State): Tunnel.State = serializeOnMain {
+        setTunnelStateLocked(getBackend(), tunnel, state)
+    }
+
+    private suspend fun setTunnelStateLocked(
+        backend: Backend, tunnel: ObservableTunnel, state: Tunnel.State,
+    ): Tunnel.State {
+        val config = getTunnelConfigLocked(tunnel)
+        // Finish publishing a backend mutation even if its UI caller stops waiting.
+        return withContext(NonCancellable) {
+            val actualState = try {
+                transitionLocked(backend, tunnel, state, config)
+            } catch (e: Exception) {
+                refreshAfterFailureLocked(backend, tunnel, e)
+                throw e
+            }
+            if (actualState == Tunnel.State.UP)
+                setLastUsedTunnelLocked(tunnel)
+            saveStateLocked()
+            actualState
         }
-        tunnel.onStateChanged(newState)
-        saveState()
-        if (throwable != null)
-            throw throwable
-        newState
+    }
+
+    private suspend fun transitionLocked(
+        backend: Backend, tunnel: ObservableTunnel, state: Tunnel.State, config: Config,
+    ): Tunnel.State = operations.setStateLocked(backend, tunnel, state, { config }) { actualState ->
+        if (backend is GoBackend) {
+            if (actualState == Tunnel.State.UP)
+                appliedGoConfig = tunnel to config
+            else if (appliedGoConfig?.first === tunnel)
+                appliedGoConfig = null
+        }
+        tunnel.onStateChanged(actualState)
+    }
+
+    private suspend fun refreshAfterFailureLocked(backend: Backend, tunnel: ObservableTunnel, failure: Exception) {
+        try {
+            getTunnelStateLocked(backend, tunnel)
+        } catch (refresh: Exception) {
+            failure.addSuppressed(refresh)
+        }
+    }
+
+    /** Routes network hints against the state and config at the time this intent reaches the gate. */
+    suspend fun onNetworkChange(networkLost: Boolean): Unit = serializeOnMain {
+        val backend = getBackend()
+        for (tunnel in tunnelMap.toList()) {
+            try {
+                operations.networkChangedLocked(
+                    backend,
+                    networkLost,
+                    listOf(tunnel),
+                    selectConfig = { selectConfigLocked(tunnel) },
+                    reset = {
+                        // A stale rotation reset is not permission to restart the tunnel.
+                        if (backend is GoBackend)
+                            withContext(Dispatchers.IO) { backend.resetEndpointRotation(tunnel) }
+                    },
+                    restart = {
+                        setTunnelStateLocked(backend, tunnel, Tunnel.State.DOWN)
+                        delay(500)
+                        setTunnelStateLocked(backend, tunnel, Tunnel.State.UP)
+                    },
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to handle network change for tunnel ${tunnel.name}", e)
+            }
+        }
     }
 
     class IntentReceiver : BroadcastReceiver() {
@@ -256,23 +352,33 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
                     else -> return@launch
                 }
                 val tunnelName = intent.getStringExtra("tunnel") ?: return@launch
-                val tunnels = manager.getTunnels()
-                val tunnel = tunnels[tunnelName] ?: return@launch
                 try {
-                    manager.setTunnelState(tunnel, state)
-                } catch (e: Throwable) {
+                    manager.getTunnels()
+                    manager.serializeOnMain<Unit> {
+                        val tunnel = manager.tunnelMap[tunnelName]
+                        if (tunnel != null)
+                            manager.setTunnelStateLocked(getBackend(), tunnel, state)
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
                     Toast.makeText(context, ErrorMessages[e], Toast.LENGTH_LONG).show()
                 }
             }
         }
     }
 
-    suspend fun getTunnelState(tunnel: ObservableTunnel): Tunnel.State = withContext(Dispatchers.Main.immediate) {
-        tunnel.onStateChanged(withContext(Dispatchers.IO) { getBackend().getState(tunnel) })
+    suspend fun getTunnelState(tunnel: ObservableTunnel): Tunnel.State = serializeOnMain {
+        getTunnelStateLocked(getBackend(), tunnel)
     }
 
+    private suspend fun getTunnelStateLocked(backend: Backend, tunnel: ObservableTunnel): Tunnel.State =
+        tunnel.onStateChanged(withContext(Dispatchers.IO) { backend.getState(tunnel) })
+
     suspend fun getTunnelStatistics(tunnel: ObservableTunnel): Statistics = withContext(Dispatchers.Main.immediate) {
-        tunnel.onStatisticsChanged(withContext(Dispatchers.IO) { getBackend().getStatistics(tunnel) })!!
+        val statistics = withContext(Dispatchers.IO) { getBackend().getStatistics(tunnel) }
+        check(statistics.isCurrent) { "Statistics source session is no longer current" }
+        tunnel.onStatisticsChanged(statistics)!!
     }
 
     companion object {
