@@ -73,10 +73,10 @@ func echoRequest(source, target netip.Addr, id uint16, serial uint64) []byte {
 // identifier and the echoed serial.
 //
 // Every header field is validated before the identity is read: IP version,
-// IHL, total length against the packet, protocol, the fragment flags and
-// offset, the IPv4 header checksum, the ICMP checksum, type, code, the
-// presence of the 8-byte serial and its agreement with the wire sequence.
-// Bytes after the datagram (link-layer padding) are ignored. Anything else
+// IHL, total length (exactly IHL + Echo header + serial; bytes after the
+// datagram, such as link-layer padding, are ignored), protocol, the fragment
+// flags and offset, the IPv4 header checksum, the ICMP checksum, type, code
+// and the agreement of the wire sequence with the serial. Anything else
 // yields ok == false and zero values.
 //
 // It only identifies the reply. Whether that identity belongs to an
@@ -90,7 +90,7 @@ func parseEchoReply(packet []byte) (source, destination netip.Addr, id uint16, s
 		return
 	}
 	totalLen := int(binary.BigEndian.Uint16(packet[2:]))
-	if totalLen < headerLen+echoHeaderLen+serialLen || totalLen > len(packet) {
+	if totalLen != headerLen+echoHeaderLen+serialLen || totalLen > len(packet) {
 		return
 	}
 	// A fragment carries More Fragments or a fragment offset, and the reserved

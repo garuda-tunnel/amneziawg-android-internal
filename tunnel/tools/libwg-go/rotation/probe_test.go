@@ -7,9 +7,10 @@
 // functions are not exported, so it is part of package rotation.
 //
 // Every frame handed to parseEchoReply is assembled here byte by byte with a
-// checksum routine written from RFC 1071 that shares no code with
-// internetChecksum: a request built by echoRequest is never the only input
-// the parser is proven to accept.
+// reference checksum (onesComplementSum) that is structurally different from
+// internetChecksum: 32-bit words, both byte orders summed at once, folding
+// deferred to the end. A request built by echoRequest is never the only input
+// the parser is proven to accept, and no code of internetChecksum is reused.
 //
 // Not covered: sending or receiving a probe (Task 3, the TUN wrapper) and
 // matching a reply to an outstanding probe.
@@ -24,23 +25,95 @@ import (
 	"testing"
 )
 
-// rfc1071Checksum is the reference checksum for building and verifying test
-// frames. It follows RFC 1071: 16-bit words in a wider accumulator, a final
-// odd octet padded with zero on the right (equation [2]), folded with
-// end-around carry, complemented.
-func rfc1071Checksum(b []byte) uint16 {
-	var sum uint32
-	for len(b) >= 2 {
-		sum += uint32(binary.BigEndian.Uint16(b))
-		b = b[2:]
+// onesComplementSum returns the RFC 1071 one's-complement sum of b (not the
+// checksum: the complement is the caller's business), computed in a shape
+// deliberately unlike internetChecksum:
+//
+//   - four bytes at a time as 32-bit words, read both big-endian and
+//     little-endian into two accumulators. RFC 1071 section 2 (B) says the
+//     byte order only swaps the bytes of the result, so the two accumulators
+//     must agree after each is folded and one is byte-swapped; they are
+//     compared, and the routine panics if they do not. A mistake in pairing
+//     bytes into 16-bit words cannot therefore hide in both lanes at once.
+//   - carries are not folded until the end (RFC 1071 section 2 (C)(1)): with
+//     a 64-bit accumulator, at most 15 bits of carry accumulate for any
+//     packet under 2^32 bytes, so one fold step suffices for those; a
+//     second pass covers the one further carry it can produce.
+//   - an odd final octet is summed as the high byte of its word (equation
+//     [2]) in the big-endian lane and as the low byte in the other.
+func onesComplementSum(b []byte) uint16 {
+	var big, little uint64
+	for len(b) >= 4 {
+		big += uint64(binary.BigEndian.Uint32(b))
+		little += uint64(binary.LittleEndian.Uint32(b))
+		b = b[4:]
 	}
-	if len(b) == 1 {
-		sum += uint32(b[0]) << 8
+	switch len(b) {
+	case 3:
+		// f203 f4 -> big lane f203 + f4<<8, little lane 03f2 + f4<<16.
+		big += uint64(binary.BigEndian.Uint16(b)) + uint64(b[2])<<8
+		little += uint64(binary.LittleEndian.Uint16(b)) + uint64(b[2])<<16
+	case 2:
+		big += uint64(binary.BigEndian.Uint16(b))
+		little += uint64(binary.LittleEndian.Uint16(b))
+	case 1:
+		big += uint64(b[0]) << 8
+		little += uint64(b[0])
 	}
-	for sum>>16 != 0 {
-		sum = (sum & 0xffff) + (sum >> 16)
+	fold := func(v uint64) uint16 {
+		v = (v & 0xffff) + (v >> 16)
+		v = (v & 0xffff) + (v >> 16)
+		return uint16(v & 0xffff)
 	}
-	return ^uint16(sum)
+	fromBig := fold(big)
+	fromLittle := fold(little)
+	if fromBig != fromLittle&0xff<<8|fromLittle>>8 {
+		panic("onesComplementSum: byte orders disagree")
+	}
+	return fromBig
+}
+
+// setChecksums fills the IPv4 header checksum at header[10:12] and the ICMP
+// checksum at icmp[2:4], each over bytes whose own checksum field is zero.
+func setChecksums(header, icmp []byte) {
+	binary.BigEndian.PutUint16(header[10:], 0)
+	binary.BigEndian.PutUint16(header[10:], ^onesComplementSum(header))
+	binary.BigEndian.PutUint16(icmp[2:], 0)
+	binary.BigEndian.PutUint16(icmp[2:], ^onesComplementSum(icmp))
+}
+
+// TestOnesComplementSumIsRFC1071 pins the reference routine itself to the
+// RFC 1071 section 3 worked example in every word split it uses (4+4, 4+2,
+// 4+1, 4+3, 2), so a broken oracle cannot quietly agree with a broken
+// internetChecksum. Expected values are hand sums of 16-bit words with
+// end-around carry; the vectors are the RFC bytes with whole words removed
+// from the front.
+//
+// Code: probe_test.go::onesComplementSum
+func TestOnesComplementSumIsRFC1071(t *testing.T) {
+	cases := []struct {
+		name string
+		data []byte
+		want uint16
+	}{
+		// 0001 +' f203 +' f4f5 +' f6f7 = 2ddf0 -> ddf0 +' 2 = ddf2 (RFC).
+		{"8 bytes", []byte{0x00, 0x01, 0xf2, 0x03, 0xf4, 0xf5, 0xf6, 0xf7}, 0xddf2},
+		// f203 +' f4f5 = 1e6f8 -> e6f8 +' 1 = e6f9; e6f9 +' f6f7 = 1ddf0 -> ddf0 +' 1 = ddf1.
+		{"6 bytes", []byte{0xf2, 0x03, 0xf4, 0xf5, 0xf6, 0xf7}, 0xddf1},
+		// e6f9 +' f600 = 1dcf9 -> dcf9 +' 1 = dcfa.
+		{"5 bytes (f6 padded)", []byte{0xf2, 0x03, 0xf4, 0xf5, 0xf6}, 0xdcfa},
+		// f203 +' f400 = 2e603 -> e603 +' 1 = e604.
+		{"3 bytes (f4 padded)", []byte{0xf2, 0x03, 0xf4}, 0xe604},
+		// Single octet 01 as 0100 (equation [2]).
+		{"1 byte", []byte{0x01}, 0x0100},
+		// Three ffff words: 2fffd -> fffd +' 2 = ffff.
+		{"6 bytes of ff", []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff}, 0xffff},
+	}
+	for _, c := range cases {
+		if got := onesComplementSum(c.data); got != c.want {
+			t.Errorf("%s: onesComplementSum(% x) = %#04x, want %#04x", c.name, c.data, got, c.want)
+		}
+	}
 }
 
 // TestInternetChecksumVectors pins internetChecksum to RFC 1071 section 3
@@ -82,8 +155,8 @@ func TestInternetChecksumVectors(t *testing.T) {
 // payload (RFC 791, RFC 792).
 // Code: probe.go::echoRequest
 // Assertion: every field is at its RFC offset and both checksums verify with
-// the reference routine; serial 65536 wraps the sequence to 0 without
-// touching the payload.
+// the reference routine (sum over the field included is ffff); serial 65536
+// wraps the sequence to 0 without touching the payload.
 func TestEchoRequestIsIPv4ICMP(t *testing.T) {
 	source := netip.MustParseAddr("192.0.2.10")
 	target := netip.MustParseAddr("198.51.100.20")
@@ -110,8 +183,8 @@ func TestEchoRequestIsIPv4ICMP(t *testing.T) {
 	if got := netip.AddrFrom4([4]byte(request[16:20])); got != target {
 		t.Errorf("IPv4 destination = %v, want %v", got, target)
 	}
-	if got := rfc1071Checksum(request[:20]); got != 0 {
-		t.Errorf("IPv4 header does not verify: checksum sum = %#04x, want 0", got)
+	if got := onesComplementSum(request[:20]); got != 0xffff {
+		t.Errorf("IPv4 header does not verify: one's-complement sum = %#04x, want ffff", got)
 	}
 
 	if request[20] != 8 || request[21] != 0 {
@@ -126,8 +199,8 @@ func TestEchoRequestIsIPv4ICMP(t *testing.T) {
 	if got := binary.BigEndian.Uint64(request[28:]); got != 0x0102030405060708 {
 		t.Errorf("payload serial = %#x, want 0x0102030405060708", got)
 	}
-	if got := rfc1071Checksum(request[20:]); got != 0 {
-		t.Errorf("ICMP message does not verify: checksum sum = %#04x, want 0", got)
+	if got := onesComplementSum(request[20:]); got != 0xffff {
+		t.Errorf("ICMP message does not verify: one's-complement sum = %#04x, want ffff", got)
 	}
 
 	wrapped := echoRequest(source, target, 0x1234, 65536)
@@ -146,35 +219,45 @@ type echoReplyFrame struct {
 	id, sequence        uint16
 	serial              uint64 // echoed payload
 	options             []byte // IPv4 options after the destination address
+	extraPayload        int    // zero bytes after the serial, inside the declared datagram
 	padding             int    // zero bytes after the datagram (link-layer padding)
+	declaredLength      int    // IPv4 total length to declare; 0 means the natural length
 
 	// mutate edits the header and the ICMP message before the checksums are
 	// filled in, so a case changes one field and nothing else.
 	mutate func(header, icmp []byte)
 }
 
-// build returns the frame with both checksums computed over the final bytes.
+// build returns the frame with both checksums computed the way the sender
+// would: the IPv4 checksum over the header, the ICMP checksum over the bytes
+// from the ICMP header up to the declared total length. The message is always
+// laid out in full, so a frame that declares less than the serial is a real
+// truncation of an otherwise intact reply. The packet may carry padding bytes
+// after the datagram that no checksum covers.
 func (f echoReplyFrame) build() []byte {
 	const icmpLen = 16 // Echo header plus the echoed serial
 	headerLen := 20 + len(f.options)
-	packet := make([]byte, headerLen+icmpLen+f.padding)
-	header, icmp := packet[:headerLen], packet[headerLen:headerLen+icmpLen]
+	totalLen := headerLen + icmpLen + f.extraPayload
+	if f.declaredLength != 0 {
+		totalLen = f.declaredLength
+	}
+	packet := make([]byte, max(totalLen, headerLen+icmpLen)+f.padding)
+	header, message := packet[:headerLen], packet[headerLen:headerLen+icmpLen]
 	header[0] = byte(0x40 | headerLen/4)
-	binary.BigEndian.PutUint16(header[2:], uint16(headerLen+icmpLen))
+	binary.BigEndian.PutUint16(header[2:], uint16(totalLen))
 	header[8], header[9] = 64, 1
 	source, destination := f.source.As4(), f.destination.As4()
 	copy(header[12:16], source[:])
 	copy(header[16:20], destination[:])
 	copy(header[20:], f.options)
-	icmp[0], icmp[1] = 0, 0 // Echo Reply
-	binary.BigEndian.PutUint16(icmp[4:], f.id)
-	binary.BigEndian.PutUint16(icmp[6:], f.sequence)
-	binary.BigEndian.PutUint64(icmp[8:], f.serial)
+	message[0], message[1] = 0, 0 // Echo Reply
+	binary.BigEndian.PutUint16(message[4:], f.id)
+	binary.BigEndian.PutUint16(message[6:], f.sequence)
+	binary.BigEndian.PutUint64(message[8:], f.serial)
 	if f.mutate != nil {
-		f.mutate(header, icmp)
+		f.mutate(header, message)
 	}
-	binary.BigEndian.PutUint16(header[10:], rfc1071Checksum(header))
-	binary.BigEndian.PutUint16(icmp[2:], rfc1071Checksum(icmp))
+	setChecksums(header, packet[headerLen:totalLen])
 	return packet
 }
 
@@ -188,11 +271,12 @@ func flipBit(packet []byte, offset int) []byte {
 // TestEchoReplyParsingRejectsMalformedFrames proves parseEchoReply accepts a
 // complete, intact Echo Reply and nothing else.
 //
-// Validates: IPv4 version, IHL, total length, protocol, fragment flags and
-// offset, both checksums, ICMP type and code, and agreement of the ICMP
-// sequence with the echoed serial, each checked before the identity is
-// reported. Link-layer padding after the datagram is ignored, as the Linux
-// IP receive path ignores it.
+// Validates: IPv4 version, IHL, total length (exact: header, 8-byte Echo
+// header and 8-byte serial, nothing more inside the datagram), protocol,
+// fragment flags and offset, both checksums (each corruptible on its own),
+// ICMP type and code, and agreement of the ICMP sequence with the echoed
+// serial, each checked before the identity is reported. Link-layer padding
+// after the datagram is ignored, as the Linux IP receive path ignores it.
 // Code: probe.go::parseEchoReply
 // Assertion: only an intact reply yields ok and its identity; every
 // malformed frame yields ok == false with zero values.
@@ -207,6 +291,14 @@ func TestEchoReplyParsingRejectsMalformedFrames(t *testing.T) {
 	withOptions.options = []byte{0x94, 0x04, 0x00, 0x00} // router alert, observe
 	withPadding := frame
 	withPadding.padding = 6
+	// One byte more than the 8-byte serial, checksum-valid and inside the
+	// declared total length: a reply the probe never asked for.
+	overlong := frame
+	overlong.extraPayload = 1
+	// Declared one byte short of the serial, with the ICMP checksum computed
+	// over that short message: only the exact-length rule can reject it.
+	truncated := frame
+	truncated.declaredLength = 20 + 15
 	mutated := func(mutate func(header, icmp []byte)) []byte {
 		f := frame
 		f.mutate = mutate
@@ -222,12 +314,14 @@ func TestEchoReplyParsingRejectsMalformedFrames(t *testing.T) {
 		{"reply with IPv4 options", withOptions.build(), true},
 		{"padding after the datagram", withPadding.build(), true},
 		{"don't fragment set", mutated(func(h, _ []byte) { h[6] |= 0x40 }), true},
+		{"overlong payload inside the datagram", overlong.build(), false},
 		{"shorter than an IPv4 header", frame.build()[:19], false},
 		{"one byte", frame.build()[:1], false},
 		{"empty", nil, false},
 		{"shorter than IHL says", withOptions.build()[:22], false},
 		{"shorter than the total length", frame.build()[:35], false},
 		{"total length short of the serial", mutated(func(h, _ []byte) { binary.BigEndian.PutUint16(h[2:], 20+15) }), false},
+		{"total length short of the serial, checksum-valid", truncated.build(), false},
 		{"wrong IP version", mutated(func(h, _ []byte) { h[0] = 0x65 }), false},
 		{"IHL below 5", mutated(func(h, _ []byte) { h[0] = 0x44 }), false},
 		{"not ICMP", mutated(func(h, _ []byte) { h[9] = 6 }), false},
@@ -236,6 +330,7 @@ func TestEchoReplyParsingRejectsMalformedFrames(t *testing.T) {
 		{"reserved flag set", mutated(func(h, _ []byte) { h[6] |= 0x80 }), false},
 		{"corrupted header (TTL bit)", flipBit(frame.build(), 8), false},
 		{"corrupted payload (last serial byte)", flipBit(frame.build(), 35), false},
+		{"corrupted ICMP checksum field only", flipBit(frame.build(), 22), false},
 		{"echo request, not a reply", mutated(func(_, m []byte) { m[0] = 8 }), false},
 		{"nonzero code", mutated(func(_, m []byte) { m[1] = 1 }), false},
 		{"sequence differs from the serial", mutated(func(_, m []byte) { m[6] ^= 0x01 }), false},
