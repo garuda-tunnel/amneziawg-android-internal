@@ -60,6 +60,11 @@ public final class AwgQuickBackend implements Backend {
         return new File("/sys/module/amneziawg").exists();
     }
 
+    /** Whether {@code config} uses endpoint rotation, which the kernel module cannot provide. */
+    private static boolean usesEndpointRotation(final Config config) {
+        return config.getInterface().isEndpointRotation() || config.hasEndpointRotationProbe();
+    }
+
     @Override
     public Set<String> getRunningTunnelNames() {
         final List<String> output = new ArrayList<>();
@@ -217,17 +222,20 @@ public final class AwgQuickBackend implements Backend {
 
     @Override
     public State setState(final Tunnel tunnel, State state, @Nullable final Config config) throws Exception {
+        // Endpoint rotation needs the Go backend; awg-quick would reject the unknown config line
+        // and the kernel module cannot probe. An explicit UP is refused before anything else: even
+        // getState() runs root commands. Checked before any teardown so a rejected UP cannot stop
+        // other running tunnels.
+        if (state == State.UP && config != null && usesEndpointRotation(config))
+            throw new BackendException(Reason.ENDPOINT_ROTATION_UNSUPPORTED);
         final State originalState = getState(tunnel);
         final Config originalConfig = runningConfigs.get(tunnel);
         final Map<Tunnel, Config> runningConfigsSnapshot = new HashMap<>(runningConfigs);
 
         if (state == State.TOGGLE)
             state = originalState == State.UP ? State.DOWN : State.UP;
-        // Endpoint rotation needs the Go backend; awg-quick would reject the unknown config line
-        // and the kernel module cannot probe. Checked before any teardown so a rejected UP cannot
-        // stop other running tunnels.
-        if (state == State.UP && config != null
-                && (config.getInterface().isEndpointRotation() || config.hasEndpointRotationProbe()))
+        // A TOGGLE that resolves to UP is refused here, once the state is known.
+        if (state == State.UP && config != null && usesEndpointRotation(config))
             throw new BackendException(Reason.ENDPOINT_ROTATION_UNSUPPORTED);
         if ((state == State.UP && originalState == State.UP && originalConfig != null && originalConfig == config) ||
                 (state == State.DOWN && originalState == State.DOWN))

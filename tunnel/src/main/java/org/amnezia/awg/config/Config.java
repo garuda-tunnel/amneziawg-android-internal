@@ -297,10 +297,15 @@ public final class Config {
                     throw new BadConfigException(Section.PEER, Location.ENDPOINT,
                             Reason.MISSING_ATTRIBUTE, null);
                 final Key publicKey = peer.getPublicKey();
+                // Count matching entries rather than comparing Peer objects: the same instance may
+                // be added more than once.
+                int sections = 0;
                 for (final Peer other : peers)
-                    if (other != peer && other.getPublicKey().equals(publicKey))
-                        throw new BadConfigException(Section.PEER, Location.PUBLIC_KEY,
-                                Reason.INVALID_VALUE, publicKey.toBase64());
+                    if (other.getPublicKey().equals(publicKey))
+                        sections++;
+                if (sections != 1)
+                    throw new BadConfigException(Section.PEER, Location.PUBLIC_KEY,
+                            Reason.INVALID_VALUE, publicKey.toBase64());
                 if (!ownsTarget(peer, ownKey))
                     throw new BadConfigException(Section.PEER, Location.ALLOWED_IPS,
                             Reason.INVALID_VALUE, peer.getEndpointRotationProbe().get().getHostAddress());

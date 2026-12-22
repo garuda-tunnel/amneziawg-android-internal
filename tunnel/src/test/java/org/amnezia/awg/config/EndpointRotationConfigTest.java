@@ -21,6 +21,7 @@ import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
@@ -306,20 +307,18 @@ public class EndpointRotationConfigTest {
         assertReason(probeConfig(PROBE_LINE, "192.0.2.0/24")
                         + peer(SECOND_PUBLIC_KEY, "AllowedIPs = 192.0.2.9/32\n"),
                 Section.PEER, Location.ALLOWED_IPS, Reason.INVALID_VALUE);
-        // Two textually different /24 networks with the same network bits both cover the target:
-        // amneziawg-go replaces an equal-length prefix in encounter order, so the probe peer must
-        // come last.
-        final String first = "192.0.2.8/24";
-        final String second = "192.0.2.99/24";
-        assertReason(probeConfig(PROBE_LINE, first) + peer(SECOND_PUBLIC_KEY, "AllowedIPs = " + second + '\n'),
-                Section.PEER, Location.ALLOWED_IPS, Reason.INVALID_VALUE);
-        assertTrue(parse(peer(SECOND_PUBLIC_KEY, "AllowedIPs = " + first + '\n') + probeConfig(PROBE_LINE, second))
-                .hasEndpointRotationProbe());
-        // Textually identical prefixes behave the same way.
-        assertReason(probeConfig(PROBE_LINE, first) + peer(SECOND_PUBLIC_KEY, "AllowedIPs = " + first + '\n'),
-                Section.PEER, Location.ALLOWED_IPS, Reason.INVALID_VALUE);
-        assertTrue(parse(peer(SECOND_PUBLIC_KEY, "AllowedIPs = " + first + '\n') + probeConfig(PROBE_LINE, second))
-                .hasEndpointRotationProbe());
+        // Equal-length prefixes: amneziawg-go takes an exact trie node over in encounter order, so
+        // the probe peer must come last. Both sections are built once and reversed verbatim, so a
+        // regression that orders by host bits instead of section order fails one of the two.
+        final String probeSection = probeConfig(PROBE_LINE, "192.0.2.8/24");
+        final String otherSection = peer(SECOND_PUBLIC_KEY, "AllowedIPs = 192.0.2.99/24\n");
+        assertReason(probeSection + otherSection, Section.PEER, Location.ALLOWED_IPS, Reason.INVALID_VALUE);
+        assertTrue(parse(otherSection + probeSection).hasEndpointRotationProbe());
+        // The same literal prefix on both peers behaves the same way.
+        final String sameProbeSection = probeConfig(PROBE_LINE, "192.0.2.8/24");
+        final String sameOtherSection = peer(SECOND_PUBLIC_KEY, "AllowedIPs = 192.0.2.8/24\n");
+        assertReason(sameProbeSection + sameOtherSection, Section.PEER, Location.ALLOWED_IPS, Reason.INVALID_VALUE);
+        assertTrue(parse(sameOtherSection + sameProbeSection).hasEndpointRotationProbe());
         // No allowed IPv4 prefix covers the target at all.
         assertReason(probeConfig(PROBE_LINE, "198.51.100.0/24"),
                 Section.PEER, Location.ALLOWED_IPS, Reason.INVALID_VALUE);
@@ -364,6 +363,27 @@ public class EndpointRotationConfigTest {
         // Order does not matter: the probe may be in any section of the key.
         assertReason(peer(PUBLIC_KEY, "") + probeConfig(PROBE_LINE, PROBE_OWNER_PREFIX),
                 Section.PEER, Location.PUBLIC_KEY, Reason.INVALID_VALUE);
+    }
+
+    @Test
+    public void builder_rejects_same_probe_peer_instance_added_twice() throws Exception {
+        // Regression: the uniqueness check used to compare Peer objects, so handing the very same
+        // probe Peer to addPeers() twice (a caller that builds one Peer and lists it per section)
+        // skipped both occurrences and let a repeated rotating key through.
+        final Peer probePeer = parse(probeConfig(PROBE_LINE, PROBE_OWNER_PREFIX)).getPeers().get(0);
+        final Interface interfaze = parse(probeConfig("", PROBE_OWNER_PREFIX)).getInterface();
+        try {
+            new Config.Builder().setInterface(interfaze).addPeers(List.of(probePeer, probePeer)).build();
+            fail("The same rotating Peer added twice must be rejected");
+        } catch (final BadConfigException e) {
+            assertEquals(Section.PEER, e.getSection());
+            assertEquals(Location.PUBLIC_KEY, e.getLocation());
+            assertEquals(Reason.INVALID_VALUE, e.getReason());
+        }
+        // The same Peer without a probe is still accepted twice (ordinary repeated sections).
+        final Peer plainPeer = parse(probeConfig("", PROBE_OWNER_PREFIX)).getPeers().get(0);
+        assertEquals(2, new Config.Builder().setInterface(interfaze).addPeers(List.of(plainPeer, plainPeer))
+                .build().getPeers().size());
     }
 
     @Test
