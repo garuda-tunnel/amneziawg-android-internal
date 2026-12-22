@@ -57,6 +57,7 @@
     </plurals>
     <string name="use_all_applications">Use all apps</string>
     <string name="add_peer">Add peer</string>
+    <string name="active_endpoint">Active endpoint</string>
     <string name="addresses">Addresses</string>
     <string name="applications">Applications</string>
     <string name="allow_remote_control_intents_summary_off">External apps may not toggle tunnels (recommended)</string>
@@ -67,7 +68,7 @@
     <string name="bad_config_context">%1$s\'s %2$s</string>
     <string name="bad_config_context_top_level">%s</string>
     <string name="bad_config_error">%1$s in %2$s</string>
-    <string name="bad_config_explanation_pka">: Use an unsigned 32-bit value or range; endpoint rotation requires a positive upper bound</string>
+    <string name="bad_config_explanation_pka">: Must be positive and no more than 65535</string>
     <string name="bad_config_explanation_positive_number">: Must be positive</string>
     <string name="bad_config_explanation_udp_port">: Must be a valid UDP port number</string>
     <string name="bad_config_reason_invalid_key">Invalid key</string>
@@ -114,9 +115,9 @@
     <string name="dns_search_domains">Search domains</string>
     <string name="edit">Edit</string>
     <string name="endpoint">Endpoint</string>
-    <string name="endpoint_rotation">Endpoint rotation</string>
-    <string name="endpoint_rotation_hint">Switches to the next address of the endpoint when no traffic arrives. Requires PersistentKeepalive on every peer with an endpoint and keepalives from the server.</string>
-    <string name="endpoint_rotation_on">on</string>
+    <string name="endpoint_candidates">Candidates</string>
+    <string name="endpoint_rotation_probe">Endpoint rotation probe</string>
+    <string name="endpoint_rotation_probe_hint">IPv4 address; leave blank to disable rotation</string>
     <string name="endpoint_rotation_unsupported_error">Endpoint rotation is not supported with the kernel module backend</string>
     <string name="error_down">Error bringing down tunnel: %s</string>
     <string name="error_fetching_apps">Error fetching apps list: %s</string>
@@ -194,6 +195,7 @@
     <string name="multiple_tunnels_title">Allow multiple simultaneous tunnels</string>
     <string name="name">Name</string>
     <string name="no_config_error">Trying to bring up a tunnel with no config</string>
+    <string name="not_available">Not available</string>
     <string name="no_configs_error">No configurations found</string>
     <string name="no_tunnels_error">No tunnels exist</string>
     <string name="parse_error_generic">string</string>

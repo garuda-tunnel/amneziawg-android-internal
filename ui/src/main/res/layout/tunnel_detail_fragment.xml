@@ -894,35 +894,12 @@
                         app:layout_constraintTop_toBottomOf="@+id/disable_cookies_label"
                         tools:text="on" />
 
-                    <TextView
-                        android:id="@+id/endpoint_rotation_label"
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_marginTop="8dp"
-                        android:labelFor="@+id/endpoint_rotation_text"
-                        android:text="@string/endpoint_rotation"
-                        android:visibility="@{!config.interface.endpointRotation ? android.view.View.GONE : android.view.View.VISIBLE}"
-                        app:layout_constraintStart_toStartOf="parent"
-                        app:layout_constraintTop_toBottomOf="@+id/disable_cookies_text" />
-
-                    <TextView
-                        android:id="@+id/endpoint_rotation_text"
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_marginTop="8dp"
-                        android:text="@string/endpoint_rotation_on"
-                        android:textAppearance="?attr/textAppearanceBodyLarge"
-                        android:visibility="@{!config.interface.endpointRotation ? android.view.View.GONE : android.view.View.VISIBLE}"
-                        app:layout_constraintStart_toStartOf="parent"
-                        app:layout_constraintTop_toBottomOf="@+id/endpoint_rotation_label"
-                        tools:text="on" />
-
                     <androidx.constraintlayout.widget.Barrier
                         android:id="@+id/amnezia_barrier"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         app:barrierDirection="bottom"
-                        app:constraint_referenced_ids="transport_packet_magic_header_text,special_junk_i1_text,special_junk_i2_text,special_junk_i3_text,special_junk_i4_text,special_junk_i5_text,header_protection_key_text,content_padding_addition_text,rekey_after_time_text,rekey_timeout_text,reject_after_time_text,keepalive_timeout_text,max_handshake_attempts_text,random_trailers_text,disable_cookies_text,endpoint_rotation_text" />
+                        app:constraint_referenced_ids="transport_packet_magic_header_text,special_junk_i1_text,special_junk_i2_text,special_junk_i3_text,special_junk_i4_text,special_junk_i5_text,header_protection_key_text,content_padding_addition_text,rekey_after_time_text,rekey_timeout_text,reject_after_time_text,keepalive_timeout_text,max_handshake_attempts_text,random_trailers_text,disable_cookies_text" />
 
                     <TextView
                         android:id="@+id/applications_label"

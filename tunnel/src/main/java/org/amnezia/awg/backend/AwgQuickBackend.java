@@ -63,9 +63,9 @@ public final class AwgQuickBackend implements Backend {
         return new File("/sys/module/amneziawg").exists();
     }
 
-    /** Whether {@code config} uses endpoint rotation, which the kernel module cannot provide. */
+    /** Whether {@code config} has an endpoint rotation probe, which the kernel module cannot serve. */
     private static boolean usesEndpointRotation(final Config config) {
-        return config.getInterface().isEndpointRotation() || config.hasEndpointRotationProbe();
+        return config.hasEndpointRotationProbe();
     }
 
     @Override

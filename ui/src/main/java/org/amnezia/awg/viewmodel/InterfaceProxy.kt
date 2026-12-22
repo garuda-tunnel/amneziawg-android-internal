@@ -229,13 +229,6 @@ class InterfaceProxy : BaseObservable, Parcelable {
         }
 
     @get:Bindable
-    var endpointRotation: Boolean = false
-        set(value) {
-            field = value
-            notifyPropertyChanged(BR.endpointRotation)
-        }
-
-    @get:Bindable
     var privateKey: String = ""
         set(value) {
             field = value
@@ -284,7 +277,6 @@ class InterfaceProxy : BaseObservable, Parcelable {
         randomTrailers = parcel.readString() ?: ""
         disableCookies = parcel.readString() ?: ""
         privateKey = parcel.readString() ?: ""
-        endpointRotation = parcel.readInt() != 0
     }
 
     constructor(other: Interface) {
@@ -322,7 +314,6 @@ class InterfaceProxy : BaseObservable, Parcelable {
         disableCookies = other.disableCookies.orElse("")
         val keyPair = other.keyPair
         privateKey = keyPair.privateKey.toBase64()
-        endpointRotation = other.isEndpointRotation
     }
 
     constructor()
@@ -371,7 +362,6 @@ class InterfaceProxy : BaseObservable, Parcelable {
         if (randomTrailers.isNotEmpty()) builder.parseRandomTrailers(randomTrailers)
         if (disableCookies.isNotEmpty()) builder.parseDisableCookies(disableCookies)
         if (privateKey.isNotEmpty()) builder.parsePrivateKey(privateKey)
-        builder.setEndpointRotation(endpointRotation)
         return builder.build()
     }
 
@@ -408,7 +398,6 @@ class InterfaceProxy : BaseObservable, Parcelable {
         dest.writeString(randomTrailers)
         dest.writeString(disableCookies)
         dest.writeString(privateKey)
-        dest.writeInt(if (endpointRotation) 1 else 0)
     }
 
     private class InterfaceProxyCreator : Parcelable.Creator<InterfaceProxy> {

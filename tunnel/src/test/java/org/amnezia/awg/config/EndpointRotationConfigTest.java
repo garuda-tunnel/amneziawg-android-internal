@@ -22,7 +22,6 @@ import java.net.InetAddress;
 import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 
@@ -40,15 +39,14 @@ import static org.junit.Assert.fail;
  * (endpoint, IPv4 interface address, effective AllowedIPs owner, unique rotating key). Addresses
  * are documentation ranges (RFC 5737 / RFC 3849) and keys are synthetic, so no test resolves DNS.
  * <p>
- * The older interface-level {@code EndpointRotation} flag: serialization and the validation that
- * rotation requires a non-zero {@code PersistentKeepalive} on every peer with an {@code Endpoint}.
- * Does not cover rotation itself (backend policy).
+ * The removed interface-level {@code EndpointRotation} flag is rejected as an unknown attribute,
+ * and a probe peer needs no {@code PersistentKeepalive}. Does not cover rotation itself
+ * (backend policy).
  */
 public class EndpointRotationConfigTest {
     private static final String PRIVATE_KEY = "TFlmmEUC7V7VtiDYLKsbP5rySTKLIZq1yn8lMqK83wo=";
     private static final String PUBLIC_KEY = "vBN7qyUTb5lJtWYJ8LhbPio1Z4RcyBPGnqFBGn6O6Qg=";
     private static final String SECOND_PUBLIC_KEY = "hSDwCYkwp1R0i33ctD73Wg2/Og0mOBr066SpjqqbTmo=";
-    private static final String FLAG_LINE = "EndpointRotation = on\n";
     private static final String KEEPALIVE_LINE = "PersistentKeepalive = 25\n";
     private static final String PROBE_LINE = "EndpointRotationProbe = 192.0.2.9\n";
     /** The default {@code AllowedIPs} of {@link #probeConfig}: it covers the probe target {@code 192.0.2.9}. */
@@ -61,116 +59,27 @@ public class EndpointRotationConfigTest {
     }
 
     @Test
-    public void flag_round_trips() throws IOException, BadConfigException {
-        final Config config = parse(config(FLAG_LINE, KEEPALIVE_LINE));
-        assertTrue(config.getInterface().isEndpointRotation());
-        final String serialized = config.toAwgQuickString();
-        assertTrue("Serialized config must contain the flag line:\n" + serialized,
-                serialized.contains(FLAG_LINE));
-        final Config reparsed = parse(serialized);
-        assertTrue(reparsed.getInterface().isEndpointRotation());
-        assertEquals("Serialization must be stable over a re-parse", serialized, reparsed.toAwgQuickString());
-        assertEquals(config.getPeers(), reparsed.getPeers());
+    public void obsoleteInterfaceFlagIsUnknown() {
+        // The interface-level flag was never released and is superseded by the per-peer probe key.
+        // A config still carrying it must fail loudly instead of silently rotating nothing.
+        assertReason(config("EndpointRotation = on\n", KEEPALIVE_LINE),
+                Section.INTERFACE, Location.TOP_LEVEL, Reason.UNKNOWN_ATTRIBUTE);
     }
 
     @Test
-    public void flag_off_is_not_written() throws IOException, BadConfigException {
-        final Config config = parse(config("EndpointRotation = off\n", KEEPALIVE_LINE));
-        assertFalse(config.getInterface().isEndpointRotation());
-        assertFalse(parse(config.toAwgQuickString()).getInterface().isEndpointRotation());
-        assertFalse("Off flag must not be written:\n" + config.toAwgQuickString(),
-                config.toAwgQuickString().contains("EndpointRotation"));
-    }
-
-    @Test
-    public void flag_not_passed_to_uapi() throws IOException, BadConfigException {
-        final String uapi = parse(config(FLAG_LINE, KEEPALIVE_LINE)).toAwgUserspaceString();
-        assertFalse("Flag must not reach the UAPI:\n" + uapi,
-                uapi.toLowerCase(Locale.ROOT).contains("rotation"));
-    }
-
-    @Test
-    public void flag_invalid_value_rejected() {
-        try {
-            parse(config("EndpointRotation = maybe\n", KEEPALIVE_LINE));
-            fail("A non-boolean flag value must be rejected");
-        } catch (final BadConfigException e) {
-            assertEquals(Section.INTERFACE, e.getSection());
-            assertEquals(Location.ENDPOINT_ROTATION, e.getLocation());
-            assertEquals(Reason.INVALID_VALUE, e.getReason());
-        } catch (final IOException e) {
-            fail("IOException thrown during test: " + e);
-        }
-    }
-
-    @Test
-    public void rotation_without_keepalive_rejected() {
-        assertMissingKeepalive(config(FLAG_LINE, ""));
-    }
-
-    @Test
-    public void rotation_with_keepalive_off_rejected() {
-        assertMissingKeepalive(config(FLAG_LINE, "PersistentKeepalive = off\n"));
-    }
-
-    @Test
-    public void rotation_with_zero_keepalive_rejected() {
-        assertMissingKeepalive(config(FLAG_LINE, "PersistentKeepalive = 0\n"));
-    }
-
-    @Test
-    public void rotation_with_keepalive_range_accepted() throws IOException, BadConfigException {
-        parse(config(FLAG_LINE, "PersistentKeepalive = 15-25\n"));
-    }
-
-    @Test
-    public void rotation_with_keepalive_above_uint32_rejected() {
-        // The Go backend parses keepalive as uint32; reject here with the same reason as other bad numbers.
-        try {
-            parse(config(FLAG_LINE, "PersistentKeepalive = 4294967296\n"));
-            fail("A keepalive above the uint32 range must be rejected");
-        } catch (final BadConfigException e) {
-            assertEquals(Section.PEER, e.getSection());
-            assertEquals(Location.PERSISTENT_KEEPALIVE, e.getLocation());
-            assertEquals(Reason.INVALID_NUMBER, e.getReason());
-        } catch (final IOException e) {
-            fail("IOException thrown during test: " + e);
-        }
-    }
-
-    @Test
-    public void rotation_with_literal_ip_endpoint_accepted() throws IOException, BadConfigException {
-        parse(config(FLAG_LINE, KEEPALIVE_LINE).replace("vpn.example.com", "192.0.2.10"));
-    }
-
-    @Test
-    public void rotation_ignores_peer_without_endpoint() throws IOException, BadConfigException {
-        // A peer with no configured endpoint has nothing to rotate, so its keepalive is not required.
-        final Config config = parse(config(FLAG_LINE, KEEPALIVE_LINE)
-                + "\n[Peer]\nAllowedIPs = 192.0.2.0/24\nPublicKey = " + SECOND_PUBLIC_KEY + "\n");
-        assertEquals(2, config.getPeers().size());
-        assertTrue(config.getPeers().get(1).getEndpoint().isEmpty());
-    }
-
-    @Test
-    public void flag_participates_in_equality() throws BadConfigException, KeyFormatException {
-        // KeyPair has no equals(), so Interface equality is compared on one shared key pair;
-        // otherwise every Interface would differ regardless of the flag.
-        final Interface.Builder base = new Interface.Builder()
-                .setKeyPair(new KeyPair(Key.fromBase64(PRIVATE_KEY)));
-        final Interface off = base.setEndpointRotation(false).build();
-        final Interface on = base.setEndpointRotation(true).build();
-        assertEquals(off, new Interface.Builder().setKeyPair(off.getKeyPair()).setEndpointRotation(false).build());
-        assertNotEquals(on, off);
-        assertNotEquals(off, on);
-        assertEquals(on, new Interface.Builder().setKeyPair(off.getKeyPair()).setEndpointRotation(true).build());
-        assertNotEquals(off.hashCode(), on.hashCode());
+    public void rotatingPeerWithKeepaliveOffStillParses() throws Exception {
+        // Rotation is driven by ICMP probes, not by inbound keepalives: an idle peer without a
+        // keepalive must be accepted and must not acquire one on the way to UAPI.
+        final Config config = parse(probeConfig(PROBE_LINE, PROBE_OWNER_PREFIX));
+        assertTrue(config.hasEndpointRotationProbe());
+        assertFalse(config.toAwgUserspaceString().contains("persistent_keepalive_interval="));
+        assertTrue(config.getPeers().get(0).getPersistentKeepalive().isEmpty());
     }
 
     @Test
     public void uapi_bool_stays_lenient() throws BadConfigException, KeyFormatException {
-        // toUapiBool shares its word list with the strict flag parser but must stay lenient:
-        // anything not truthy is "0", and only the truthy words are "1".
+        // toUapiBool must stay lenient like upstream: anything not truthy is "0", and only the
+        // truthy words are "1".
         for (final String truthy : new String[]{"on", "1", "true", "t", "yes", " ON "})
             assertEquals("truthy '" + truthy + "'", "1", uapiRandomTrailers(truthy));
         for (final String other : new String[]{"off", "0", "false", "no", "maybe", "2"})
@@ -481,19 +390,6 @@ public class EndpointRotationConfigTest {
         return "[Interface]\nPrivateKey = " + PRIVATE_KEY + "\nAddress = 192.0.2.1/24, 2001:db8::1/32\n"
                 + "[Peer]\nAllowedIPs = " + allowedIps + "\nEndpoint = 192.0.2.10:51820\n" + peerLines
                 + "PublicKey = " + PUBLIC_KEY + '\n';
-    }
-
-    private static void assertMissingKeepalive(final String text) {
-        try {
-            parse(text);
-            fail("Rotation without a usable keepalive must be rejected:\n" + text);
-        } catch (final BadConfigException e) {
-            assertEquals(Section.PEER, e.getSection());
-            assertEquals(Location.PERSISTENT_KEEPALIVE, e.getLocation());
-            assertEquals(Reason.MISSING_ATTRIBUTE, e.getReason());
-        } catch (final IOException e) {
-            fail("IOException thrown during test: " + e);
-        }
     }
 
     private static Config parse(final String text) throws IOException, BadConfigException {

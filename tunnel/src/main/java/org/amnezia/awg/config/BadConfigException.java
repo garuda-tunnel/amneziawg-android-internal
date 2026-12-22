@@ -104,7 +104,6 @@ public class BadConfigException extends Exception {
         MAX_HANDSHAKE_ATTEMPTS("MaxHandshakeAttempts"),
         RANDOM_TRAILERS("RandomTrailers"),
         DISABLE_COOKIES("DisableCookies"),
-        ENDPOINT_ROTATION("EndpointRotation"),
         ENDPOINT_ROTATION_PROBE("EndpointRotationProbe");
 
         private final String name;

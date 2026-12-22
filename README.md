@@ -16,12 +16,37 @@ macOS users may need [flock(1)](https://github.com/discoteq/flock).
 
 ## Endpoint rotation
 
-This fork adds a per-tunnel "Endpoint rotation" switch in the interface section of the tunnel editor.
+This fork lets a peer move between the public IPv4 addresses of its server when the current one stops working (ISP block, DPI cut, dead uplink), without bringing the VPN interface down, so TCP sessions inside the tunnel survive. Design: [docs/superpowers/specs/2026-12-22-endpoint-rotation-design.md](docs/superpowers/specs/2026-12-22-endpoint-rotation-design.md).
 
-- When it is on, the client resolves all IPv4 addresses of the peer's `Endpoint` hostname (each resolution supplies up to 16 candidates) and, when the link looks dead, switches the peer to the next address in place, without bringing the VPN interface down, so TCP sessions inside the tunnel survive. When every address is dead, it keeps cycling silently with backoff and the tunnel stays "connected".
-- The link is considered dead when the peer's received byte count does not grow for `3 × K`, or when, after at least one handshake, the latest handshake is older than `max(RekeyAfterTime, RejectAfterTime) + 3 × K`. A newly selected address gets a trial of `3 × RekeyTimeout` to complete a handshake, otherwise the client moves on. `K` is the upper bound of the peer's `PersistentKeepalive` (seconds); `RekeyAfterTime`, `RejectAfterTime` and `RekeyTimeout` are the `[Interface]` values when set, otherwise the amneziawg-go defaults of 120 s, 180 s and 5 s.
-- The client requires an enabled `PersistentKeepalive` on every peer that has an `Endpoint`: absent, `off` or an upper bound of 0 is rejected as a config error.
-- The server must send `PersistentKeepalive` to the client at an interval no longer than the client's own value for that peer, and must forward each public address to a distinct server address (or apply SNAT per public address), because an in-place switch keeps the client's source port.
-- It works only with the userspace (Go) backend. The kernel module backend refuses to bring a tunnel with rotation up.
+### Configuration
 
-The flag is stored as `EndpointRotation = on` in the `[Interface]` section; such a config does not import into the stock client. Design: [docs/superpowers/specs/2026-12-19-endpoint-rotation-design.md](docs/superpowers/specs/2026-12-19-endpoint-rotation-design.md).
+- Rotation is enabled **per peer** with a `[Peer]` key: `EndpointRotationProbe = <IPv4 address>`. In the tunnel editor it is the peer field "Endpoint rotation probe"; leave it blank to keep the peer ordinary. A config with the key does not import into the stock client (`UNKNOWN_ATTRIBUTE`).
+- The probe target is the IPv4 address the client pings (ICMP Echo) **through this peer** to learn whether the path is alive. The server must answer ICMP Echo for it: either its own tunnel IP (for example the server's WireGuard address), or any external address the server can reach. The target must be routed to the same peer by `AllowedIPs`; the client rejects the config otherwise.
+- `Endpoint` may be a literal `IPv4:port` or a `hostname:port`. A hostname is resolved to all of its IPv4 addresses (following CNAMEs, at most 16, shuffled) on the underlying network before the tunnel goes up; a literal address is a single candidate that is never re-resolved. The first chosen address is what UAPI starts with.
+- `PersistentKeepalive` is an ordinary, independent option: rotation does not need it on the client or from the server.
+- The probe's source is the interface's first IPv4 `Address`, so the interface needs one.
+- Saved configs are re-serialized with the probe key only when it is set; the key is never sent to the kernel or UAPI. Only the userspace (Go) backend supports rotation; the kernel module backend refuses to bring such a tunnel up.
+
+### Behaviour
+
+- **Healthy:** one probe every 30 s with a 5 s reply deadline.
+- **Confirming:** after a miss, two more probes 5 s apart. Three consecutive misses mean the address is dead; worst-case detection is about 45 s.
+- **Trial** after a switch: the first probe goes out immediately with a deadline of `max(10 s, 2 × RekeyTimeout)` to leave room for a WireGuard handshake (`RekeyTimeout` is the `[Interface]` value when set, else 5 s). After that, probes every 5 s with a 5 s deadline. Three misses move to the next address; a reply returns the peer to healthy.
+- **Backoff:** after every address failed once, the client waits 5, 10, 20, 40, then 60 s (cap) before the next round. The delay resets when an address passes its trial.
+- **Candidates:** after the last address of the list, the client asks for a fresh DNS resolution on the underlying network. An empty answer or a timeout keeps the old list. When all addresses are dead, the client keeps cycling silently and the tunnel stays "connected".
+- A switch changes only the peer's endpoint in place (`IpcSet`): the keys and the session are kept, the client's source port is kept, and there is no forced handshake, teardown, VPN interface flap or per-probe log line.
+- **Network change** (Wi-Fi to LTE, or to another Wi-Fi): a tunnel with a rotating peer stays up; the client resets the miss counts so the current address is probed afresh. A tunnel without a rotating peer keeps the stock client's restart on network change.
+- **Failure modes:** an address whose probes fail is replaced; an address whose endpoint update fails counts as a failed trial; a shared native stall (for example an endpoint update waiting behind a stuck send) is outside the per-peer independence guarantees, as is the stock client's teardown on `awgTurnOff`.
+- **Status rows:** while the tunnel is up, the details screen shows each peer's **Active endpoint** (the address currently applied, read back from the backend; "Not available" if none is reported) and, for rotating peers only, the **Candidates** of the latest resolution.
+
+### Server requirements
+
+- **Symmetric return path.** A probe proves a round trip through the intended peer, not which public address the reply came back through. DNAT must keep conntrack symmetric so that the reply to a client goes back through the public address that client used; a block in either direction then fails the probe. SNAT at ingress is an alternative.
+- **Distinct server address per public address.** An in-place switch keeps the client's source port, so if several public addresses DNAT to the same `server:port`, the conntrack reply tuples collide. DNAT each public address to a distinct server address, or SNAT at ingress.
+- The server needs no keepalive setting for rotation.
+
+### Limits
+
+- Userspace (Go) backend only; IPv4 only (no AAAA rotation, no IPv6 probe targets).
+- No probe timing settings in the UI, no probe status display, no notifications, no per-address statistics, and no memory of good addresses across restarts.
+- Nothing here changes the host's cryptokey-routing behaviour: inbound packets are still accepted only from a peer's `AllowedIPs`.

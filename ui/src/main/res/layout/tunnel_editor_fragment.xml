@@ -788,36 +788,10 @@
                                 android:imeOptions="actionDone"
                                 android:inputType="textNoSuggestions"
                                 android:nextFocusUp="@id/random_trailers_text"
-                                android:nextFocusDown="@id/endpoint_rotation_switch"
-                                android:nextFocusForward="@id/endpoint_rotation_switch"
+                                android:nextFocusDown="@id/set_excluded_applications"
+                                android:nextFocusForward="@id/set_excluded_applications"
                                 android:text="@={config.interface.disableCookies}" />
                         </com.google.android.material.textfield.TextInputLayout>
-
-                        <com.google.android.material.materialswitch.MaterialSwitch
-                            android:id="@+id/endpoint_rotation_switch"
-                            android:layout_width="0dp"
-                            android:layout_height="wrap_content"
-                            android:layout_margin="4dp"
-                            android:checked="@={config.interface.endpointRotation}"
-                            android:nextFocusUp="@id/disable_cookies_text"
-                            android:nextFocusDown="@id/set_excluded_applications"
-                            android:nextFocusForward="@id/set_excluded_applications"
-                            android:text="@string/endpoint_rotation"
-                            app:layout_constraintEnd_toEndOf="parent"
-                            app:layout_constraintStart_toStartOf="parent"
-                            app:layout_constraintTop_toBottomOf="@+id/disable_cookies_layout" />
-
-                        <TextView
-                            android:id="@+id/endpoint_rotation_hint"
-                            android:layout_width="0dp"
-                            android:layout_height="wrap_content"
-                            android:layout_marginStart="4dp"
-                            android:layout_marginEnd="4dp"
-                            android:text="@string/endpoint_rotation_hint"
-                            android:textAppearance="?attr/textAppearanceBodySmall"
-                            app:layout_constraintEnd_toEndOf="parent"
-                            app:layout_constraintStart_toStartOf="parent"
-                            app:layout_constraintTop_toBottomOf="@+id/endpoint_rotation_switch" />
 
                         <com.google.android.material.button.MaterialButton
                             android:id="@+id/set_excluded_applications"
@@ -825,7 +799,7 @@
                             android:layout_width="0dp"
                             android:layout_height="wrap_content"
                             android:layout_margin="4dp"
-                            android:nextFocusUp="@id/endpoint_rotation_switch"
+                            android:nextFocusUp="@id/disable_cookies_text"
                             android:nextFocusDown="@id/peers_layout"
                             android:nextFocusForward="@id/peers_layout"
                             android:onClick="@{fragment::onRequestSetExcludedIncludedApplications}"
@@ -834,7 +808,7 @@
                             app:layout_constraintBottom_toBottomOf="parent"
                             app:layout_constraintEnd_toEndOf="parent"
                             app:layout_constraintStart_toStartOf="parent"
-                            app:layout_constraintTop_toBottomOf="@id/endpoint_rotation_hint"
+                            app:layout_constraintTop_toBottomOf="@id/disable_cookies_layout"
                             app:rippleColor="?attr/colorSecondary"
                             tools:text="4 excluded applications" />
                     </androidx.constraintlayout.widget.ConstraintLayout>
