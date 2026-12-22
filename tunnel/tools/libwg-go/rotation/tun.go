@@ -37,21 +37,24 @@ type tunBatch struct {
 // StopPump must precede device shutdown; Close completes shutdown and releases readers.
 type ProbeTUN struct {
 	tun.Device
-	id        uint16
-	now       func() time.Time
-	mu        sync.Mutex
-	tickets   map[netip.Addr]*probeTicket
-	queue     []*probeTicket
-	serial    uint64
-	stopping  bool
-	wake      chan struct{}
-	stop      chan struct{}
-	closed    chan struct{}
-	batches   chan tunBatch
-	pumpDone  chan struct{}
-	stopOnce  sync.Once
-	closeOnce sync.Once
-	stopErr   error
+	id          uint16
+	now         func() time.Time
+	mu          sync.Mutex
+	tickets     map[netip.Addr]*probeTicket
+	queue       []*probeTicket
+	serial      uint64
+	stopping    bool
+	wake        chan struct{}
+	stop        chan struct{}
+	closed      chan struct{}
+	batches     chan tunBatch
+	pumpDone    chan struct{}
+	stopOnce    sync.Once
+	closeOnce   sync.Once
+	stopErr     error
+	pending     *tunBatch
+	next        int
+	preferProbe bool
 }
 
 // WrapTUN returns inner unchanged when disabled; otherwise it starts a read pump.
@@ -67,11 +70,12 @@ func WrapTUN(inner tun.Device, enabled bool, id uint16, now func() time.Time) (t
 
 func (p *ProbeTUN) pump() {
 	defer close(p.pumpDone)
+	b := tunBatch{bufs: make([][]byte, p.BatchSize()), sizes: make([]int, p.BatchSize())}
+	for i := range b.bufs {
+		b.bufs[i] = make([]byte, device.MaxMessageSize)
+	}
 	for {
-		b := tunBatch{bufs: make([][]byte, p.BatchSize()), sizes: make([]int, p.BatchSize()), done: make(chan struct{})}
-		for i := range b.bufs {
-			b.bufs[i] = make([]byte, device.MaxMessageSize)
-		}
+		b.done = make(chan struct{})
 		b.n, b.err = p.Device.Read(b.bufs, b.sizes, 0)
 		select {
 		case p.batches <- b:
@@ -133,25 +137,69 @@ func (p *ProbeTUN) Probe(source, target netip.Addr) (<-chan ProbeReply, func(), 
 // Read returns an injected probe or an owned batch from the underlying TUN.
 // During StopPump it blocks until Close; only one device-facing reader is supported.
 func (p *ProbeTUN) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
+	if len(bufs) == 0 || len(sizes) == 0 {
+		return 0, tun.ErrTooManySegments
+	}
 	for {
-		select {
-		case <-p.stop:
+		p.mu.Lock()
+		stopped := p.stopping
+		p.mu.Unlock()
+		if stopped {
 			<-p.closed
 			return 0, os.ErrClosed
-		case b := <-p.batches:
-			p.mu.Lock()
-			stopped := p.stopping
-			p.mu.Unlock()
-			if stopped {
+		}
+		probe := false
+		if p.preferProbe {
+			select {
+			case <-p.wake:
+				probe = true
+			default:
+			}
+		}
+		if !probe && p.pending == nil && !p.preferProbe {
+			select {
+			case b := <-p.batches:
+				p.pending = &b
+			default:
+			}
+		}
+		if !probe && p.pending == nil {
+			select {
+			case <-p.stop:
 				<-p.closed
 				return 0, os.ErrClosed
+			case b := <-p.batches:
+				p.pending = &b
+			case <-p.wake:
+				probe = true
 			}
-			for i := 0; i < b.n; i++ {
-				sizes[i] = copy(bufs[i][offset:], b.bufs[i][:b.sizes[i]])
+		}
+		if probe && !p.preferProbe && p.pending == nil {
+			select {
+			case b := <-p.batches:
+				p.pending = &b
+				select {
+				case p.wake <- struct{}{}:
+				default:
+				}
+				probe = false
+			default:
 			}
-			close(b.done)
-			return b.n, b.err
-		case <-p.wake:
+		} else if !probe && p.preferProbe {
+			select {
+			case <-p.wake:
+				probe = true
+			default:
+			}
+		}
+		p.mu.Lock()
+		stopped = p.stopping
+		p.mu.Unlock()
+		if stopped {
+			<-p.closed
+			return 0, os.ErrClosed
+		}
+		if probe {
 			p.mu.Lock()
 			if p.stopping {
 				p.mu.Unlock()
@@ -173,8 +221,23 @@ func (p *ProbeTUN) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
 			}
 			sizes[0] = copy(bufs[0][offset:], echoRequest(ticket.source, ticket.target, p.id, ticket.serial))
 			p.mu.Unlock()
+			p.preferProbe = false
 			return 1, nil
 		}
+		b := p.pending
+		count := min(b.n-p.next, len(bufs), len(sizes))
+		for i := 0; i < count; i++ {
+			sizes[i] = copy(bufs[i][offset:], b.bufs[p.next+i][:b.sizes[p.next+i]])
+		}
+		p.next += count
+		p.preferProbe = true
+		if p.next < b.n {
+			return count, tun.ErrTooManySegments
+		}
+		p.pending = nil
+		p.next = 0
+		close(b.done)
+		return count, b.err
 	}
 }
 

@@ -12,6 +12,7 @@ import (
 	"reflect"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/amnezia-vpn/amneziawg-go/v3/tun"
@@ -31,12 +32,16 @@ type fakeTUN struct {
 	writes   [][]byte
 	offset   int
 	closes   int
+	buffers  chan *byte
 }
 
 func newFakeTUN() *fakeTUN {
 	return &fakeTUN{entered: make(chan struct{}, 1), closed: make(chan struct{}), incoming: make(chan fakeBatch)}
 }
 func (f *fakeTUN) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
+	if f.buffers != nil {
+		f.buffers <- &bufs[0][0]
+	}
 	select {
 	case f.entered <- struct{}{}:
 	default:
@@ -61,7 +66,10 @@ func (f *fakeTUN) Write(bufs [][]byte, offset int) (int, error) {
 	return len(bufs), nil
 }
 func (f *fakeTUN) Close() error {
-	f.once.Do(func() { f.mu.Lock(); f.closes++; f.mu.Unlock(); close(f.closed) })
+	f.mu.Lock()
+	f.closes++
+	f.mu.Unlock()
+	f.once.Do(func() { close(f.closed) })
 	return nil
 }
 func (f *fakeTUN) BatchSize() int { return 2 }
@@ -96,24 +104,43 @@ func emit(t *testing.T, p *ProbeTUN) {
 
 // TestProbeWakesIdleRead protects probe delivery when the underlying TUN is idle.
 func TestProbeWakesIdleRead(t *testing.T) {
-	raw := newFakeTUN()
-	wrapped, p := WrapTUN(raw, true, 123, time.Now)
-	defer p.Close()
-	<-raw.entered
-	_, cancel, err := p.Probe(testSource, testTarget)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer cancel()
-	bufs := [][]byte{make([]byte, 100), make([]byte, 100)}
-	sizes := make([]int, 2)
-	n, err := wrapped.Read(bufs, sizes, 4)
-	if err != nil || n != 1 {
-		t.Fatalf("read: %d %v", n, err)
-	}
-	if !bytes.Equal(bufs[0][4:4+sizes[0]], echoRequest(testSource, testTarget, 123, 1)) {
-		t.Fatal("wrong probe")
-	}
+	synctest.Test(t, func(t *testing.T) {
+		raw := newFakeTUN()
+		wrapped, p := WrapTUN(raw, true, 123, time.Now)
+		defer p.Close()
+		<-raw.entered
+		bufs := [][]byte{make([]byte, 100), make([]byte, 100)}
+		sizes := make([]int, 2)
+		type result struct {
+			n   int
+			err error
+		}
+		done := make(chan result, 1)
+		go func() { n, err := wrapped.Read(bufs, sizes, 4); done <- result{n, err} }()
+		synctest.Wait()
+		select {
+		case <-done:
+			t.Fatal("idle read returned before probe")
+		default:
+		}
+		_, cancel, err := p.Probe(testSource, testTarget)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cancel()
+		synctest.Wait()
+		select {
+		case got := <-done:
+			if got.err != nil || got.n != 1 {
+				t.Fatalf("read: %d %v", got.n, got.err)
+			}
+		default:
+			t.Fatal("probe did not wake blocked read")
+		}
+		if !bytes.Equal(bufs[0][4:4+sizes[0]], echoRequest(testSource, testTarget, 123, 1)) {
+			t.Fatal("wrong probe")
+		}
+	})
 }
 
 // TestTUNPreservesMixedWriteBatch protects application packets around a reply.
@@ -183,36 +210,39 @@ func TestUnmatchedAndRetiredRepliesDoNotCompleteProbe(t *testing.T) {
 
 // TestTUNPreservesReadBatchAndClose keeps recoverable data and parks shutdown reads.
 func TestTUNPreservesReadBatchAndClose(t *testing.T) {
-	raw := newFakeTUN()
-	_, p := WrapTUN(raw, true, 123, time.Now)
-	<-raw.entered
-	go func() { raw.incoming <- fakeBatch{[][]byte{{1, 2}, {3, 4, 5}}, tun.ErrTooManySegments} }()
-	bufs := [][]byte{make([]byte, 100), make([]byte, 100)}
-	sizes := make([]int, 2)
-	n, err := p.Read(bufs, sizes, 3)
-	if n != 2 || !errors.Is(err, tun.ErrTooManySegments) || !reflect.DeepEqual(sizes, []int{2, 3}) || !bytes.Equal(bufs[0][3:5], []byte{1, 2}) || !bytes.Equal(bufs[1][3:6], []byte{3, 4, 5}) {
-		t.Fatalf("batch %d %v %v", n, err, sizes)
-	}
-	<-raw.entered
-	if err = p.StopPump(); err != nil {
-		t.Fatal(err)
-	}
-	done := make(chan error, 1)
-	go func() { _, err := p.Read(bufs, sizes, 3); done <- err }()
-	select {
-	case <-done:
-		t.Fatal("reader returned before close")
-	default:
-	}
-	if err = p.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if err = <-done; !errors.Is(err, os.ErrClosed) {
-		t.Fatal(err)
-	}
-	if err = p.Close(); err != nil || raw.closes != 1 {
-		t.Fatalf("close %d %v", raw.closes, err)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		raw := newFakeTUN()
+		_, p := WrapTUN(raw, true, 123, time.Now)
+		<-raw.entered
+		go func() { raw.incoming <- fakeBatch{[][]byte{{1, 2}, {3, 4, 5}}, tun.ErrTooManySegments} }()
+		bufs := [][]byte{make([]byte, 100), make([]byte, 100)}
+		sizes := make([]int, 2)
+		n, err := p.Read(bufs, sizes, 3)
+		if n != 2 || !errors.Is(err, tun.ErrTooManySegments) || !reflect.DeepEqual(sizes, []int{2, 3}) || !bytes.Equal(bufs[0][3:5], []byte{1, 2}) || !bytes.Equal(bufs[1][3:6], []byte{3, 4, 5}) {
+			t.Fatalf("batch %d %v %v", n, err, sizes)
+		}
+		<-raw.entered
+		if err = p.StopPump(); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() { _, err := p.Read(bufs, sizes, 3); done <- err }()
+		synctest.Wait()
+		select {
+		case <-done:
+			t.Fatal("reader returned before close")
+		default:
+		}
+		if err = p.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err = <-done; !errors.Is(err, os.ErrClosed) {
+			t.Fatal(err)
+		}
+		if err = p.Close(); err != nil || raw.closes != 1 {
+			t.Fatalf("close %d %v", raw.closes, err)
+		}
+	})
 }
 
 // TestDisabledTUNReturnsOriginal ensures ordinary tunnels start no pump.
@@ -270,4 +300,109 @@ func TestTUNUnexpectedReadErrorPropagates(t *testing.T) {
 	if !errors.Is(err, failure) {
 		t.Fatalf("read error %v", err)
 	}
+}
+
+// TestTUNShortBatchRetainsPackets prevents overflow from discarding queued traffic.
+func TestTUNShortBatchRetainsPackets(t *testing.T) {
+	raw := newFakeTUN()
+	_, p := WrapTUN(raw, true, 123, time.Now)
+	defer p.Close()
+	<-raw.entered
+	go func() { raw.incoming <- fakeBatch{packets: [][]byte{{1, 2}, {3, 4, 5}}} }()
+	bufs := [][]byte{make([]byte, 20)}
+	sizes := make([]int, 1)
+	n, err := p.Read(bufs, sizes, 2)
+	if n != 1 || !errors.Is(err, tun.ErrTooManySegments) || sizes[0] != 2 || !bytes.Equal(bufs[0][2:4], []byte{1, 2}) {
+		t.Fatalf("first read %d %v %v %v", n, err, sizes, bufs)
+	}
+	n, err = p.Read(bufs, sizes, 2)
+	if n != 1 || err != nil || sizes[0] != 3 || !bytes.Equal(bufs[0][2:5], []byte{3, 4, 5}) {
+		t.Fatalf("second read %d %v %v %v", n, err, sizes, bufs)
+	}
+}
+
+// TestTUNPumpReusesBuffers prevents packet-sized allocations on every read.
+func TestTUNPumpReusesBuffers(t *testing.T) {
+	raw := newFakeTUN()
+	raw.buffers = make(chan *byte, 3)
+	_, p := WrapTUN(raw, true, 123, time.Now)
+	defer p.Close()
+	first := <-raw.buffers
+	go func() { raw.incoming <- fakeBatch{packets: [][]byte{{1}}} }()
+	bufs := [][]byte{make([]byte, 100), make([]byte, 100)}
+	if _, err := p.Read(bufs, make([]int, 2), 0); err != nil {
+		t.Fatal(err)
+	}
+	second := <-raw.buffers
+	if first != second {
+		t.Fatal("pump replaced packet storage after acknowledgement")
+	}
+}
+
+// TestTUNFairWhenBothSourcesReady bounds consecutive deliveries to one source.
+func TestTUNFairWhenBothSourcesReady(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		raw := newFakeTUN()
+		_, p := WrapTUN(raw, true, 123, time.Now)
+		defer p.Close()
+		_, cancel, err := p.Probe(testSource, testTarget)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cancel()
+		emit(t, p)
+		for i := 1; i <= 20; i++ {
+			target := netip.AddrFrom4([4]byte{198, 51, 100, byte(i + 1)})
+			_, cancel, err := p.Probe(testSource, target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cancel()
+			go func() { raw.incoming <- fakeBatch{packets: [][]byte{{0x42}}} }()
+			synctest.Wait()
+			bufs := [][]byte{make([]byte, 100), make([]byte, 100)}
+			sizes := make([]int, 2)
+			n, err := p.Read(bufs, sizes, 0)
+			if n != 1 || err != nil || bufs[0][0] != 0x42 {
+				t.Fatalf("raw source not served in next read: %d %v %x", n, err, bufs[0][0])
+			}
+			n, err = p.Read(bufs, sizes, 0)
+			if n != 1 || err != nil || bufs[0][0] != 0x45 {
+				t.Fatalf("probe not served after raw: %d %v %x", n, err, bufs[0][0])
+			}
+		}
+	})
+}
+
+// TestTUNFairProbeAfterRaw prevents sustained raw traffic from delaying probes.
+func TestTUNFairProbeAfterRaw(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		raw := newFakeTUN()
+		_, p := WrapTUN(raw, true, 123, time.Now)
+		defer p.Close()
+		go func() { raw.incoming <- fakeBatch{packets: [][]byte{{0x42}}} }()
+		bufs := [][]byte{make([]byte, 100), make([]byte, 100)}
+		sizes := make([]int, 2)
+		if n, err := p.Read(bufs, sizes, 0); n != 1 || err != nil {
+			t.Fatalf("initial raw read: %d %v", n, err)
+		}
+		for i := 1; i <= 20; i++ {
+			target := netip.AddrFrom4([4]byte{198, 51, 100, byte(i + 1)})
+			_, cancel, err := p.Probe(testSource, target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cancel()
+			go func() { raw.incoming <- fakeBatch{packets: [][]byte{{0x42}}} }()
+			synctest.Wait()
+			n, err := p.Read(bufs, sizes, 0)
+			if n != 1 || err != nil || bufs[0][0] != 0x45 {
+				t.Fatalf("probe not served in next read: %d %v %x", n, err, bufs[0][0])
+			}
+			n, err = p.Read(bufs, sizes, 0)
+			if n != 1 || err != nil || bufs[0][0] != 0x42 {
+				t.Fatalf("raw not served after probe: %d %v %x", n, err, bufs[0][0])
+			}
+		}
+	})
 }
