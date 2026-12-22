@@ -55,6 +55,7 @@ type ProbeTUN struct {
 	pending     *tunBatch
 	next        int
 	preferProbe bool
+	afterWake   func() // Test hook, set before the device-facing reader starts.
 }
 
 // WrapTUN returns inner unchanged when disabled; otherwise it starts a read pump.
@@ -200,6 +201,9 @@ func (p *ProbeTUN) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
 			return 0, os.ErrClosed
 		}
 		if probe {
+			if p.afterWake != nil {
+				p.afterWake()
+			}
 			p.mu.Lock()
 			if p.stopping {
 				p.mu.Unlock()
@@ -208,6 +212,7 @@ func (p *ProbeTUN) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
 			}
 			if len(p.queue) == 0 {
 				p.mu.Unlock()
+				p.preferProbe = false
 				continue
 			}
 			ticket := p.queue[0]

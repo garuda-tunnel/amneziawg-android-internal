@@ -406,3 +406,43 @@ func TestTUNFairProbeAfterRaw(t *testing.T) {
 		}
 	})
 }
+
+// TestTUNCanceledWakeYieldsPendingRaw guards against cancellation starving a raw tail.
+func TestTUNCanceledWakeYieldsPendingRaw(t *testing.T) {
+	raw := newFakeTUN()
+	_, p := WrapTUN(raw, true, 123, time.Now)
+	defer p.Close()
+	go func() { raw.incoming <- fakeBatch{packets: [][]byte{{1}, {2}}} }()
+	bufs := [][]byte{make([]byte, 100)}
+	sizes := make([]int, 1)
+	n, err := p.Read(bufs, sizes, 0)
+	if n != 1 || !errors.Is(err, tun.ErrTooManySegments) || bufs[0][0] != 1 {
+		t.Fatalf("first raw packet: %d %v %x", n, err, bufs[0][0])
+	}
+	_, cancel, err := p.Probe(testSource, testTarget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cancel()
+	calls := 0
+	p.afterWake = func() {
+		calls++
+		if calls == 1 {
+			cancel()
+			_, cancelNext, probeErr := p.Probe(testSource, testTarget)
+			if probeErr != nil {
+				t.Fatal(probeErr)
+			}
+			cancelNext()
+		} else {
+			_, _, probeErr := p.Probe(testSource, testTarget)
+			if probeErr != nil {
+				t.Fatal(probeErr)
+			}
+		}
+	}
+	n, err = p.Read(bufs, sizes, 0)
+	if n != 1 || err != nil || bufs[0][0] != 2 {
+		t.Fatalf("pending raw packet lost its turn: %d %v %x", n, err, bufs[0][0])
+	}
+}
