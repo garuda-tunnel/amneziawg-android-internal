@@ -15,13 +15,9 @@ public class GoBackend {
     public static native int awgTurnOn(String ifName, int tunFd, String settings);
 
     /**
-     * Applies a new endpoint to a configured peer, keeping the peer's keys and
-     * session, and requests a handshake initiation with the new address. The
-     * request is best-effort: amneziawg-go skips it under the
-     * {@code RekeyTimeout} rate limit, and neither a retry nor the delivery of
-     * any packet is guaranteed (see {@code rotation.SetEndpoint} in libwg-go).
-     * If the initiation cannot be sent, the endpoint stays applied and the
-     * error is returned as -2 (and logged on the Go side).
+     * Applies a new endpoint to a configured peer, keeping the peer's keys
+     * and session, without requesting a handshake. Success does not imply
+     * reachability (see {@code rotation.SetEndpoint} in libwg-go).
      *
      * @param handle      the tunnel handle returned by {@link #awgTurnOn}
      * @param publicKeyHex the peer's public key in hex

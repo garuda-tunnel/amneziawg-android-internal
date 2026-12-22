@@ -3,7 +3,8 @@
  * Copyright © 2017-2025 WireGuard LLC. All Rights Reserved.
  */
 
-// Package rotation switches a peer's endpoint in place on a running device.
+// Package rotation probes paths through peers and switches their endpoints in
+// place on a running device.
 //
 // SetEndpoint relies on guarantees amneziawg-go gives at the pinned version
 // (v3.1.20260814); rotation_test.go pins them so that a version bump that
@@ -16,7 +17,6 @@
 //     by Device.DisableSomeRoamingForBrokenMobileSemantics (device/mobilequirks.go,
 //     called from awgTurnOn) and only re-evaluated for newly created peers
 //     (device/uapi.go, handlePostConfig).
-//   - (*Peer).SendHandshakeInitiation(isRetry bool) is exported (device/send.go).
 //   - IpcGet and IpcSetOperation are serialized by device.ipcMutex, so this is
 //     safe to call concurrently with UI statistics reads.
 package rotation
@@ -39,19 +39,13 @@ var ErrUnknownPeer = errors.New("no such peer")
 // would start a new key or peer section.
 var ErrInvalidArgument = errors.New("public key or endpoint contains a line break")
 
-// SetEndpoint applies endpoint to the peer with public key publicKeyHex and
-// requests a handshake initiation with the new address. The peer's keys and
-// session are retained (this is the state the update preserves, not a
-// delivery guarantee for queued traffic).
+// SetEndpoint applies endpoint to an existing peer without replacing its keys
+// or session. It does not request a handshake; traffic drives handshakes as
+// usual. A successful update does not imply the endpoint is reachable.
 //
-// endpoint must be a resolved IP:port; amneziawg-go does not resolve names.
-//
-// The initiation is best-effort: SendHandshakeInitiation sends nothing if the
-// peer's previous initiation is younger than RekeyTimeout, and neither a retry
-// nor the delivery of any packet is guaranteed. If the initiation cannot be
-// sent, its error is returned; the endpoint update stays applied. An unknown
-// peer fails with ErrUnknownPeer and changes nothing: the UAPI update carries
-// update_only=true, so IpcSet cannot create it.
+// publicKeyHex is the peer's hexadecimal public key. endpoint must be a
+// resolved IP:port. An unknown peer returns ErrUnknownPeer; update_only=true
+// prevents the UAPI operation from creating one.
 func SetEndpoint(dev *device.Device, publicKeyHex string, endpoint string) error {
 	if strings.ContainsAny(publicKeyHex, "\r\n") || strings.ContainsAny(endpoint, "\r\n") {
 		return ErrInvalidArgument
@@ -65,13 +59,6 @@ func SetEndpoint(dev *device.Device, publicKeyHex string, endpoint string) error
 	}
 	if err := dev.IpcSet("public_key=" + publicKeyHex + "\nupdate_only=true\nendpoint=" + endpoint + "\n"); err != nil {
 		return fmt.Errorf("setting endpoint of peer %s to %q: %w", publicKeyHex, endpoint, err)
-	}
-	peer := dev.LookupPeer(key)
-	if peer == nil {
-		return ErrUnknownPeer
-	}
-	if err := peer.SendHandshakeInitiation(false); err != nil {
-		return fmt.Errorf("sending handshake initiation to peer %s: %w", publicKeyHex, err)
 	}
 	return nil
 }
