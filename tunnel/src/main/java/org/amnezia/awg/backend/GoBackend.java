@@ -540,7 +540,7 @@ public final class GoBackend implements Backend {
                 if (tun == null)
                     throw new BackendException(Reason.TUN_CREATION_ERROR);
                 Log.d(TAG, "Go backend " + awgVersion());
-                activatedHandle = awgTurnOn(tunnel.getName(), tun.detachFd(), goConfig);
+                activatedHandle = awgTurnOn(tunnel.getName(), tun.detachFd(), goConfig, false);
             } catch (final Exception e) {
                 if (activatedHandle >= 0) {
                     try {
