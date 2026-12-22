@@ -20,7 +20,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.ScheduledExecutorService;
-import java.util.function.Consumer;
+import java.util.function.BooleanSupplier;
 
 import androidx.annotation.Nullable;
 
@@ -61,6 +61,17 @@ final class GoBackendSession {
     interface Resolver {
         /** Should respect interruption; a platform lookup that ignores it may finish late. */
         List<Inet4Address> resolve(InetEndpoint endpoint);
+
+        /** Advisory interrupt users can distinguish a canceled job from an expired DNS slice. */
+        default List<Inet4Address> resolve(final InetEndpoint endpoint, final BooleanSupplier cancelled) {
+            return resolve(endpoint);
+        }
+    }
+
+    /** Reports backend warnings with the original cause when there is one. */
+    interface Warning {
+        /** Records a warning; {@code cause} is null when there is no exception. */
+        void log(String message, @Nullable Throwable cause);
     }
 
     /** Serializes ownership, not native I/O. Executors live for the backend, not for a session. */
@@ -72,7 +83,7 @@ final class GoBackendSession {
         private final ExecutorService dnsExecutor;
         private final Executor callbackExecutor;
         private final StatusCallback statusCallback;
-        private final Consumer<String> warn;
+        private final Warning warn;
         // Keep a published generation only while it is current or its DOWN is awaiting delivery.
         private final Map<Tunnel, GoBackendSession> latestPublished = new IdentityHashMap<>();
         @Nullable private GoBackendSession active;
@@ -80,7 +91,7 @@ final class GoBackendSession {
         /** Uses a serial delivery executor and workers that can serve different peers concurrently. */
         Owner(final Native nativeCalls, final Resolver resolver, final ScheduledExecutorService scheduler,
               final ExecutorService dnsExecutor, final Executor callbackExecutor,
-              final StatusCallback statusCallback, final Consumer<String> warn) {
+              final StatusCallback statusCallback, final Warning warn) {
             this.nativeCalls = nativeCalls;
             this.resolver = resolver;
             this.scheduler = scheduler;
@@ -136,10 +147,12 @@ final class GoBackendSession {
                 if (active != session)
                     return false;
                 session.statusPoll = scheduler.scheduleWithFixedDelay(
-                        session::pollStatus, 0, POLL_MILLIS, MILLISECONDS);
+                        () -> session.reportFailures("Handshake poll failed", session::pollStatus),
+                        0, POLL_MILLIS, MILLISECONDS);
                 if (!session.peers.isEmpty())
                     session.rotationPoll = scheduler.scheduleWithFixedDelay(
-                            session::pollRotation, 0, POLL_MILLIS, MILLISECONDS);
+                            () -> session.reportFailures("Rotation request poll failed", session::pollRotation),
+                            0, POLL_MILLIS, MILLISECONDS);
                 return true;
             }
         }
@@ -217,7 +230,7 @@ final class GoBackendSession {
             this.key = key;
             this.peer = peer;
             this.token = token;
-            task = new FutureTask<>(() -> resolve(this), null);
+            task = new FutureTask<>(() -> reportFailures("Rotation DNS worker failed", () -> resolve(this)), null);
         }
     }
 
@@ -340,11 +353,11 @@ final class GoBackendSession {
         synchronized (owner.lock) {
             poll = statusPoll;
         }
-        cancel(poll, false);
         owner.callbackExecutor.execute(() -> {
             if (owner.isCurrent(this))
                 owner.statusCallback.onStatusChanged(tunnel, true);
         });
+        cancel(poll, false);
     }
 
     private void pollRotation() {
@@ -367,7 +380,7 @@ final class GoBackendSession {
                 final Key key = Key.fromHex(row.substring(0, separator));
                 requestResolution(key, Long.parseLong(row.substring(separator + 1)));
             } catch (final KeyFormatException | NumberFormatException ignored) {
-                owner.warn.accept("Ignoring malformed native rotation request");
+                owner.warn.log("Ignoring malformed native rotation request", ignored);
             }
         }
     }
@@ -389,8 +402,8 @@ final class GoBackendSession {
             startWorker = peer.worker == null;
             if (startWorker) {
                 peer.worker = job;
-                job.deadline = owner.scheduler.schedule(() -> finishResolution(job, List.of(), true),
-                        DNS_TIMEOUT_MILLIS, MILLISECONDS);
+                job.deadline = owner.scheduler.schedule(() -> reportFailures("Rotation DNS deadline failed",
+                        () -> finishResolution(job, List.of(), true, null)), DNS_TIMEOUT_MILLIS, MILLISECONDS);
             }
         }
         if (previous != null)
@@ -398,7 +411,7 @@ final class GoBackendSession {
         if (startWorker)
             owner.dnsExecutor.execute(job.task);
         else
-            finishResolution(job, List.of(), false);
+            finishResolution(job, List.of(), false, null);
     }
 
     private void resolve(final Resolution job) {
@@ -408,19 +421,32 @@ final class GoBackendSession {
             job.running = true;
         }
         List<String> endpoints = List.of();
+        Throwable failure = null;
         try {
-            endpoints = endpointStrings(job.peer.endpoint, owner.resolver.resolve(job.peer.endpoint));
+            endpoints = endpointStrings(job.peer.endpoint,
+                    owner.resolver.resolve(job.peer.endpoint, () -> isResolutionCancelled(job)));
+        } catch (final RuntimeException | Error e) {
+            failure = e;
         } finally {
             synchronized (owner.lock) {
                 // A timed-out FutureTask is done logically, but the platform lookup may still be running.
                 if (job.peer.worker == job)
                     job.peer.worker = null;
             }
-            finishResolution(job, endpoints, false);
+            finishResolution(job, endpoints, false, failure);
         }
     }
 
-    private void finishResolution(final Resolution job, final List<String> endpoints, final boolean timedOut) {
+    private boolean isResolutionCancelled(final Resolution job) {
+        synchronized (owner.lock) {
+            return owner.active != this || job.peer.request != job;
+        }
+    }
+
+    private void finishResolution(final Resolution job, final List<String> endpoints, final boolean timedOut,
+                                  @Nullable final Throwable failure) {
+        if (failure != null)
+            owner.warn.log("Rotation DNS failed for peer " + job.key.toHex(), failure);
         synchronized (owner.lock) {
             if (owner.active != this || job.peer.request != job)
                 return;
@@ -432,16 +458,26 @@ final class GoBackendSession {
             job.task.cancel(true);
         else
             cancel(job.deadline, false);
-        if (endpoints.isEmpty())
-            owner.warn.accept("Rotation DNS for peer " + job.key.toHex()
-                    + (timedOut ? " timed out" : " yielded no usable IPv4 addresses"));
+        if (endpoints.isEmpty() && failure == null)
+            owner.warn.log("Rotation DNS for peer " + job.key.toHex()
+                    + (timedOut ? " timed out" : " yielded no usable IPv4 addresses"), null);
         final int result = owner.nativeCalls.submitResolution(handle, job.key.toHex(), job.token,
                 String.join(",", endpoints));
+        if (result == -2)
+            owner.warn.log("Native rotation rejected a malformed resolution for peer " + job.key.toHex(), null);
         if (result == 0 && !endpoints.isEmpty()) {
             synchronized (owner.lock) {
                 if (owner.active == this && job.peer.latestToken == job.token)
                     job.peer.candidates = endpoints;
             }
+        }
+    }
+
+    private void reportFailures(final String message, final Runnable task) {
+        try {
+            task.run();
+        } catch (final RuntimeException | Error failure) {
+            owner.warn.log(message + " (handle " + handle + ')', failure);
         }
     }
 

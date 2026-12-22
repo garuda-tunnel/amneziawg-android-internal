@@ -28,6 +28,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
+import java.util.function.Supplier;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -80,6 +81,48 @@ public class GoBackendSessionTest {
         assertEquals(List.of(OLD_HANDLE), f.nativeCalls.handlesClosed);
         assertNull(f.owner.current());
         assertEquals(List.of(), tunnel.states);
+    }
+
+    /** Service destruction closes a published handle and delivers DOWN exactly once. */
+    @Test
+    public void destroyingPublishedServiceDeliversOneDownAndClosesOnce() throws Exception {
+        final Fixture f = new Fixture();
+        final Object service = new Object();
+        final TestTunnel tunnel = new TestTunnel();
+        final GoBackendSession session = f.publish(service, tunnel, OLD_HANDLE);
+        f.deliver();
+
+        f.owner.destroyService(service);
+        f.owner.destroyService(service);
+        f.owner.close(session);
+        f.deliver();
+
+        assertNull(f.owner.current());
+        assertEquals(List.of(OLD_HANDLE), f.nativeCalls.handlesClosed);
+        assertEquals(List.of(Tunnel.State.UP, Tunnel.State.DOWN), tunnel.states);
+    }
+
+    /** The startup's captured rollback cannot affect a replacement published after a native rejection. */
+    @Test
+    public void rejectedRotationStartRollsBackOnlyCapturedSession() throws Exception {
+        final Fixture f = new Fixture();
+        final TestTunnel failedTunnel = new TestTunnel();
+        final GoBackendSession failed = f.begin(new Object(), failedTunnel, OLD_HANDLE);
+        f.nativeCalls.result = -2;
+
+        assertThrows(IllegalStateException.class, () ->
+                failed.enableRotation(ip(10, 0, 0, 1), 5, Map.of(f.peerA, f.planA)));
+        f.owner.close(failed);
+        final TestTunnel replacement = new TestTunnel();
+        final GoBackendSession live = f.publish(new Object(), replacement, NEW_HANDLE);
+        f.owner.close(failed);
+        f.scheduler.advance(0);
+        f.deliver();
+
+        assertSame(live, f.owner.current());
+        assertEquals(List.of(OLD_HANDLE), f.nativeCalls.handlesClosed);
+        assertEquals(List.of(), failedTunnel.states);
+        assertEquals(List.of(replacement), f.deliveredConnectedCallbacks);
     }
 
     /** A late onDestroy is scoped to the exact service object, not to the backend instance. */
@@ -144,8 +187,11 @@ public class GoBackendSessionTest {
         final long requestPollPeriodMillis = f.nativeCalls.polls.get(1) - f.nativeCalls.polls.get(0);
         assertEquals(1000, requestPollPeriodMillis);
         final long startedAt = f.scheduler.now;
-        final List<String> newPeerBEndpoints = List.of(NEW_B);
-        final String oldPeerAEndpoint = OLD_A;
+        final List<Submission> beforeTimeout = new ArrayList<>();
+        final List<Submission> afterTimeout = new ArrayList<>();
+        final List<Boolean> pendingWork = new ArrayList<>();
+        final Map<Key, List<String>> currentCandidates = new HashMap<>();
+        final List<Long> timeoutTimes = new ArrayList<>();
 
         f.resolver = endpoint -> {
             if (endpoint.equals(f.planA.endpoint())) {
@@ -153,22 +199,15 @@ public class GoBackendSessionTest {
                 f.scheduler.advance(1000);
                 f.work.remove().run();
                 f.scheduler.advance(3999);
-                assertEquals(List.of(new Submission(OLD_HANDLE, f.peerB.toHex(), 2, NEW_B)), f.nativeCalls.submissions);
+                beforeTimeout.addAll(f.nativeCalls.submissions);
                 f.scheduler.advance(1);
-                final Submission timedOut = f.nativeCalls.submissions.get(1);
-                final long timeoutMillis = f.scheduler.now - startedAt;
-                final String submittedTimedOutAnswer = timedOut.endpoints();
-                assertEquals(5000, timeoutMillis);
-                assertEquals("", submittedTimedOutAnswer);
-                assertEquals(new Submission(OLD_HANDLE, f.peerA.toHex(), 1, ""), timedOut);
-                final Map<Key, List<String>> currentCandidates = old.candidates();
-                assertEquals(newPeerBEndpoints, currentCandidates.get(f.peerB));
-                assertEquals(List.of(oldPeerAEndpoint), currentCandidates.get(f.peerA));
+                afterTimeout.addAll(f.nativeCalls.submissions);
+                timeoutTimes.add(f.scheduler.now - startedAt);
+                currentCandidates.putAll(old.candidates());
 
                 f.nativeCalls.request(f.peerA, 3);
                 f.scheduler.advance(1000);
-                assertTrue(f.work.isEmpty());
-                assertEquals(new Submission(OLD_HANDLE, f.peerA.toHex(), 3, ""), f.nativeCalls.submissions.get(2));
+                pendingWork.add(!f.work.isEmpty());
                 f.owner.close(old);
                 f.rotating(NEW_HANDLE);
                 return List.of(ip(198, 51, 100, 1));
@@ -181,11 +220,72 @@ public class GoBackendSessionTest {
             Thread.interrupted(); // The manual worker ran on the JUnit thread.
         }
 
+        final Submission resolvedB = new Submission(OLD_HANDLE, f.peerB.toHex(), 2, NEW_B);
+        assertEquals(List.of(resolvedB), beforeTimeout);
+        assertEquals(List.of(resolvedB, new Submission(OLD_HANDLE, f.peerA.toHex(), 1, "")), afterTimeout);
+        assertEquals(List.of(5000L), timeoutTimes);
+        assertEquals(List.of(NEW_B), currentCandidates.get(f.peerB));
+        assertEquals(List.of(OLD_A), currentCandidates.get(f.peerA));
+        assertEquals(List.of(false), pendingWork);
+        assertEquals(new Submission(OLD_HANDLE, f.peerA.toHex(), 3, ""), f.nativeCalls.submissions.get(2));
         final List<Submission> lateSubmissionsToReplacement = new ArrayList<>(f.nativeCalls.submissions.subList(3, f.nativeCalls.submissions.size()));
         assertEquals(List.of(), lateSubmissionsToReplacement);
         assertEquals(NEW_HANDLE, f.owner.current().handle());
         assertEquals(List.of(OLD_A), f.owner.current().candidates().get(f.peerA));
         assertEquals(2, f.warnings.size());
+    }
+
+    /** Worker exceptions must retain their cause and still acknowledge the unresolved token. */
+    @Test
+    public void logsResolverRuntimeFailureAndErrorWithCause() throws Exception {
+        final Fixture f = new Fixture();
+        f.rotating(OLD_HANDLE);
+        final RuntimeException runtime = new IllegalStateException("resolver");
+        final Error error = new AssertionError("resolver error");
+        f.resolver = endpoint -> { throw runtime; };
+        f.resolve(f.peerA, 1);
+        f.resolver = endpoint -> { throw error; };
+        f.resolve(f.peerA, 2);
+
+        assertEquals(List.of(runtime, error), f.causes);
+        assertEquals(List.of(new Submission(OLD_HANDLE, f.peerA.toHex(), 1, ""),
+                new Submission(OLD_HANDLE, f.peerA.toHex(), 2, "")), f.nativeCalls.submissions);
+    }
+
+    /** A transient native poll failure must be reported without suppressing future polls. */
+    @Test
+    public void pollingReportsFailuresAndContinues() throws Exception {
+        final Fixture f = new Fixture();
+        final RuntimeException statusFailure = new IllegalStateException("status read");
+        final Error rotationFailure = new AssertionError("rotation poll");
+        f.nativeCalls.readConfig = () -> { throw statusFailure; };
+        f.nativeCalls.onPoll = () -> { throw rotationFailure; };
+        final GoBackendSession session = f.rotating(OLD_HANDLE);
+        f.deliver();
+        assertEquals(List.of(), f.deliveredConnectedCallbacks);
+        assertEquals(List.of(statusFailure, rotationFailure), f.causes);
+
+        f.nativeCalls.readConfig = () -> "last_handshake_time_sec=123\n";
+        f.nativeCalls.onPoll = () -> { };
+        f.resolver = endpoint -> List.of(ip(198, 51, 100, 1));
+        f.resolve(f.peerA, 1);
+        f.deliver();
+
+        assertEquals(List.of(session.tunnel()), f.deliveredConnectedCallbacks);
+        assertEquals(List.of(NEW_A), session.candidates().get(f.peerA));
+    }
+
+    /** A malformed submission is a Java/native contract bug, not a stale token. */
+    @Test
+    public void warnsWhenNativeRejectsTheResolutionFormat() throws Exception {
+        final Fixture f = new Fixture();
+        final GoBackendSession session = f.rotating(OLD_HANDLE);
+        f.nativeCalls.result = -2;
+        f.resolver = endpoint -> List.of(ip(198, 51, 100, 1));
+        f.resolve(f.peerA, 1);
+
+        assertEquals(1, f.warnings.size());
+        assertEquals(List.of(OLD_A), session.candidates().get(f.peerA));
     }
 
     /** The display changes only for accepted nonempty results and never shares mutable lists. */
@@ -291,6 +391,7 @@ public class GoBackendSessionTest {
         private final Queue<Runnable> callbacks = new ArrayDeque<>();
         private final List<Tunnel> deliveredConnectedCallbacks = new ArrayList<>();
         private final List<String> warnings = new ArrayList<>();
+        private final List<Throwable> causes = new ArrayList<>();
         private final FakeNative nativeCalls = new FakeNative(scheduler);
         private final Config config = Config.parse(new BufferedReader(
                 new StringReader("[Interface]\nPrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n")));
@@ -305,7 +406,11 @@ public class GoBackendSessionTest {
                 scheduler, work, callbacks::add, (tunnel, connected) -> {
                     assertTrue(connected);
                     deliveredConnectedCallbacks.add(tunnel);
-                }, warnings::add);
+                }, (message, cause) -> {
+                    warnings.add(message);
+                    if (cause != null)
+                        causes.add(cause);
+                });
 
         private Fixture() throws Exception { }
 
@@ -351,6 +456,8 @@ public class GoBackendSessionTest {
         private String spec = "";
         private int result;
         private Runnable onReset = () -> { };
+        private Supplier<String> readConfig = () -> "last_handshake_time_sec=123\n";
+        private Runnable onPoll = () -> { };
 
         private FakeNative(final ManualScheduler scheduler) {
             this.scheduler = scheduler;
@@ -361,11 +468,12 @@ public class GoBackendSessionTest {
         }
 
         @Override public void turnOff(final int handle) { handlesClosed.add(handle); }
-        @Override public String getConfig(final int handle) { return "last_handshake_time_sec=123\n"; }
-        @Override public int startRotation(final int handle, final String spec) { this.spec = spec; return 0; }
+        @Override public String getConfig(final int handle) { return readConfig.get(); }
+        @Override public int startRotation(final int handle, final String spec) { this.spec = spec; return result; }
 
         @Override
         public String pollRotationRequests(final int handle) {
+            onPoll.run();
             polls.add(scheduler.now);
             final StringBuilder rows = new StringBuilder();
             requests.forEach((key, token) -> rows.append(key.toHex()).append('\t').append(token).append('\n'));
@@ -400,13 +508,17 @@ public class GoBackendSessionTest {
         final boolean isEmpty() { return pending.isEmpty(); }
     }
 
-    private static final class ManualScheduler extends ManualExecutor implements ScheduledExecutorService {
+    static final class ManualScheduler extends ManualExecutor implements ScheduledExecutorService {
         private final Queue<Job<?>> jobs = new PriorityQueue<>(
                 Comparator.<Job<?>>comparingLong(job -> job.due).thenComparingLong(job -> job.order));
         private long now;
         private long order;
 
-        private void advance(final long millis) {
+        long now() {
+            return now;
+        }
+
+        void advance(final long millis) {
             final long target = now + millis;
             while (!jobs.isEmpty() && jobs.peek().due <= target) {
                 final Job<?> job = jobs.remove();

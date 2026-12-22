@@ -67,4 +67,17 @@ public class GoBackendStatisticsTest {
         assertFalse(retired.isCurrent());
         assertTrue(retired.isStale());
     }
+
+    /** Missing transfer fields must not be inherited from the previous valid peer. */
+    @Test
+    public void peerWithoutRxStartsFromZero() throws Exception {
+        final Key first = Key.fromHex("01".repeat(32));
+        final Key second = Key.fromHex("02".repeat(32));
+        final Statistics stats = GoBackendStatistics.parse(
+                "public_key=" + first.toHex() + "\nrx_bytes=99\npublic_key=" + second.toHex() + "\ntx_bytes=1\n",
+                Map.of(), () -> 0, () -> true);
+
+        assertEquals(99, stats.peer(first).rxBytes());
+        assertEquals(0, stats.peer(second).rxBytes());
+    }
 }

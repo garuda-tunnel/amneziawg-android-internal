@@ -1,0 +1,196 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+
+package org.amnezia.awg.backend;
+
+import org.amnezia.awg.backend.GoBackendSessionTest.ManualScheduler;
+import org.amnezia.awg.config.BadConfigException;
+import org.amnezia.awg.config.Config;
+import org.amnezia.awg.config.InetEndpoint;
+
+import org.junit.Test;
+
+import java.io.BufferedReader;
+import java.io.StringReader;
+import java.net.Inet4Address;
+import java.net.InetAddress;
+import java.net.UnknownHostException;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertThrows;
+import static org.junit.Assert.assertTrue;
+
+/** Exercises the Android adapters' decision logic with fake addresses and time, not Android calls. */
+public class GoBackendAdaptersTest {
+    /** Platform DNS may ignore the advisory interrupt and still finish inside the total budget. */
+    @Test
+    public void usesSlowValidAnswerAfterSliceButBeforeTotalDeadline() throws Exception {
+        final ManualScheduler clock = new ManualScheduler();
+        final Inet4Address answer = ipv4(1);
+        final List<String> networks = new ArrayList<>();
+        final InetEndpoint endpoint = InetEndpoint.parse("vpn.example.com:51820");
+        final List<Inet4Address> result;
+        try {
+            result = GoBackendDns.resolve(endpoint, List.of(host -> {
+                networks.add("first");
+                clock.advance(3000);
+                return new InetAddress[]{answer};
+            }, host -> {
+                networks.add("second");
+                return new InetAddress[]{ipv4(2)};
+            }), 5000, clock::now, clock, () -> false);
+            assertFalse(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+        }
+
+        assertEquals(List.of(answer), result);
+        assertEquals(List.of("first"), networks);
+    }
+
+    /** A quick DNS failure leaves the second network the remaining total budget. */
+    @Test
+    public void fastNegativeFallsThroughToSecondNetwork() throws Exception {
+        final ManualScheduler clock = new ManualScheduler();
+        final Inet4Address answer = ipv4(2);
+        final InetEndpoint endpoint = InetEndpoint.parse("vpn.example.com:51820");
+        final List<Inet4Address> result = GoBackendDns.resolve(endpoint, List.of(host -> {
+            clock.advance(100);
+            throw new UnknownHostException(host);
+        }, host -> {
+            clock.advance(4000);
+            return new InetAddress[]{answer};
+        }), 5000, clock::now, clock, () -> false);
+
+        assertEquals(List.of(answer), result);
+    }
+
+    /** A negative answer after a slice interrupt still permits trying the next network in budget. */
+    @Test
+    public void negativeAfterSliceFallsThroughAndClearsOnlySliceInterrupt() throws Exception {
+        final ManualScheduler clock = new ManualScheduler();
+        final Inet4Address answer = ipv4(2);
+        final InetEndpoint endpoint = InetEndpoint.parse("vpn.example.com:51820");
+        final List<Inet4Address> result;
+        try {
+            result = GoBackendDns.resolve(endpoint, List.of(host -> {
+                clock.advance(3000);
+                assertTrue(Thread.currentThread().isInterrupted());
+                return new InetAddress[0];
+            }, host -> {
+                assertFalse(Thread.currentThread().isInterrupted());
+                return new InetAddress[]{answer};
+            }), 5000, clock::now, clock, () -> false);
+        } finally {
+            Thread.interrupted();
+        }
+
+        assertEquals(List.of(answer), result);
+    }
+
+    /** A concurrent session cancellation still wins even when a slice also interrupted the worker. */
+    @Test
+    public void sessionCancellationIsNotClearedAsASliceInterrupt() throws Exception {
+        final ManualScheduler clock = new ManualScheduler();
+        final AtomicBoolean cancelled = new AtomicBoolean();
+        final List<String> networks = new ArrayList<>();
+        final InetEndpoint endpoint = InetEndpoint.parse("vpn.example.com:51820");
+        try {
+            final List<Inet4Address> result = GoBackendDns.resolve(endpoint, List.of(host -> {
+                networks.add("first");
+                clock.advance(3000);
+                cancelled.set(true);
+                Thread.currentThread().interrupt();
+                return new InetAddress[]{ipv4(1)};
+            }, host -> {
+                networks.add("second");
+                return new InetAddress[]{ipv4(2)};
+            }), 5000, clock::now, clock, cancelled::get);
+
+            assertEquals(List.of(), result);
+            assertEquals(List.of("first"), networks);
+            assertTrue(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
+    /** Missing overrides default to five seconds; uint32 range ceilings are not truncated. */
+    @Test
+    public void usesDefaultAndExplicitRekeyTimeoutCeiling() throws Exception {
+        assertEquals(5, GoBackendStartup.rekeyTimeoutSeconds(config("")));
+        assertEquals(4294967295L, GoBackendStartup.rekeyTimeoutSeconds(config("RekeyTimeout=20-4294967295\n")));
+    }
+
+    /** A malformed rotation timeout is a typed config error at RekeyTimeout. */
+    @Test
+    public void malformedRekeyTimeoutIdentifiesConfigField() {
+        final BadConfigException error = assertThrows(BadConfigException.class,
+                () -> GoBackendStartup.rekeyTimeoutSeconds(config("RekeyTimeout=7-3\n")));
+        assertEquals(BadConfigException.Location.REKEY_TIMEOUT, error.getLocation());
+        assertEquals(BadConfigException.Reason.INVALID_NUMBER, error.getReason());
+    }
+
+    /** Empty and IPv6-only responses cannot start an IPv4 probe session. */
+    @Test
+    public void emptyOrIpv6OnlyInitialAnswerFailsWithDnsReason() throws Exception {
+        final InetEndpoint endpoint = InetEndpoint.parse("vpn.example.com:51820");
+        final InetAddress ipv6 = InetAddress.getByAddress(new byte[16]);
+        for (final InetAddress[] answer : List.of(new InetAddress[0], new InetAddress[]{ipv6})) {
+            final BackendException error = assertThrows(BackendException.class,
+                    () -> GoBackendStartup.initialCandidates(endpoint, host -> answer));
+            assertEquals(BackendException.Reason.DNS_RESOLUTION_FAILURE, error.getReason());
+        }
+    }
+
+    /** Initial candidates retain only distinct IPv4 and include at most the first sixteen. */
+    @Test
+    public void initialCandidatesAreDistinctAndCapped() throws Exception {
+        final InetEndpoint endpoint = InetEndpoint.parse("vpn.example.com:51820");
+        final List<InetAddress> dns = new ArrayList<>();
+        final HashSet<Inet4Address> expected = new HashSet<>();
+        dns.add(InetAddress.getByAddress(new byte[16]));
+        for (int i = 1; i <= 17; ++i) {
+            final Inet4Address address = ipv4(i);
+            dns.add(address);
+            dns.add(address);
+            if (i <= 16)
+                expected.add(address);
+        }
+        final List<Inet4Address> candidates = GoBackendStartup.initialCandidates(endpoint, host -> dns.toArray(new InetAddress[0]));
+
+        assertEquals(16, candidates.size());
+        assertEquals(expected, new HashSet<>(candidates));
+    }
+
+    /** A missing socket or failed protection is diagnosable but must not fail startup. */
+    @Test
+    public void protectsBothAvailableSocketsAndOnlyWarnsOnFailureOrAbsence() {
+        final List<Integer> protectedSockets = new ArrayList<>();
+        final List<String> warnings = new ArrayList<>();
+        GoBackendStartup.protectSockets(5, 6, socket -> {
+            protectedSockets.add(socket);
+            return socket == 6;
+        }, warnings::add);
+        GoBackendStartup.protectSockets(-1, -1, socket -> {
+            protectedSockets.add(socket);
+            return true;
+        }, warnings::add);
+
+        assertEquals(List.of(5, 6), protectedSockets);
+        assertEquals(2, warnings.size());
+    }
+
+    private static Config config(final String extra) throws Exception {
+        return Config.parse(new BufferedReader(new StringReader(
+                "[Interface]\nPrivateKey=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n" + extra)));
+    }
+
+    private static Inet4Address ipv4(final int last) throws UnknownHostException {
+        return (Inet4Address) InetAddress.getByAddress(new byte[]{(byte) 192, 0, 2, (byte) last});
+    }
+}

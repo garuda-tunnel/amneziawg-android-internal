@@ -21,8 +21,6 @@ import android.util.Log;
 import org.amnezia.awg.backend.BackendException.Reason;
 import org.amnezia.awg.backend.GoBackendSession.PeerPlan;
 import org.amnezia.awg.backend.Tunnel.State;
-import org.amnezia.awg.config.Attribute;
-import org.amnezia.awg.config.BadConfigException;
 import org.amnezia.awg.config.Config;
 import org.amnezia.awg.config.InetEndpoint;
 import org.amnezia.awg.config.InetNetwork;
@@ -40,15 +38,14 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.BooleanSupplier;
 
 import androidx.annotation.Nullable;
 
@@ -73,12 +70,23 @@ public final class GoBackend implements Backend {
         this.context = context;
         scheduler.setRemoveOnCancelPolicy(true);
         final Handler main = new Handler(Looper.getMainLooper());
-        sessions = new GoBackendSession.Owner(new NativeCalls(), this::resolveOnUnderlyingNetwork,
-                scheduler, Executors.newCachedThreadPool(), main::post, (tunnel, connected) -> {
+        final GoBackendSession.Resolver resolver = new GoBackendSession.Resolver() {
+            @Override
+            public List<Inet4Address> resolve(final InetEndpoint endpoint) {
+                return resolveOnUnderlyingNetwork(endpoint, () -> false);
+            }
+
+            @Override
+            public List<Inet4Address> resolve(final InetEndpoint endpoint, final BooleanSupplier cancelled) {
+                return resolveOnUnderlyingNetwork(endpoint, cancelled);
+            }
+        };
+        sessions = new GoBackendSession.Owner(new NativeCalls(), resolver, scheduler,
+                Executors.newCachedThreadPool(), main::post, (tunnel, connected) -> {
                     final StatusCallback callback = statusCallback;
                     if (callback != null)
                         callback.onStatusChanged(tunnel, connected);
-                }, warning -> Log.w(TAG, warning));
+                }, (message, cause) -> Log.w(TAG, message, cause));
     }
 
     /** Registers a callback for service starts initiated by the system's Always-on VPN mode. */
@@ -144,19 +152,13 @@ public final class GoBackend implements Backend {
     private List<Inet4Address> resolveInitialCandidates(final InetEndpoint endpoint)
             throws BackendException, InterruptedException {
         for (int attempt = 1; ; ++attempt) {
-            final List<Inet4Address> addresses;
             try {
-                addresses = endpoint.resolveAllIpv4(InetAddress::getAllByName, GoBackendSession.MAX_CANDIDATES);
+                return GoBackendStartup.initialCandidates(endpoint, InetAddress::getAllByName);
             } catch (final UnknownHostException e) {
                 if (attempt >= DNS_RESOLUTION_RETRIES)
                     throw new BackendException(Reason.DNS_RESOLUTION_FAILURE, endpoint.getHost());
                 logDnsRetry(endpoint);
-                continue;
             }
-            if (addresses.isEmpty())
-                throw new BackendException(Reason.DNS_RESOLUTION_FAILURE, endpoint.getHost());
-            Collections.shuffle(addresses);
-            return addresses;
         }
     }
 
@@ -183,69 +185,28 @@ public final class GoBackend implements Backend {
         Thread.sleep(1000);
     }
 
-    private static long rekeyTimeoutSeconds(final Config config) throws BadConfigException {
-        final String override = config.getInterface().getRekeyTimeout().orElse(null);
-        if (override == null)
-            return 5;
-        try {
-            return Attribute.parseUintRangeUpperBound(override);
-        } catch (final NumberFormatException e) {
-            throw new BadConfigException(BadConfigException.Section.INTERFACE,
-                    BadConfigException.Location.REKEY_TIMEOUT, override, e);
-        }
-    }
-
     /**
-     * Uses only underlying INTERNET + NOT_VPN networks, preferring validated ones. Each attempt
-     * runs inline on the peer worker so a platform call that ignores interrupt cannot overlap
-     * another lookup for that peer. A quick failure leaves time for later networks.
+     * Resolves on underlying INTERNET + NOT_VPN networks with validated ones first. The advisory
+     * slices do not discard a valid answer within the total budget, or run another lookup while
+     * Android is still resolving on the peer's worker.
      */
-    private List<Inet4Address> resolveOnUnderlyingNetwork(final InetEndpoint endpoint) {
+    private List<Inet4Address> resolveOnUnderlyingNetwork(final InetEndpoint endpoint, final BooleanSupplier cancelled) {
         final long deadline = SystemClock.elapsedRealtime() + GoBackendSession.DNS_TIMEOUT_MILLIS;
         final ConnectivityManager connectivity = context.getSystemService(ConnectivityManager.class);
-        final List<Network> validated = new ArrayList<>();
-        final List<Network> unvalidated = new ArrayList<>();
+        final List<InetEndpoint.Resolver> validated = new ArrayList<>();
+        final List<InetEndpoint.Resolver> unvalidated = new ArrayList<>();
         if (connectivity != null) {
             for (final Network network : connectivity.getAllNetworks()) {
                 final NetworkCapabilities capabilities = connectivity.getNetworkCapabilities(network);
                 if (capabilities != null && capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                         && capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) {
                     (capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-                            ? validated : unvalidated).add(network);
+                            ? validated : unvalidated).add(network::getAllByName);
                 }
             }
         }
         validated.addAll(unvalidated);
-        for (int i = 0; i < validated.size(); ++i) {
-            final long budget = (deadline - SystemClock.elapsedRealtime()) / (validated.size() - i);
-            if (budget <= 0 || Thread.currentThread().isInterrupted())
-                break;
-            final Network network = validated.get(i);
-            final FutureTask<List<Inet4Address>> lookup = new FutureTask<>(
-                    () -> endpoint.resolveAllIpv4(network::getAllByName, GoBackendSession.MAX_CANDIDATES));
-            final Future<?> timeout = scheduler.schedule(() -> lookup.cancel(true), budget, TimeUnit.MILLISECONDS);
-            try {
-                lookup.run();
-                final List<Inet4Address> addresses = lookup.get();
-                if (!addresses.isEmpty()) {
-                    Collections.shuffle(addresses);
-                    return addresses;
-                }
-            } catch (final CancellationException e) {
-                break;
-            } catch (final InterruptedException e) {
-                Thread.currentThread().interrupt();
-                break;
-            } catch (final ExecutionException e) {
-                if (!(e.getCause() instanceof UnknownHostException)) {
-                    Log.w(TAG, "Underlying DNS lookup failed", e.getCause());
-                    break;
-                }
-            } finally {
-                timeout.cancel(false);
-            }
-        }
-        return Collections.emptyList();
+        return GoBackendDns.resolve(endpoint, validated, deadline, SystemClock::elapsedRealtime, scheduler, cancelled);
     }
 
     /** Returns the amneziawg-go library version. */
@@ -309,7 +270,7 @@ public final class GoBackend implements Backend {
         final GoBackendSession session = service.register(this, tunnel, config);
         try {
             final boolean rotating = config.hasEndpointRotationProbe();
-            final long rekeyTimeout = rotating ? rekeyTimeoutSeconds(config) : 0;
+            final long rekeyTimeout = rotating ? GoBackendStartup.rekeyTimeoutSeconds(config) : 0;
             final Map<Key, PeerPlan> plans = new HashMap<>();
             final Map<Key, Inet4Address> selected = new HashMap<>();
             for (final Peer peer : config.getPeers()) {
@@ -403,12 +364,8 @@ public final class GoBackend implements Backend {
     }
 
     private static void protectSockets(final VpnService service, final int handle) {
-        final int socketV4 = awgGetSocketV4(handle);
-        final int socketV6 = awgGetSocketV6(handle);
-        if ((socketV4 < 0 && socketV6 < 0)
-                || (socketV4 >= 0 && !service.protect(socketV4))
-                || (socketV6 >= 0 && !service.protect(socketV6)))
-            throw new IllegalStateException("Unable to protect VPN transport sockets");
+        GoBackendStartup.protectSockets(awgGetSocketV4(handle), awgGetSocketV6(handle),
+                service::protect, warning -> Log.w(TAG, warning));
     }
 
     /** Callback invoked for system-initiated Always-on VPN starts. */
