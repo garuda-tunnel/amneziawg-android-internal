@@ -101,7 +101,9 @@ class ObservableTunnel internal constructor(
             return cachedConfig
         }
 
-    suspend fun getConfigAsync(): Config = manager.getTunnelConfig(this)
+    suspend fun getConfigAsync(): Config = withContext(Dispatchers.Main.immediate) {
+        cachedConfig ?: manager.getTunnelConfig(this@ObservableTunnel)
+    }
 
     suspend fun setConfigAsync(config: Config): Config = manager.setTunnelConfig(this, config)
 

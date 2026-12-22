@@ -52,19 +52,18 @@ internal class TunnelOperations(private val backendDispatcher: CoroutineDispatch
     suspend fun networkChangedLocked(
         backend: Backend,
         networkLost: Boolean,
-        tunnels: List<Tunnel>,
+        tunnel: Tunnel,
         selectConfig: suspend (Tunnel) -> Config,
         reset: suspend (Tunnel) -> Unit,
-        restart: suspend (Tunnel) -> Unit,
+        restart: suspend (Tunnel, Config) -> Unit,
     ) {
-        for (tunnel in tunnels) {
-            if (withContext(backendDispatcher) { backend.getState(tunnel) } != Tunnel.State.UP)
-                continue
-            // Only the Go backend can run a configuration with a probe.
-            if (selectConfig(tunnel).hasEndpointRotationProbe())
-                reset(tunnel)
-            else if (!networkLost)
-                restart(tunnel)
-        }
+        if (withContext(backendDispatcher) { backend.getState(tunnel) } != Tunnel.State.UP)
+            return
+        val config = selectConfig(tunnel)
+        // Only the Go backend can run a configuration with a probe.
+        if (config.hasEndpointRotationProbe())
+            reset(tunnel)
+        else if (!networkLost)
+            restart(tunnel, config)
     }
 }

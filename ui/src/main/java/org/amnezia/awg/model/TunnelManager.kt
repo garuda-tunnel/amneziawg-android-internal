@@ -46,7 +46,7 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
     private val context: Context = get()
     private val tunnelMap: ObservableSortedKeyedArrayList<String, ObservableTunnel> = ObservableSortedKeyedArrayList(TunnelComparator)
     private var haveLoaded = false
-    // A successful live edit can precede a failed disk write. Route using the live Go config.
+    /** Maintained by the manager under the gate so routing uses the live Go config even if saving it to disk failed. */
     private var appliedGoConfig: Pair<ObservableTunnel, Config>? = null
 
     private suspend fun <T> serializeOnMain(action: suspend () -> T): T =
@@ -266,15 +266,19 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
     }
 
     private suspend fun setTunnelStateLocked(
-        backend: Backend, tunnel: ObservableTunnel, state: Tunnel.State,
+        backend: Backend, tunnel: ObservableTunnel, state: Tunnel.State, config: Config? = null,
     ): Tunnel.State {
-        val config = getTunnelConfigLocked(tunnel)
         // Finish publishing a backend mutation even if its UI caller stops waiting.
         return withContext(NonCancellable) {
             val actualState = try {
-                transitionLocked(backend, tunnel, state, config)
+                transitionLocked(backend, tunnel, state, config ?: getTunnelConfigLocked(tunnel))
             } catch (e: Exception) {
                 refreshAfterFailureLocked(backend, tunnel, e)
+                try {
+                    saveStateLocked()
+                } catch (persistence: Exception) {
+                    e.addSuppressed(persistence)
+                }
                 throw e
             }
             if (actualState == Tunnel.State.UP)
@@ -308,27 +312,33 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
     suspend fun onNetworkChange(networkLost: Boolean): Unit = serializeOnMain {
         val backend = getBackend()
         for (tunnel in tunnelMap.toList()) {
+            var action = "skip"
             try {
                 operations.networkChangedLocked(
                     backend,
                     networkLost,
-                    listOf(tunnel),
+                    tunnel,
                     selectConfig = { selectConfigLocked(tunnel) },
                     reset = {
                         // A stale rotation reset is not permission to restart the tunnel.
-                        if (backend is GoBackend)
+                        if (backend is GoBackend) {
+                            action = "reset"
                             withContext(Dispatchers.IO) { backend.resetEndpointRotation(tunnel) }
+                        }
                     },
-                    restart = {
-                        setTunnelStateLocked(backend, tunnel, Tunnel.State.DOWN)
+                    restart = { _, config ->
+                        action = "restart"
+                        setTunnelStateLocked(backend, tunnel, Tunnel.State.DOWN, config)
                         delay(500)
-                        setTunnelStateLocked(backend, tunnel, Tunnel.State.UP)
+                        setTunnelStateLocked(backend, tunnel, Tunnel.State.UP, config)
                     },
                 )
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to handle network change for tunnel ${tunnel.name}", e)
+            } finally {
+                Log.i(TAG, "Network change for tunnel ${tunnel.name}: $action")
             }
         }
     }

@@ -87,9 +87,9 @@ class TunnelOperationsTest {
         assertEquals(editedConfig, persistedConfig)
     }
 
-    /** The user's DOWN intent is honored even when issued before UP is published to the UI. */
+    /** The operation gate queues DOWN until the in-flight UP finishes. */
     @Test
-    fun explicitDownQueuedBehindUpIsNotDroppedByOldUiState() = runBlocking {
+    fun gateQueuesDownBehindInFlightUp() = runBlocking {
         val slowUp = BlockedCommand(UP)
         val backend = FakeBackend(blockedCommand = slowUp)
         var publishedState = DOWN
@@ -140,8 +140,8 @@ class TunnelOperationsTest {
         for (networkLost in listOf(false, true)) {
             operations.serialize {
                 operations.networkChangedLocked(
-                    backend, networkLost, listOf(rotating), { rotatingConfig },
-                    { resetCalls.add(it) }, { restartCalls.add(it) },
+                    backend, networkLost, rotating, { rotatingConfig },
+                    { resetCalls.add(it) }, { restarted, _ -> restartCalls.add(restarted) },
                 )
             }
         }
@@ -156,19 +156,20 @@ class TunnelOperationsTest {
         val ordinary = tunnel
         val backend = FakeBackend(UP)
         val resetCalls = mutableListOf<Tunnel>()
-        val restartCalls = mutableListOf<Tunnel>()
+        val restartCalls = mutableListOf<Pair<Tunnel, Config>>()
 
         for (networkLost in listOf(true, false)) {
             operations.serialize {
                 operations.networkChangedLocked(
-                    backend, networkLost, listOf(ordinary), { originalConfig },
-                    { resetCalls.add(it) }, { restartCalls.add(it) },
+                    backend, networkLost, ordinary, { originalConfig },
+                    { resetCalls.add(it) }, { restarted, selected -> restartCalls.add(restarted to selected) },
                 )
             }
-            assertEquals(if (networkLost) emptyList<Tunnel>() else listOf(ordinary), restartCalls)
+            if (networkLost)
+                assertTrue(restartCalls.isEmpty())
         }
 
-        assertEquals(listOf(ordinary), restartCalls)
+        assertEquals(listOf(ordinary to originalConfig), restartCalls)
         assertTrue(resetCalls.isEmpty())
     }
 
@@ -190,8 +191,8 @@ class TunnelOperationsTest {
                 operations.serialize {
                     networkEntered = true
                     operations.networkChangedLocked(
-                        backend, false, listOf(tunnel), { originalConfig },
-                        { resetCalls.add(it) }, { restartCalls.add(it) },
+                        backend, false, tunnel, { originalConfig },
+                        { resetCalls.add(it) }, { restarted, _ -> restartCalls.add(restarted) },
                     )
                 }
             }.also {
