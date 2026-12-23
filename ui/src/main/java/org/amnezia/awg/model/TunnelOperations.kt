@@ -16,7 +16,8 @@ import org.amnezia.awg.config.Config
  * Serializes manager intents across backend calls, observable updates, and persistence.
  * Enter through [serialize] once per intent. The `Locked` operations require that same critical
  * section and never reacquire it. Adapter callbacks run in the caller's context and must not
- * enter [serialize]; blocking backend calls run on [backendDispatcher].
+ * enter [serialize]; blocking backend calls run on [backendDispatcher]. A commit-time state
+ * supplier must be nonblocking and share the callback delivery context.
  */
 internal class TunnelOperations(private val backendDispatcher: CoroutineDispatcher = Dispatchers.IO) {
     private val mutex = Mutex()
@@ -28,10 +29,12 @@ internal class TunnelOperations(private val backendDispatcher: CoroutineDispatch
         tunnel: Tunnel,
         state: Tunnel.State,
         selectConfig: suspend () -> Config?,
-        commitState: suspend (Tunnel.State) -> Unit,
+        currentState: (() -> Tunnel.State)? = null,
+        commitState: (Tunnel.State) -> Unit,
     ): Tunnel.State {
         val config = selectConfig()
-        val actualState = withContext(backendDispatcher) { backend.setState(tunnel, state, config) }
+        val result = withContext(backendDispatcher) { backend.setState(tunnel, state, config) }
+        val actualState = currentState?.invoke() ?: result
         commitState(actualState)
         return actualState
     }

@@ -4,6 +4,7 @@
 package org.amnezia.awg.model
 
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -23,6 +24,7 @@ import org.junit.Test
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.CoroutineContext
 
 /**
  * Exercises the real operation gate and routing with a synchronous fake backend, no Android
@@ -34,6 +36,45 @@ class TunnelOperationsTest {
     private val originalConfig = config("ListenPort = 51820")
     private val editedConfig = config("ListenPort = 51821")
 
+    /** A DOWN callback between the IO result and Main commit must not be overwritten or saved as UP. */
+    @Test
+    fun serviceDestroyedAfterUpReturnsCommitsAndPersistsDown() = runBlocking {
+        var publishedState = DOWN
+        val tunnel = object : Tunnel {
+            override fun getName() = "test-tunnel"
+            override fun onStateChange(newState: State) {
+                publishedState = newState
+            }
+        }
+        val backend = FakeBackend()
+        lateinit var ioCommand: Runnable
+        val operations = TunnelOperations(object : CoroutineDispatcher() {
+            override fun dispatch(context: CoroutineContext, block: Runnable) {
+                ioCommand = block
+            }
+        })
+        var committed: State? = null
+        var persisted: State? = null
+        val up = launch(start = CoroutineStart.UNDISPATCHED) {
+            operations.serialize {
+                committed = operations.setStateLocked(backend, tunnel, UP, { originalConfig },
+                    currentState = { backend.getState(tunnel) }, commitState = tunnel::onStateChange)
+                persisted = publishedState
+            }
+        }
+
+        val io = Thread(ioCommand)
+        io.start()
+        io.join(WAIT_MILLIS)
+        assertFalse(io.isAlive)
+        assertEquals(UP, backend.getState(tunnel))
+        assertEquals(null, committed)
+        backend.destroyService(tunnel)
+        withTimeout(WAIT_MILLIS) { up.join() }
+
+        assertEquals(listOf(DOWN, DOWN, DOWN), listOf(publishedState, committed, persisted))
+    }
+
     /** A save must neither use the old DOWN state nor overtake the UP command. */
     @Test
     fun saveDuringSlowUpReadsActualStateAndAppliesNewConfig() = runBlocking {
@@ -43,7 +84,7 @@ class TunnelOperationsTest {
         var saveEntered = false
 
         launch(start = CoroutineStart.UNDISPATCHED) {
-            operations.serialize { operations.setStateLocked(backend, tunnel, UP, { originalConfig }, {}) }
+            operations.serialize { operations.setStateLocked(backend, tunnel, UP, { originalConfig }) {} }
         }
         val save = try {
             withTimeout(WAIT_MILLIS) { slowUp.entered.await() }
@@ -183,7 +224,7 @@ class TunnelOperationsTest {
         var networkEntered = false
 
         launch(start = CoroutineStart.UNDISPATCHED) {
-            operations.serialize { operations.setStateLocked(backend, tunnel, DOWN, { null }, {}) }
+            operations.serialize { operations.setStateLocked(backend, tunnel, DOWN, { null }) {} }
         }
         val network = try {
             withTimeout(WAIT_MILLIS) { slowDown.entered.await() }
@@ -229,6 +270,11 @@ class TunnelOperationsTest {
         val commands = CopyOnWriteArrayList<Pair<State, Config?>>()
 
         override fun getState(tunnel: Tunnel): State = state
+
+        fun destroyService(tunnel: Tunnel) {
+            state = DOWN
+            tunnel.onStateChange(DOWN)
+        }
 
         override fun setState(tunnel: Tunnel, state: State, config: Config?): State {
             commands.add(state to config)

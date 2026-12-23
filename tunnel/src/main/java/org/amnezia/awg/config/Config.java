@@ -22,6 +22,8 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
+import java.util.function.Function;
 
 import androidx.annotation.Nullable;
 
@@ -206,11 +208,22 @@ public final class Config {
      * @return the {@code Config} represented as a series of "key=value" lines
      */
     public String toAwgUserspaceString(final Map<Key, Inet4Address> endpointOverrides) {
+        return toAwgUserspaceString(peer -> peer.toAwgUserspaceString(endpointOverrides));
+    }
+
+    /** Serializes the supplied endpoint snapshots without doing DNS during serialization. */
+    public String toAwgUserspaceStringWithResolvedEndpoints(final Map<Key, Inet4Address> endpointOverrides,
+                                                          final Map<Peer, InetEndpoint> resolvedEndpoints) {
+        return toAwgUserspaceString(peer -> peer.toAwgUserspaceString(endpointOverrides,
+                () -> Optional.ofNullable(resolvedEndpoints.get(peer))));
+    }
+
+    private String toAwgUserspaceString(final Function<Peer, String> serializePeer) {
         final StringBuilder sb = new StringBuilder();
         sb.append(interfaze.toAwgUserspaceString());
         sb.append("replace_peers=true\n");
         for (final Peer peer : peers)
-            sb.append(peer.toAwgUserspaceString(endpointOverrides));
+            sb.append(serializePeer.apply(peer));
         return sb.toString();
     }
 

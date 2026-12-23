@@ -21,6 +21,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.Supplier;
 import java.util.Set;
 
 import androidx.annotation.Nullable;
@@ -234,6 +235,11 @@ public final class Peer {
      * @return the {@code Peer} represented as a series of "key=value" lines
      */
     public String toAwgUserspaceString(final Map<Key, Inet4Address> endpointOverrides) {
+        return toAwgUserspaceString(endpointOverrides, () -> endpoint.flatMap(InetEndpoint::getResolved));
+    }
+
+    String toAwgUserspaceString(final Map<Key, Inet4Address> endpointOverrides,
+                               final Supplier<Optional<InetEndpoint>> resolvedEndpoint) {
         final StringBuilder sb = new StringBuilder();
         // The order here is important: public_key signifies the beginning of a new peer.
         sb.append("public_key=").append(publicKey.toHex()).append('\n');
@@ -244,7 +250,7 @@ public final class Peer {
             sb.append("endpoint=").append(override.getHostAddress()).append(':')
                     .append(endpoint.get().getPort()).append('\n');
         else
-            endpoint.flatMap(InetEndpoint::getResolved).ifPresent(ep -> sb.append("endpoint=").append(ep).append('\n'));
+            resolvedEndpoint.get().ifPresent(ep -> sb.append("endpoint=").append(ep).append('\n'));
         persistentKeepalive.ifPresent(pk -> sb.append("persistent_keepalive_interval=").append(pk).append('\n'));
         preSharedKey.ifPresent(psk -> sb.append("preshared_key=").append(psk.toHex()).append('\n'));
         return sb.toString();

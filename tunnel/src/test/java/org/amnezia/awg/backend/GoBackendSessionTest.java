@@ -22,15 +22,18 @@ import java.util.PriorityQueue;
 import java.util.Queue;
 import java.util.concurrent.AbstractExecutorService;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Delayed;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
@@ -232,6 +235,64 @@ public class GoBackendSessionTest {
         assertEquals(NEW_HANDLE, f.owner.current().handle());
         assertEquals(List.of(OLD_A), f.owner.current().candidates().get(f.peerA));
         assertEquals(2, f.warnings.size());
+    }
+
+    /** A replacement must not submit another physical lookup for a key that is still blocked. */
+    @Test
+    public void replacementDoesNotStartDnsWhileRetiredGenerationStillResolves() throws Exception {
+        final Fixture f = new Fixture();
+        final GoBackendSession old = f.rotating(OLD_HANDLE);
+        final List<Boolean> replacementQueuedWork = new ArrayList<>();
+        f.resolver = (endpoint, cancelled) -> {
+            f.owner.close(old);
+            f.rotating(NEW_HANDLE);
+            assertNull(f.owner.submitDns(f.peerA, () -> { throw new AssertionError("duplicate startup lookup"); }));
+            f.nativeCalls.request(f.peerA, 1);
+            f.scheduler.advance(1000);
+            replacementQueuedWork.add(!f.work.isEmpty());
+            return List.of(ip(198, 51, 100, 1));
+        };
+        f.nativeCalls.request(f.peerA, 1);
+        f.scheduler.advance(1000);
+        try {
+            f.work.remove().run();
+        } finally {
+            Thread.interrupted();
+        }
+
+        assertEquals(List.of(false), replacementQueuedWork);
+        assertEquals(List.of(new Submission(NEW_HANDLE, f.peerA.toHex(), 1, "")), f.nativeCalls.submissions);
+        f.resolver = (endpoint, cancelled) -> List.of(ip(198, 51, 100, 1));
+        f.resolve(f.peerA, 2);
+        assertEquals(new Submission(NEW_HANDLE, f.peerA.toHex(), 2, NEW_A), f.nativeCalls.submissions.get(1));
+    }
+
+    /** A saturated backend returns immediately, logs a warning, and never queues another lookup. */
+    @Test
+    public void dnsRejectsNewKeysWhenThirtyTwoPhysicalWorkersAreBlocked() throws Exception {
+        final Fixture f = new Fixture();
+        final ThreadPoolExecutor pool = GoBackendSession.Owner.newDnsExecutor();
+        final GoBackendSession.Owner owner = new GoBackendSession.Owner(f.nativeCalls, f.resolver,
+                f.scheduler, pool, f.callbacks::add, (tunnel, connected) -> { },
+                (message, cause) -> f.warnings.add(message));
+        final CountDownLatch started = new CountDownLatch(32);
+        final CountDownLatch release = new CountDownLatch(1);
+        try {
+            for (int i = 0; i < 32; ++i)
+                assertNotNull(owner.submitDns(Key.fromHex(String.format("%02x", i).repeat(32)), () -> {
+                    started.countDown();
+                    release.await();
+                    return List.of();
+                }));
+            assertTrue(started.await(5, TimeUnit.SECONDS));
+            assertNull(owner.submitDns(Key.fromHex("ff".repeat(32)), () -> List.of()));
+            assertEquals(32, pool.getLargestPoolSize());
+            assertEquals(1, f.warnings.size());
+        } finally {
+            release.countDown();
+            pool.shutdownNow();
+        }
+        assertTrue(pool.awaitTermination(5, TimeUnit.SECONDS));
     }
 
     /** Worker exceptions must retain their cause and still acknowledge the unresolved token. */

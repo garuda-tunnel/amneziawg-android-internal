@@ -15,11 +15,16 @@ import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
 import java.util.concurrent.FutureTask;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.SynchronousQueue;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.function.BooleanSupplier;
 
 import androidx.annotation.Nullable;
@@ -80,6 +85,7 @@ final class GoBackendSession {
         private final Executor callbackExecutor;
         private final StatusCallback statusCallback;
         private final Warning warn;
+        private final Map<Key, DnsJob<?>> dnsJobs = new HashMap<>();
         // Keep a published generation only while it is current or its DOWN is awaiting delivery.
         private final Map<Tunnel, GoBackendSession> latestPublished = new IdentityHashMap<>();
         @Nullable private GoBackendSession active;
@@ -95,6 +101,60 @@ final class GoBackendSession {
             this.callbackExecutor = callbackExecutor;
             this.statusCallback = statusCallback;
             this.warn = warn;
+        }
+
+        /** Shares a capped, zero-queue pool between startup and re-resolution. */
+        static ThreadPoolExecutor newDnsExecutor() {
+            return new ThreadPoolExecutor(0, 32, 60_000, MILLISECONDS, new SynchronousQueue<>());
+        }
+
+        /** Returns no job if the peer already has one or the pool is saturated. */
+        @Nullable <T> Future<T> submitDns(final Key key, final Callable<T> lookup) {
+            synchronized (lock) {
+                if (dnsJobs.containsKey(key))
+                    return null;
+                final DnsJob<T> job = new DnsJob<>(key, lookup);
+                dnsJobs.put(key, job);
+                try {
+                    dnsExecutor.execute(job.task);
+                    return job.task;
+                } catch (final RejectedExecutionException e) {
+                    dnsJobs.remove(key, job);
+                    warn.log("DNS worker rejected lookup for peer " + key.toHex(), e);
+                    return null;
+                }
+            }
+        }
+
+        private final class DnsJob<T> {
+            private final FutureTask<T> task;
+            private boolean running;
+
+            private DnsJob(final Key key, final Callable<T> lookup) {
+                task = new FutureTask<>(() -> {
+                    synchronized (lock) {
+                        if (dnsJobs.get(key) != this)
+                            throw new CancellationException();
+                        running = true;
+                    }
+                    try {
+                        return lookup.call();
+                    } finally {
+                        synchronized (lock) {
+                            dnsJobs.remove(key, this);
+                        }
+                    }
+                }) {
+                    @Override
+                    protected void done() {
+                        synchronized (lock) {
+                            // Cancellation of a running Future must not release the physical slot.
+                            if (!running)
+                                dnsJobs.remove(key, DnsJob.this);
+                        }
+                    }
+                };
+            }
         }
 
         /**
@@ -206,7 +266,6 @@ final class GoBackendSession {
         private List<String> candidates;
         private long latestToken;
         @Nullable private Resolution request;
-        @Nullable private Resolution worker;
 
         private RotatingPeer(final PeerPlan plan) {
             endpoint = plan.endpoint();
@@ -218,15 +277,13 @@ final class GoBackendSession {
         private final Key key;
         private final RotatingPeer peer;
         private final long token;
-        private final FutureTask<Void> task;
+        @Nullable private Future<?> task;
         @Nullable private Future<?> deadline;
-        private boolean running;
 
         private Resolution(final Key key, final RotatingPeer peer, final long token) {
             this.key = key;
             this.peer = peer;
             this.token = token;
-            task = new FutureTask<>(() -> reportFailures("Rotation DNS worker failed", () -> resolve(this)), null);
         }
     }
 
@@ -323,11 +380,6 @@ final class GoBackendSession {
                     jobs.add(peer.request);
                     peer.request = null;
                 }
-                if (peer.worker != null) {
-                    if (!jobs.contains(peer.worker))
-                        jobs.add(peer.worker);
-                    peer.worker = null;
-                }
             }
         }
         cancel(statusPoll, false);
@@ -382,31 +434,26 @@ final class GoBackendSession {
     }
 
     private void requestResolution(final Key key, final long token) {
-        final Resolution previous;
         final Resolution job;
-        final boolean startWorker;
         synchronized (owner.lock) {
             final RotatingPeer peer = peers.get(key);
             if (owner.active != this || peer == null || peer.endpoint.isResolved() || token <= peer.latestToken)
                 return;
             peer.latestToken = token;
-            previous = peer.request;
-            if (previous != null && peer.worker == previous && !previous.running)
-                peer.worker = null;
+            if (peer.request != null)
+                cancelResolution(peer.request);
             job = new Resolution(key, peer, token);
             peer.request = job;
-            startWorker = peer.worker == null;
-            if (startWorker) {
-                peer.worker = job;
+            job.task = owner.submitDns(key, () -> {
+                reportFailures("Rotation DNS worker failed", () -> resolve(job));
+                return null;
+            });
+            if (job.task != null) {
                 job.deadline = owner.scheduler.schedule(() -> reportFailures("Rotation DNS deadline failed",
                         () -> finishResolution(job, List.of(), true, null)), DNS_TIMEOUT_MILLIS, MILLISECONDS);
             }
         }
-        if (previous != null)
-            cancelResolution(previous);
-        if (startWorker)
-            owner.dnsExecutor.execute(job.task);
-        else
+        if (job.task == null)
             finishResolution(job, List.of(), false, null);
     }
 
@@ -414,7 +461,6 @@ final class GoBackendSession {
         synchronized (owner.lock) {
             if (owner.active != this || job.peer.request != job)
                 return;
-            job.running = true;
         }
         List<String> endpoints = List.of();
         Throwable failure = null;
@@ -423,14 +469,8 @@ final class GoBackendSession {
                     owner.resolver.resolve(job.peer.endpoint, () -> isResolutionCancelled(job)));
         } catch (final RuntimeException | Error e) {
             failure = e;
-        } finally {
-            synchronized (owner.lock) {
-                // A timed-out FutureTask is done logically, but the platform lookup may still be running.
-                if (job.peer.worker == job)
-                    job.peer.worker = null;
-            }
-            finishResolution(job, endpoints, false, failure);
         }
+        finishResolution(job, endpoints, false, failure);
     }
 
     private boolean isResolutionCancelled(final Resolution job) {
@@ -447,11 +487,9 @@ final class GoBackendSession {
             if (owner.active != this || job.peer.request != job)
                 return;
             job.peer.request = null;
-            if (job.peer.worker == job && !job.running)
-                job.peer.worker = null;
         }
         if (timedOut)
-            job.task.cancel(true);
+            cancel(job.task, true);
         else
             cancel(job.deadline, false);
         if (endpoints.isEmpty() && failure == null)
@@ -479,7 +517,7 @@ final class GoBackendSession {
 
     private static void cancelResolution(final Resolution job) {
         cancel(job.deadline, false);
-        job.task.cancel(true);
+        cancel(job.task, true);
     }
 
     private static void cancel(@Nullable final Future<?> task, final boolean interrupt) {

@@ -17,6 +17,9 @@ import java.net.UnknownHostException;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.junit.Assert.assertEquals;
@@ -117,6 +120,37 @@ public class GoBackendAdaptersTest {
         } finally {
             Thread.interrupted();
         }
+    }
+
+    /** A stuck subsequent lookup gets only what is left of the one startup budget. */
+    @Test
+    public void startupBudgetIncludesPriorLookupsAndRetriesAndExpiresAtThirtySeconds() throws Exception {
+        final ManualScheduler clock = new ManualScheduler();
+        final GoBackendStartup.DnsBudget budget = new GoBackendStartup.DnsBudget(clock::now, clock::advance);
+        final InetEndpoint endpoint = InetEndpoint.parse("vpn.example.com:51820");
+        final FutureTask<List<Inet4Address>> first = new FutureTask<>(() -> List.of(ipv4(1)));
+        first.run();
+        assertEquals(List.of(ipv4(1)), budget.await(endpoint, () -> {
+            clock.advance(7000);
+            return first;
+        }));
+        budget.retry(endpoint);
+        final FutureTask<List<Inet4Address>> stuck = new FutureTask<>(List::of) {
+            @Override
+            public List<Inet4Address> get() {
+                throw new AssertionError("startup waited without a DNS deadline");
+            }
+
+            @Override
+            public List<Inet4Address> get(final long timeout, final TimeUnit unit) throws TimeoutException {
+                clock.advance(unit.toMillis(timeout));
+                throw new TimeoutException();
+            }
+        };
+        final BackendException failure = assertThrows(BackendException.class, () -> budget.await(endpoint, () -> stuck));
+        assertEquals(BackendException.Reason.DNS_RESOLUTION_FAILURE, failure.getReason());
+        assertEquals(30_000, clock.now());
+        assertTrue(stuck.isCancelled());
     }
 
     /** Missing overrides default to five seconds; uint32 range ceilings are not truncated. */

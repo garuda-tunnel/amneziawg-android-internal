@@ -20,6 +20,7 @@ import android.util.Log;
 
 import org.amnezia.awg.backend.BackendException.Reason;
 import org.amnezia.awg.backend.GoBackendSession.PeerPlan;
+import org.amnezia.awg.backend.GoBackendStartup.DnsBudget;
 import org.amnezia.awg.backend.Tunnel.State;
 import org.amnezia.awg.config.Config;
 import org.amnezia.awg.config.InetEndpoint;
@@ -37,9 +38,9 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ExecutionException;
-import java.util.concurrent.Executors;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
@@ -71,7 +72,7 @@ public final class GoBackend implements Backend {
         scheduler.setRemoveOnCancelPolicy(true);
         final Handler main = new Handler(Looper.getMainLooper());
         sessions = new GoBackendSession.Owner(new NativeCalls(), this::resolveOnUnderlyingNetwork, scheduler,
-                Executors.newCachedThreadPool(), main::post, (tunnel, connected) -> {
+                GoBackendSession.Owner.newDnsExecutor(), main::post, (tunnel, connected) -> {
                     final StatusCallback callback = statusCallback;
                     if (callback != null)
                         callback.onStatusChanged(tunnel, connected);
@@ -138,40 +139,59 @@ public final class GoBackend implements Backend {
         return session != null && session.tunnel() == tunnel ? session : null;
     }
 
-    private List<Inet4Address> resolveInitialCandidates(final InetEndpoint endpoint)
-            throws BackendException, InterruptedException {
+    private List<Inet4Address> resolveInitialCandidates(final DnsBudget budget, final Key key,
+                                                      final InetEndpoint endpoint)
+            throws BackendException, ExecutionException, InterruptedException {
         for (int attempt = 1; ; ++attempt) {
             try {
-                return GoBackendStartup.initialCandidates(endpoint, InetAddress::getAllByName);
-            } catch (final UnknownHostException e) {
+                if (endpoint.isResolved())
+                    return GoBackendStartup.initialCandidates(endpoint, InetAddress::getAllByName);
+                return budget.await(endpoint, () -> sessions.submitDns(key,
+                        () -> GoBackendStartup.initialCandidates(endpoint, InetAddress::getAllByName)));
+            } catch (final ExecutionException e) {
+                if (e.getCause() instanceof BackendException failure)
+                    throw failure;
+                if (!(e.getCause() instanceof UnknownHostException))
+                    throw e;
                 if (attempt >= DNS_RESOLUTION_RETRIES)
-                    throw new BackendException(Reason.DNS_RESOLUTION_FAILURE, endpoint.getHost());
-                logDnsRetry(endpoint);
+                    throw GoBackendStartup.dnsFailure(endpoint);
+                retryDns(budget, endpoint);
+            } catch (final UnknownHostException impossible) {
+                // Numeric endpoints do not invoke the resolver.
+                throw new IllegalStateException("Unable to parse a previously resolved endpoint", impossible);
             }
         }
     }
 
-    private void resolveOrdinaryEndpoints(final Config config, final Map<Key, PeerPlan> rotation)
-            throws BackendException, InterruptedException {
+    private Map<Peer, InetEndpoint> resolveOrdinaryEndpoints(final DnsBudget budget, final Config config,
+                                                             final Map<Key, PeerPlan> rotation)
+            throws BackendException, ExecutionException, InterruptedException {
+        final Map<Peer, InetEndpoint> resolved = new HashMap<>();
         dnsRetry: for (int i = 0; i < DNS_RESOLUTION_RETRIES; ++i) {
             for (final Peer peer : config.getPeers()) {
                 final InetEndpoint endpoint = peer.getEndpoint().orElse(null);
-                if (endpoint == null || rotation.containsKey(peer.getPublicKey()))
+                final Key key = peer.getPublicKey();
+                if (endpoint == null || rotation.containsKey(key) || resolved.containsKey(peer))
                     continue;
-                if (endpoint.getResolved().isEmpty()) {
+                final Optional<InetEndpoint> answer = endpoint.isResolved() ? Optional.of(endpoint)
+                        : budget.await(endpoint, () -> sessions.submitDns(key, endpoint::getResolved));
+                if (answer.isEmpty()) {
                     if (i == DNS_RESOLUTION_RETRIES - 1)
-                        throw new BackendException(Reason.DNS_RESOLUTION_FAILURE, endpoint.getHost());
-                    logDnsRetry(endpoint);
+                        throw GoBackendStartup.dnsFailure(endpoint);
+                    retryDns(budget, endpoint);
                     continue dnsRetry;
                 }
+                resolved.put(peer, answer.get());
             }
             break;
         }
+        return resolved;
     }
 
-    private static void logDnsRetry(final InetEndpoint endpoint) throws InterruptedException {
+    private static void retryDns(final DnsBudget budget, final InetEndpoint endpoint)
+            throws BackendException, InterruptedException {
         Log.w(TAG, "DNS host \"" + endpoint.getHost() + "\" failed to resolve; trying again");
-        Thread.sleep(1000);
+        budget.retry(endpoint);
     }
 
     /**
@@ -262,17 +282,18 @@ public final class GoBackend implements Backend {
             final long rekeyTimeout = rotating ? GoBackendStartup.rekeyTimeoutSeconds(config) : 0;
             final Map<Key, PeerPlan> plans = new HashMap<>();
             final Map<Key, Inet4Address> selected = new HashMap<>();
+            final DnsBudget budget = new DnsBudget(SystemClock::elapsedRealtime, Thread::sleep);
             for (final Peer peer : config.getPeers()) {
                 final Inet4Address target = peer.getEndpointRotationProbe().orElse(null);
                 if (target == null)
                     continue;
                 final InetEndpoint endpoint = peer.getEndpoint().orElseThrow();
-                final List<Inet4Address> candidates = resolveInitialCandidates(endpoint);
+                final List<Inet4Address> candidates = resolveInitialCandidates(budget, peer.getPublicKey(), endpoint);
                 plans.put(peer.getPublicKey(), new PeerPlan(endpoint, target, candidates));
                 selected.put(peer.getPublicKey(), candidates.get(0));
             }
-            resolveOrdinaryEndpoints(config, plans);
-            final String uapi = config.toAwgUserspaceString(selected);
+            final Map<Peer, InetEndpoint> resolved = resolveOrdinaryEndpoints(budget, config, plans);
+            final String uapi = config.toAwgUserspaceStringWithResolvedEndpoints(selected, resolved);
             service.checkAlive();
             activate(service, session, uapi, rotating);
             if (rotating) {

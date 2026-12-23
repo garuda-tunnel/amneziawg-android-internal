@@ -290,7 +290,10 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
 
     private suspend fun transitionLocked(
         backend: Backend, tunnel: ObservableTunnel, state: Tunnel.State, config: Config,
-    ): Tunnel.State = operations.setStateLocked(backend, tunnel, state, { config }) { actualState ->
+    ): Tunnel.State = operations.setStateLocked(
+        backend, tunnel, state, { config },
+        currentState = if (backend is GoBackend) ({ backend.getState(tunnel) }) else null,
+    ) { actualState ->
         if (backend is GoBackend) {
             if (actualState == Tunnel.State.UP)
                 appliedGoConfig = tunnel to config

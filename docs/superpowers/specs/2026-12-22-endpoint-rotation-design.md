@@ -80,8 +80,9 @@ The previous design inferred liveness from `rx_bytes` growth and handshake timer
 
 ### Java side
 
-- **UP:** before `establish()`, resolve each rotating peer's host with the ordinary resolver, using the existing retry, at most 16 IPv4 addresses, shuffled. No IPv4 address fails UP with `DNS_RESOLUTION_FAILURE`. UAPI is built with the first chosen address; the superseded implementation already did this. After `awgTurnOn`, hand each rotating peer's target, interface source address, and candidate list to Go.
+- **UP:** before `establish()`, one 30 s monotonic deadline covers all ordinary and rotating endpoint lookups and retries in each startup. Exceeding it fails UP with `DNS_RESOLUTION_FAILURE` even if a platform lookup remains stuck. Rotating peers use up to 16 shuffled IPv4 addresses from the ordinary resolver; no IPv4 address fails UP. UAPI uses the captured results (the first chosen address for rotating peers) without resolving again. After `awgTurnOn`, hand each rotating peer's target, interface source address, and candidate list to Go.
 - **Re-resolution on request.** Go raises a per-peer request. The Java session picks it up within about 1 s. It resolves on the underlying network, trying INTERNET + NOT_VPN networks with VALIDATED ones first, as in the superseded implementation. It does this on a worker separate from other peers and with a timeout, then hands the result to Go. An empty result or a timeout is reported to Go as "no new list".
+- **DNS worker ownership.** Startup and re-resolution share the backend owner's pool of at most 32 workers, with no queue. The owner holds one physical lookup slot per peer public key across session replacements; timeout, cancellation, and teardown do not release a still-running lookup. A request for an occupied key gets an immediate empty answer, as does saturation (which also logs a warning).
 - **Network change** (`Application.onNetworkChange`):
   - A tunnel with at least one rotating peer is not restarted. On a network-change event, Java tells Go to reset every rotating peer's miss count, so the current address gets fresh probes.
   - The event is only a hint. If it never comes, for example because Android cannot validate a network where Google is blocked, ordinary probing still finds a dead path.
@@ -96,11 +97,12 @@ The previous design inferred liveness from `rx_bytes` growth and handshake timer
 ### Lifecycle (all tunnels)
 
 - **Operations are serialized in `TunnelManager`**, the one place every user intent passes through: state changes, config saves, rename, delete, restore, network-change handling and the Always-on callback. A single coroutine mutex covers each operation from config selection through the backend call to persistence, for both backends. `VpnService.onDestroy` is backend-internal, runs on the main thread and does not take it.
+- **State commits:** the manager rechecks `GoBackend`'s in-memory state on Main immediately before committing, so the commit cannot overwrite a DOWN callback that Main already delivered with a stale UP result from IO. The root-shell backend still commits its IO result.
 - **A config save is not a power command.** Inside the mutex, `setTunnelConfig` reads the backend's actual state of the tunnel. If the tunnel is UP, it re-applies UP with the new config; either way it then persists. The UI's earlier view of the state is never passed as a command, so a save during an in-flight UP is applied after it and never turns into a DOWN.
 - **Session ownership.** One session object owns:
   - the handle, tunnel, and config;
   - the status job;
-  - the resolver workers;
+  - the logical DNS requests (physical lookup slots belong to the owner);
   - the candidate lists.
 
   Cleanup of a failed or stale startup touches only its own session. It never touches the status job or callbacks of a newer session. This matters against `onDestroy`, the one path outside the manager's mutex. An internal DOWN before a replacement UP does not stop the VPN service; this is kept from the superseded implementation.
@@ -164,6 +166,8 @@ ICMP probe criterion, per-peer probe target in `[Peer]`, three consecutive misse
   - an explicit DOWN queued behind UP;
   - a stale startup's cleanup does not stop a newer session's status job;
   - `onDestroy` during startup;
+  - `onDestroy` after the Go state command returns UP but before the manager commits or persists;
+  - startup DNS timeout and a physically blocked lookup spanning session replacement;
   - network-change reset routing.
 - **On device** (manual, recorded in the PR):
   - an idle tunnel without keepalive stays put;
