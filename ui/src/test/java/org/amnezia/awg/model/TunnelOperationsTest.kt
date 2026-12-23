@@ -19,7 +19,6 @@ import org.amnezia.awg.backend.Tunnel.State.UP
 import org.amnezia.awg.config.Config
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.concurrent.CopyOnWriteArrayList
@@ -77,7 +76,6 @@ class TunnelOperationsTest {
     @Test
     fun serviceDestroyedAfterFailedReplacementCommitsAndPersistsDown() = runBlocking {
         val main = Thread.currentThread()
-        val failure = IllegalStateException("replacement failed after rollback")
         val published = mutableListOf<State>()
         val persisted = mutableListOf<State>()
         val tunnel = object : Tunnel {
@@ -86,7 +84,7 @@ class TunnelOperationsTest {
                 published.add(newState)
             }
         }
-        val backend = object : InMemoryBackend(UP, failure) {
+        val backend = object : InMemoryBackend(UP, ReplacementFailed()) {
             override fun getState(tunnel: Tunnel): State {
                 // When the read stays on Main, deliver the queued DOWN just before the snapshot.
                 if (Thread.currentThread() === main)
@@ -112,10 +110,9 @@ class TunnelOperationsTest {
                     operations.setStateLocked(backend, tunnel, UP, { editedConfig },
                         commitState = { error("A failed replacement must not commit the requested config") })
                     error("Expected the replacement failure")
-                } catch (e: IllegalStateException) {
+                } catch (e: ReplacementFailed) {
                     operations.refreshAfterFailureLocked(backend, tunnel, e, tunnel::onStateChange)
                     persisted.add(published.last())
-                    assertSame(failure, e)
                 }
             }
         }
@@ -330,6 +327,8 @@ class TunnelOperationsTest {
         val entered = CompletableDeferred<Unit>()
         val release = CountDownLatch(1)
     }
+
+    private class ReplacementFailed : IllegalStateException()
 
     private open class FakeBackend(initialState: State = DOWN, private val blockedCommand: BlockedCommand? = null) : Backend {
         @Volatile
