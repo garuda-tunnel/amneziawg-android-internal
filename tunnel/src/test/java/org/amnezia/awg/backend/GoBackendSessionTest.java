@@ -262,6 +262,8 @@ public class GoBackendSessionTest {
 
         assertEquals(List.of(false), replacementQueuedWork);
         assertEquals(List.of(new Submission(NEW_HANDLE, f.peerA.toHex(), 1, "")), f.nativeCalls.submissions);
+        assertEquals(List.of("Rotation DNS for peer " + f.peerA.toHex()
+                + ": lookup skipped: slot busy or pool saturated"), f.warnings);
         f.resolver = (endpoint, cancelled) -> List.of(ip(198, 51, 100, 1));
         f.resolve(f.peerA, 2);
         assertEquals(new Submission(NEW_HANDLE, f.peerA.toHex(), 2, NEW_A), f.nativeCalls.submissions.get(1));
@@ -293,6 +295,23 @@ public class GoBackendSessionTest {
             pool.shutdownNow();
         }
         assertTrue(pool.awaitTermination(5, TimeUnit.SECONDS));
+    }
+
+    /** An executor failure before lookup starts must propagate without stranding the peer's slot. */
+    @Test
+    public void unexpectedDnsExecutorFailureReleasesReservedPeerKey() throws Exception {
+        final Fixture f = new Fixture();
+        final Error failure = new OutOfMemoryError("unable to create native thread");
+        f.work.onExecute = () -> { throw failure; };
+
+        assertSame(failure, assertThrows(OutOfMemoryError.class,
+                () -> f.owner.submitDns(f.peerA, () -> List.of())));
+        f.work.onExecute = () -> { };
+        final var replacement = f.owner.submitDns(f.peerA, () -> List.of(NEW_A));
+        assertNotNull(replacement);
+        f.work.remove().run();
+        assertEquals(List.of(NEW_A), replacement.get());
+        assertTrue(f.warnings.isEmpty());
     }
 
     /** Worker exceptions must retain their cause and still acknowledge the unresolved token. */
@@ -558,8 +577,9 @@ public class GoBackendSessionTest {
 
     private static class ManualExecutor extends AbstractExecutorService {
         private final Queue<Runnable> pending = new ArrayDeque<>();
+        private Runnable onExecute = () -> { };
 
-        @Override public void execute(final Runnable task) { pending.add(task); }
+        @Override public void execute(final Runnable task) { onExecute.run(); pending.add(task); }
         @Override public boolean isShutdown() { return false; }
         @Override public boolean isTerminated() { return false; }
         @Override public void shutdown() { throw new UnsupportedOperationException(); }

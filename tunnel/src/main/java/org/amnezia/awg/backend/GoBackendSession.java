@@ -118,8 +118,10 @@ final class GoBackendSession {
                 try {
                     dnsExecutor.execute(job.task);
                     return job.task;
-                } catch (final RejectedExecutionException e) {
+                } catch (final RuntimeException | Error e) {
                     dnsJobs.remove(key, job);
+                    if (!(e instanceof RejectedExecutionException))
+                        throw e;
                     warn.log("DNS worker rejected lookup for peer " + key.toHex(), e);
                     return null;
                 }
@@ -492,9 +494,13 @@ final class GoBackendSession {
             cancel(job.task, true);
         else
             cancel(job.deadline, false);
-        if (endpoints.isEmpty() && failure == null)
-            owner.warn.log("Rotation DNS for peer " + job.key.toHex()
-                    + (timedOut ? " timed out" : " yielded no usable IPv4 addresses"), null);
+        if (endpoints.isEmpty() && failure == null) {
+            final String message = "Rotation DNS for peer " + job.key.toHex();
+            if (job.task == null)
+                owner.warn.log(message + ": lookup skipped: slot busy or pool saturated", null);
+            else
+                owner.warn.log(message + (timedOut ? " timed out" : " yielded no usable IPv4 addresses"), null);
+        }
         final int result = owner.nativeCalls.submitResolution(handle, job.key.toHex(), job.token,
                 String.join(",", endpoints));
         if (result == -2)

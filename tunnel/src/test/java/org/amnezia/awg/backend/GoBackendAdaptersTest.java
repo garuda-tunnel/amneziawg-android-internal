@@ -149,6 +149,40 @@ public class GoBackendAdaptersTest {
         assertTrue(stuck.isCancelled());
     }
 
+    /** Startup retries unsubmitted work and can still use the answer when the slot frees. */
+    @Test
+    public void startupRetriesBusySlotUntilItFreesWithinBudget() throws Exception {
+        final ManualScheduler clock = new ManualScheduler();
+        final GoBackendStartup.DnsBudget budget = new GoBackendStartup.DnsBudget(clock::now, clock::advance);
+        final InetEndpoint endpoint = InetEndpoint.parse("vpn.example.com:51820");
+        final FutureTask<List<Inet4Address>> answer = new FutureTask<>(() -> List.of(ipv4(1)));
+        answer.run();
+        final List<Long> submissions = new ArrayList<>();
+
+        assertEquals(List.of(ipv4(1)), budget.await(endpoint, () -> {
+            submissions.add(clock.now());
+            return clock.now() >= 3000 ? answer : null;
+        }));
+        assertEquals(List.of(0L, 1000L, 2000L, 3000L), submissions);
+    }
+
+    /** A slot that never frees does not consume lookup attempts or extend the shared deadline. */
+    @Test
+    public void startupFailsAtThirtySecondsWhenSlotStaysBusy() throws Exception {
+        final ManualScheduler clock = new ManualScheduler();
+        final GoBackendStartup.DnsBudget budget = new GoBackendStartup.DnsBudget(clock::now, clock::advance);
+        final InetEndpoint endpoint = InetEndpoint.parse("vpn.example.com:51820");
+        final List<Long> submissions = new ArrayList<>();
+
+        final BackendException failure = assertThrows(BackendException.class, () -> budget.await(endpoint, () -> {
+            submissions.add(clock.now());
+            return null;
+        }));
+        assertEquals(BackendException.Reason.DNS_RESOLUTION_FAILURE, failure.getReason());
+        assertEquals(30_000, clock.now());
+        assertEquals(29_000L, (long) submissions.get(submissions.size() - 1));
+    }
+
     /** Empty and IPv6-only responses cannot start an IPv4 probe session. */
     @Test
     public void emptyOrIpv6OnlyInitialAnswerFailsWithDnsReason() throws Exception {

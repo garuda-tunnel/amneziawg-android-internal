@@ -42,10 +42,14 @@ final class GoBackendStartup {
 
         <T> T await(final InetEndpoint endpoint, final Supplier<Future<T>> submit)
                 throws BackendException, ExecutionException, InterruptedException {
-            remaining(endpoint);
-            final Future<T> job = submit.get();
-            if (job == null)
-                throw dnsFailure(endpoint);
+            Future<T> job;
+            do {
+                remaining(endpoint);
+                job = submit.get();
+                // No physical attempt ran; retry admission within the same startup budget.
+                if (job == null)
+                    retry(endpoint);
+            } while (job == null);
             try {
                 final T result = job.get(remaining(endpoint), MILLISECONDS);
                 remaining(endpoint);
