@@ -10,6 +10,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.amnezia.awg.backend.Backend
+import org.amnezia.awg.backend.GoBackend
 import org.amnezia.awg.backend.Statistics
 import org.amnezia.awg.backend.StatusCallback
 import org.amnezia.awg.backend.Tunnel
@@ -35,6 +36,12 @@ class TunnelOperationsTest {
     private val tunnel = FakeTunnel()
     private val originalConfig = config("ListenPort = 51820")
     private val editedConfig = config("ListenPort = 51821")
+
+    /** Dropping the real backend's opt-in would bypass the Main-time recheck in the race tests. */
+    @Test
+    fun goBackendOptsIntoInMemoryStateReads() {
+        assertTrue(Backend.InMemoryState::class.java.isAssignableFrom(GoBackend::class.java))
+    }
 
     /** A DOWN callback between the IO result and Main commit must not be overwritten or saved as UP. */
     @Test
