@@ -132,7 +132,7 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
                 serializeOnMain {
                     val backend = getBackend()
                     val present = withContext(Dispatchers.IO) { configStore.enumerate() }
-                    val running = withContext(Dispatchers.IO) { backend.runningTunnelNames }
+                    val running = operations.runningTunnelNamesLocked(backend)
                     for (name in present)
                         addToList(name, null, Tunnel.State.of(running.contains(name)))
                     lastUsedTunnel = UserKnobs.lastUsedTunnel.first()?.let { tunnelMap[it] }
@@ -174,7 +174,7 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
     private suspend fun refreshTunnelStates() = serializeOnMain {
         try {
             if (haveLoaded) {
-                val running = withContext(Dispatchers.IO) { getBackend().runningTunnelNames }
+                val running = operations.runningTunnelNamesLocked(getBackend())
                 for (tunnel in tunnelMap)
                     tunnel.onStateChanged(Tunnel.State.of(running.contains(tunnel.name)))
             }
@@ -251,7 +251,7 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
                     transitionLocked(backend, tunnel, Tunnel.State.UP, originalConfig)
                 name
             } catch (e: Exception) {
-                refreshAfterFailureLocked(backend, tunnel, e)
+                operations.refreshAfterFailureLocked(backend, tunnel, e, tunnel::onStateChange)
                 throw e
             } finally {
                 tunnelMap.add(tunnel)
@@ -273,7 +273,7 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
             val actualState = try {
                 transitionLocked(backend, tunnel, state, config ?: getTunnelConfigLocked(tunnel))
             } catch (e: Exception) {
-                refreshAfterFailureLocked(backend, tunnel, e)
+                operations.refreshAfterFailureLocked(backend, tunnel, e, tunnel::onStateChange)
                 try {
                     saveStateLocked()
                 } catch (persistence: Exception) {
@@ -290,10 +290,7 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
 
     private suspend fun transitionLocked(
         backend: Backend, tunnel: ObservableTunnel, state: Tunnel.State, config: Config,
-    ): Tunnel.State = operations.setStateLocked(
-        backend, tunnel, state, { config },
-        currentState = if (backend is GoBackend) ({ backend.getState(tunnel) }) else null,
-    ) { actualState ->
+    ): Tunnel.State = operations.setStateLocked(backend, tunnel, state, { config }) { actualState ->
         if (backend is GoBackend) {
             if (actualState == Tunnel.State.UP)
                 appliedGoConfig = tunnel to config
@@ -301,14 +298,6 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
                 appliedGoConfig = null
         }
         tunnel.onStateChanged(actualState)
-    }
-
-    private suspend fun refreshAfterFailureLocked(backend: Backend, tunnel: ObservableTunnel, failure: Exception) {
-        try {
-            getTunnelStateLocked(backend, tunnel)
-        } catch (refresh: Exception) {
-            failure.addSuppressed(refresh)
-        }
     }
 
     /** Routes network hints against the state and config at the time this intent reaches the gate. */
@@ -382,11 +371,8 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
     }
 
     suspend fun getTunnelState(tunnel: ObservableTunnel): Tunnel.State = serializeOnMain {
-        getTunnelStateLocked(getBackend(), tunnel)
+        tunnel.onStateChanged(operations.readStateLocked(getBackend(), tunnel))
     }
-
-    private suspend fun getTunnelStateLocked(backend: Backend, tunnel: ObservableTunnel): Tunnel.State =
-        tunnel.onStateChanged(withContext(Dispatchers.IO) { backend.getState(tunnel) })
 
     suspend fun getTunnelStatistics(tunnel: ObservableTunnel): Statistics = withContext(Dispatchers.Main.immediate) {
         val statistics = withContext(Dispatchers.IO) { getBackend().getStatistics(tunnel) }

@@ -18,6 +18,9 @@ import androidx.annotation.Nullable;
 
 @NonNullForAll
 public interface Backend {
+    /** State and running-name queries are in-memory reads, safe on the state callback thread. */
+    interface InMemoryState extends Backend { }
+
     /**
      * Enumerate names of currently-running tunnels.
      *

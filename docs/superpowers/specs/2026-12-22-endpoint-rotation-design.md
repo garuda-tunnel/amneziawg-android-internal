@@ -98,7 +98,7 @@ The previous design inferred liveness from `rx_bytes` growth and handshake timer
 ### Lifecycle (all tunnels)
 
 - **Operations are serialized in `TunnelManager`**, the one place every user intent passes through: state changes, config saves, rename, delete, restore, network-change handling and the Always-on callback. A single coroutine mutex covers each operation from config selection through the backend call to persistence, for both backends. `VpnService.onDestroy` is backend-internal, runs on the main thread and does not take it.
-- **State commits:** the manager rechecks `GoBackend`'s in-memory state on Main immediately before committing, so the commit cannot overwrite a DOWN callback that Main already delivered with a stale UP result from IO. The root-shell backend still commits its IO result.
+- **State commits:** `GoBackend` declares in-memory state queries. The manager reads them on Main immediately before committing a successful transition, refreshing after a failure (including rollback), or publishing a state snapshot or running-name list. These reads cannot overwrite a DOWN callback already delivered on Main with a stale IO result. Root-shell state queries stay on IO.
 - **A config save is not a power command.** Inside the mutex, `setTunnelConfig` reads the backend's actual state of the tunnel. If the tunnel is UP, it re-applies UP with the new config; either way it then persists. The UI's earlier view of the state is never passed as a command, so a save during an in-flight UP is applied after it and never turns into a DOWN.
 - **Session ownership.** One session object owns:
   - the handle, tunnel, and config;
@@ -166,7 +166,7 @@ ICMP probe criterion, per-peer probe target in `[Peer]`, three consecutive misse
   - an explicit DOWN queued behind UP;
   - a stale startup's cleanup does not stop a newer session's status job;
   - `onDestroy` during startup;
-  - `onDestroy` after the Go state command returns UP but before the manager commits or persists;
+  - `onDestroy` after the Go state command returns UP or rolls back and throws, but before the manager commits or persists;
   - startup DNS timeout and a physically blocked lookup spanning session replacement;
   - network-change reset routing.
 - **On device** (manual, recorded in the PR):

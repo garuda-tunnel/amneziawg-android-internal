@@ -54,7 +54,7 @@ import static org.amnezia.awg.GoBackend.*;
 
 /** Backend that uses the amneziawg-go userspace implementation to provide AmneziaWG tunnels. */
 @NonNullForAll
-public final class GoBackend implements Backend {
+public final class GoBackend implements Backend.InMemoryState {
     private static final int DNS_RESOLUTION_RETRIES = 10;
     private static final String TAG = "AmneziaWG/GoBackend";
     private static final Object SERVICE_LOCK = new Object();

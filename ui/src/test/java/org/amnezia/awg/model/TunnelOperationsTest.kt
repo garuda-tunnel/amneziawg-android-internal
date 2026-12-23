@@ -19,6 +19,7 @@ import org.amnezia.awg.backend.Tunnel.State.UP
 import org.amnezia.awg.config.Config
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.concurrent.CopyOnWriteArrayList
@@ -46,7 +47,7 @@ class TunnelOperationsTest {
                 publishedState = newState
             }
         }
-        val backend = FakeBackend()
+        val backend = InMemoryBackend()
         lateinit var ioCommand: Runnable
         val operations = TunnelOperations(object : CoroutineDispatcher() {
             override fun dispatch(context: CoroutineContext, block: Runnable) {
@@ -58,21 +59,88 @@ class TunnelOperationsTest {
         val up = launch(start = CoroutineStart.UNDISPATCHED) {
             operations.serialize {
                 committed = operations.setStateLocked(backend, tunnel, UP, { originalConfig },
-                    currentState = { backend.getState(tunnel) }, commitState = tunnel::onStateChange)
+                    commitState = tunnel::onStateChange)
                 persisted = publishedState
             }
         }
 
-        val io = Thread(ioCommand)
-        io.start()
-        io.join(WAIT_MILLIS)
-        assertFalse(io.isAlive)
+        runIoCommand(ioCommand)
         assertEquals(UP, backend.getState(tunnel))
         assertEquals(null, committed)
         backend.destroyService(tunnel)
         withTimeout(WAIT_MILLIS) { up.join() }
 
         assertEquals(listOf(DOWN, DOWN, DOWN), listOf(publishedState, committed, persisted))
+    }
+
+    /** A failed replacement that rolled back to UP must re-read on Main before publishing or saving. */
+    @Test
+    fun serviceDestroyedAfterFailedReplacementCommitsAndPersistsDown() = runBlocking {
+        val main = Thread.currentThread()
+        val failure = IllegalStateException("replacement failed after rollback")
+        val published = mutableListOf<State>()
+        val persisted = mutableListOf<State>()
+        val tunnel = object : Tunnel {
+            override fun getName() = "test-tunnel"
+            override fun onStateChange(newState: State) {
+                published.add(newState)
+            }
+        }
+        val backend = object : InMemoryBackend(UP, failure) {
+            override fun getState(tunnel: Tunnel): State {
+                // When the read stays on Main, deliver the queued DOWN just before the snapshot.
+                if (Thread.currentThread() === main)
+                    destroyService(tunnel)
+                return super.getState(tunnel)
+            }
+        }
+        var ioCommand: Runnable? = null
+        val operations = TunnelOperations(object : CoroutineDispatcher() {
+            override fun dispatch(context: CoroutineContext, block: Runnable) {
+                if (ioCommand == null) {
+                    ioCommand = block
+                } else {
+                    // With the old second IO hop, DOWN arrives after the snapshot but before commit.
+                    runIoCommand(block)
+                    backend.destroyService(tunnel)
+                }
+            }
+        })
+        val up = launch(start = CoroutineStart.UNDISPATCHED) {
+            operations.serialize {
+                try {
+                    operations.setStateLocked(backend, tunnel, UP, { editedConfig },
+                        commitState = { error("A failed replacement must not commit the requested config") })
+                    error("Expected the replacement failure")
+                } catch (e: IllegalStateException) {
+                    operations.refreshAfterFailureLocked(backend, tunnel, e, tunnel::onStateChange)
+                    persisted.add(published.last())
+                    assertSame(failure, e)
+                }
+            }
+        }
+        runIoCommand(checkNotNull(ioCommand))
+        assertEquals(originalConfig, backend.restoredConfig)
+        assertEquals(UP, backend.state)
+        withTimeout(WAIT_MILLIS) { up.join() }
+
+        assertEquals(listOf(DOWN, DOWN), published)
+        assertEquals(listOf(DOWN), persisted)
+        assertEquals(listOf(main), backend.stateReadThreads)
+    }
+
+    /** Keep Go's bulk state read on Main without moving root-shell queries there. */
+    @Test
+    fun runningNamesAreReadOnMainOnlyForInMemoryBackends() = runBlocking {
+        val main = Thread.currentThread()
+        val inMemory = InMemoryBackend(UP)
+        val blocking = FakeBackend(UP)
+        operations.serialize {
+            for (backend in listOf(inMemory, blocking))
+                assertEquals(setOf("test-tunnel"), operations.runningTunnelNamesLocked(backend))
+        }
+        assertEquals(listOf(main), inMemory.stateReadThreads)
+        assertFalse(blocking.stateReadThreads.single() === main)
     }
 
     /** A save must neither use the old DOWN state nor overtake the UP command. */
@@ -263,13 +331,17 @@ class TunnelOperationsTest {
         val release = CountDownLatch(1)
     }
 
-    private class FakeBackend(initialState: State = DOWN, private val blockedCommand: BlockedCommand? = null) : Backend {
+    private open class FakeBackend(initialState: State = DOWN, private val blockedCommand: BlockedCommand? = null) : Backend {
         @Volatile
         var state = initialState
             private set
         val commands = CopyOnWriteArrayList<Pair<State, Config?>>()
+        val stateReadThreads = CopyOnWriteArrayList<Thread>()
 
-        override fun getState(tunnel: Tunnel): State = state
+        override fun getState(tunnel: Tunnel): State {
+            stateReadThreads.add(Thread.currentThread())
+            return state
+        }
 
         fun destroyService(tunnel: Tunnel) {
             state = DOWN
@@ -286,11 +358,28 @@ class TunnelOperationsTest {
             return state
         }
 
-        override fun getRunningTunnelNames(): Set<String> = error("Unexpected tunnel enumeration")
+        override fun getRunningTunnelNames(): Set<String> {
+            stateReadThreads.add(Thread.currentThread())
+            return if (state == UP) setOf("test-tunnel") else emptySet()
+        }
         override fun getLastHandshake(tunnel: Tunnel): Long = error("Unexpected handshake read")
         override fun getStatistics(tunnel: Tunnel): Statistics = error("Unexpected statistics read")
         override fun getVersion(): String = error("Unexpected backend version read")
         override fun setStatusCallback(callback: StatusCallback?): Unit = error("Unexpected status subscription")
+    }
+
+    private open inner class InMemoryBackend(initialState: State = DOWN, private val replacementFailure: Exception? = null) :
+        FakeBackend(initialState), Backend.InMemoryState {
+        var restoredConfig: Config? = null
+            private set
+
+        override fun setState(tunnel: Tunnel, state: State, config: Config?): State {
+            val failure = replacementFailure ?: return super.setState(tunnel, state, config)
+            super.setState(tunnel, DOWN, null)
+            super.setState(tunnel, UP, originalConfig)
+            restoredConfig = originalConfig
+            throw failure
+        }
     }
 
     private class FakeTunnel : Tunnel {
@@ -300,5 +389,12 @@ class TunnelOperationsTest {
 
     private companion object {
         const val WAIT_MILLIS = 10_000L
+
+        fun runIoCommand(command: Runnable) {
+            val io = Thread(command)
+            io.start()
+            io.join(WAIT_MILLIS)
+            assertFalse(io.isAlive)
+        }
     }
 }

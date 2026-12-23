@@ -16,25 +16,43 @@ import org.amnezia.awg.config.Config
  * Serializes manager intents across backend calls, observable updates, and persistence.
  * Enter through [serialize] once per intent. The `Locked` operations require that same critical
  * section and never reacquire it. Adapter callbacks run in the caller's context and must not
- * enter [serialize]; blocking backend calls run on [backendDispatcher]. A commit-time state
- * supplier must be nonblocking and share the callback delivery context.
+ * enter [serialize]. In-memory state snapshots and their commits stay in the callback delivery
+ * context; blocking backend calls run on [backendDispatcher].
  */
 internal class TunnelOperations(private val backendDispatcher: CoroutineDispatcher = Dispatchers.IO) {
     private val mutex = Mutex()
 
     suspend fun <T> serialize(action: suspend () -> T): T = mutex.withLock { action() }
 
+    suspend fun runningTunnelNamesLocked(backend: Backend): Set<String> =
+        readSnapshot(backend) { backend.runningTunnelNames }
+
+    suspend fun readStateLocked(backend: Backend, tunnel: Tunnel): Tunnel.State =
+        readSnapshot(backend) { backend.getState(tunnel) }
+
+    private suspend fun <T> readSnapshot(backend: Backend, read: () -> T): T =
+        if (backend is Backend.InMemoryState) read() else withContext(backendDispatcher) { read() }
+
+    suspend fun refreshAfterFailureLocked(
+        backend: Backend, tunnel: Tunnel, failure: Exception, commitState: (Tunnel.State) -> Unit,
+    ) {
+        try {
+            commitState(readStateLocked(backend, tunnel))
+        } catch (refresh: Exception) {
+            failure.addSuppressed(refresh)
+        }
+    }
+
     suspend fun setStateLocked(
         backend: Backend,
         tunnel: Tunnel,
         state: Tunnel.State,
         selectConfig: suspend () -> Config?,
-        currentState: (() -> Tunnel.State)? = null,
         commitState: (Tunnel.State) -> Unit,
     ): Tunnel.State {
         val config = selectConfig()
         val result = withContext(backendDispatcher) { backend.setState(tunnel, state, config) }
-        val actualState = currentState?.invoke() ?: result
+        val actualState = if (backend is Backend.InMemoryState) backend.getState(tunnel) else result
         commitState(actualState)
         return actualState
     }
