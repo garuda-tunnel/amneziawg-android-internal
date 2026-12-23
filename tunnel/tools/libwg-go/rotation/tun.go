@@ -55,7 +55,6 @@ type ProbeTUN struct {
 	pending     *tunBatch
 	next        int
 	preferProbe bool
-	afterWake   func() // Test hook, set before the device-facing reader starts.
 }
 
 // WrapTUN returns inner unchanged when disabled; otherwise it starts a read pump.
@@ -201,32 +200,14 @@ func (p *ProbeTUN) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
 			return 0, os.ErrClosed
 		}
 		if probe {
-			if p.afterWake != nil {
-				p.afterWake()
+			size, emitted, err := p.readProbe(bufs[0][offset:])
+			if err != nil {
+				return 0, err
 			}
-			p.mu.Lock()
-			if p.stopping {
-				p.mu.Unlock()
-				<-p.closed
-				return 0, os.ErrClosed
-			}
-			if len(p.queue) == 0 {
-				p.mu.Unlock()
-				p.preferProbe = false
+			if !emitted {
 				continue
 			}
-			ticket := p.queue[0]
-			p.queue = p.queue[1:]
-			ticket.sent = true
-			if len(p.queue) > 0 {
-				select {
-				case p.wake <- struct{}{}:
-				default:
-				}
-			}
-			sizes[0] = copy(bufs[0][offset:], echoRequest(ticket.source, ticket.target, p.id, ticket.serial))
-			p.mu.Unlock()
-			p.preferProbe = false
+			sizes[0] = size
 			return 1, nil
 		}
 		b := p.pending
@@ -244,6 +225,31 @@ func (p *ProbeTUN) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
 		close(b.done)
 		return count, b.err
 	}
+}
+
+// readProbe consumes a claimed wake's turn, even if cancellation removed its packet.
+func (p *ProbeTUN) readProbe(buf []byte) (int, bool, error) {
+	p.mu.Lock()
+	if p.stopping {
+		p.mu.Unlock()
+		<-p.closed
+		return 0, false, os.ErrClosed
+	}
+	defer p.mu.Unlock()
+	p.preferProbe = false
+	if len(p.queue) == 0 {
+		return 0, false, nil
+	}
+	ticket := p.queue[0]
+	p.queue = p.queue[1:]
+	ticket.sent = true
+	if len(p.queue) > 0 {
+		select {
+		case p.wake <- struct{}{}:
+		default:
+		}
+	}
+	return copy(buf, echoRequest(ticket.source, ticket.target, p.id, ticket.serial)), true, nil
 }
 
 // Write removes current emitted probe replies and forwards other packets in order.

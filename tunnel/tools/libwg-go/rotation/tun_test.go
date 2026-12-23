@@ -10,11 +10,13 @@ import (
 	"net/netip"
 	"os"
 	"reflect"
+	"runtime"
 	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/amnezia-vpn/amneziawg-go/v3/device"
 	"github.com/amnezia-vpn/amneziawg-go/v3/tun"
 )
 
@@ -32,16 +34,12 @@ type fakeTUN struct {
 	writes   [][]byte
 	offset   int
 	closes   int
-	buffers  chan *byte
 }
 
 func newFakeTUN() *fakeTUN {
 	return &fakeTUN{entered: make(chan struct{}, 1), closed: make(chan struct{}), incoming: make(chan fakeBatch)}
 }
 func (f *fakeTUN) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
-	if f.buffers != nil {
-		f.buffers <- &bufs[0][0]
-	}
 	select {
 	case f.entered <- struct{}{}:
 	default:
@@ -321,21 +319,37 @@ func TestTUNShortBatchRetainsPackets(t *testing.T) {
 	}
 }
 
-// TestTUNPumpReusesBuffers prevents packet-sized allocations on every read.
-func TestTUNPumpReusesBuffers(t *testing.T) {
+// TestTUNPumpAllocatesWellBelowOnePacketPerRead guards steady-state throughput.
+func TestTUNPumpAllocatesWellBelowOnePacketPerRead(t *testing.T) {
+	const reads = 1024
 	raw := newFakeTUN()
-	raw.buffers = make(chan *byte, 3)
 	_, p := WrapTUN(raw, true, 123, time.Now)
 	defer p.Close()
-	first := <-raw.buffers
-	go func() { raw.incoming <- fakeBatch{packets: [][]byte{{1}}} }()
+	<-raw.entered // Exclude setup and the pump's first allocation.
+	stopFeeding := make(chan struct{})
+	defer close(stopFeeding)
+	go func() {
+		batch := fakeBatch{packets: [][]byte{{1}}}
+		for {
+			select {
+			case raw.incoming <- batch:
+			case <-stopFeeding:
+				return
+			}
+		}
+	}()
 	bufs := [][]byte{make([]byte, 100), make([]byte, 100)}
-	if _, err := p.Read(bufs, make([]int, 2), 0); err != nil {
-		t.Fatal(err)
+	sizes := make([]int, len(bufs))
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	for range reads {
+		if n, err := p.Read(bufs, sizes, 0); n != 1 || err != nil || bufs[0][0] != 1 {
+			t.Fatalf("read = %d, %v, data %x", n, err, bufs[0][0])
+		}
 	}
-	second := <-raw.buffers
-	if first != second {
-		t.Fatal("pump replaced packet storage after acknowledgement")
+	runtime.ReadMemStats(&after)
+	if avg := (after.TotalAlloc - before.TotalAlloc) / reads; avg >= device.MaxMessageSize/4 {
+		t.Fatalf("allocated %d bytes/read; want < %d", avg, device.MaxMessageSize/4)
 	}
 }
 
@@ -423,24 +437,17 @@ func TestTUNCanceledWakeYieldsPendingRaw(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer cancel()
-	calls := 0
-	p.afterWake = func() {
-		calls++
-		if calls == 1 {
-			cancel()
-			_, cancelNext, probeErr := p.Probe(testSource, testTarget)
-			if probeErr != nil {
-				t.Fatal(probeErr)
-			}
-			cancelNext()
-		} else {
-			_, _, probeErr := p.Probe(testSource, testTarget)
-			if probeErr != nil {
-				t.Fatal(probeErr)
-			}
-		}
+	<-p.wake // The reader claimed the wake just before the ticket was cancelled.
+	cancel()
+	if _, emitted, err := p.readProbe(bufs[0]); emitted || err != nil {
+		t.Fatalf("cancelled wake emitted a probe: %t %v", emitted, err)
 	}
+	// A new wake is now ready, but the cancelled turn must yield to the raw tail.
+	_, cancelNext, err := p.Probe(testSource, testTarget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cancelNext()
 	n, err = p.Read(bufs, sizes, 0)
 	if n != 1 || err != nil || bufs[0][0] != 2 {
 		t.Fatalf("pending raw packet lost its turn: %d %v %x", n, err, bufs[0][0])
