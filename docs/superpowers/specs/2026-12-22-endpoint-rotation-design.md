@@ -77,6 +77,7 @@ The previous design inferred liveness from `rx_bytes` growth and handshake timer
 ### Session lifetime (Go)
 
 - The per-peer goroutines and the TUN wrapper belong to the tunnel handle. `awgTurnOff` stops them, waiting a bounded time, before `device.Close`. No goroutine outlives its handle. The existing handle-table lock and non-reused handles stay.
+- The Android native build uses the pinned Go 1.25 toolchain with the Linux runtime's monotonic reads patched to `CLOCK_BOOTTIME`, so Go timers can account for suspend. Automatic toolchain switching is disabled, and the Android CI build prints the version used for `libwg-go`.
 
 ### Java side
 

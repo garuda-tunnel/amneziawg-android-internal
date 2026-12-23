@@ -31,7 +31,7 @@ jobs:
         packages: platform-tools
 
     - name: Unit tests and debug build
-      run: ./gradlew --no-daemon --stacktrace :tunnel:testDebugUnitTest :ui:testDebugUnitTest :ui:assembleDebug
+      run: ./gradlew --no-daemon --stacktrace -Pandroid.native.buildOutput=verbose :tunnel:testDebugUnitTest :ui:testDebugUnitTest :ui:assembleDebug
 
     - name: Upload test reports
       if: ${{ always() }}

@@ -144,7 +144,7 @@ diff --git a/src/runtime/sys_linux_ppc64x.s b/src/runtime/sys_linux_ppc64x.s
 index d0427a4807..05ee9fede9 100644
 --- a/src/runtime/sys_linux_ppc64x.s
 +++ b/src/runtime/sys_linux_ppc64x.s
-@@ -298,7 +298,7 @@ fallback:
+@@ -299,7 +299,7 @@ fallback:
  	JMP	return
  
  TEXT runtime·nanotime1(SB),NOSPLIT,$16-8
@@ -157,7 +157,7 @@ diff --git a/src/runtime/sys_linux_s390x.s b/src/runtime/sys_linux_s390x.s
 index 1448670b91..7d2ee3231c 100644
 --- a/src/runtime/sys_linux_s390x.s
 +++ b/src/runtime/sys_linux_s390x.s
-@@ -296,7 +296,7 @@ fallback:
+@@ -297,7 +297,7 @@ fallback:
  	RET
  
  TEXT runtime·nanotime1(SB),NOSPLIT,$32-8
