@@ -68,34 +68,27 @@ type Log struct{ Infof, Warnf func(string, ...any) }
 
 // Session owns the workers for one tunnel. Its methods are safe for concurrent use.
 type Session struct {
-	clock        Clock
-	source       netip.Addr
-	trialTimeout time.Duration
-	probe        ProbeFunc
-	apply        ApplyEndpoint
-	log          Log
-	peers        map[string]*rotationPeer
-	stop         chan struct{}
-	stopOnce     sync.Once
-	workers      sync.WaitGroup
+	clock    Clock
+	source   netip.Addr
+	probe    ProbeFunc
+	apply    ApplyEndpoint
+	log      Log
+	peers    map[string]*rotationPeer
+	stop     chan struct{}
+	stopOnce sync.Once
+	workers  sync.WaitGroup
 }
 
 // Start validates the configuration and starts one worker per peer. Probe
 // and apply must support concurrent calls across peers. The caller must stop
 // the returned session before shutting down the underlying TUN or device.
 // On error, no worker is started.
-func Start(clock Clock, source netip.Addr, rekeyTimeout time.Duration, peers []PeerConfig, probe ProbeFunc, apply ApplyEndpoint, log Log) (*Session, error) {
+func Start(clock Clock, source netip.Addr, peers []PeerConfig, probe ProbeFunc, apply ApplyEndpoint, log Log) (*Session, error) {
 	if clock == nil || probe == nil || apply == nil || !source.Is4() {
 		return nil, errors.New("rotation requires a clock, IPv4 source, probe and endpoint updater")
 	}
-	if rekeyTimeout < 0 || rekeyTimeout > time.Duration(1<<63-1)/2 {
-		return nil, errors.New("invalid rotation rekey timeout")
-	}
-	if rekeyTimeout == 0 {
-		rekeyTimeout = 5 * time.Second
-	}
 	s := &Session{
-		clock: clock, source: source, trialTimeout: max(10*time.Second, 2*rekeyTimeout),
+		clock: clock, source: source,
 		probe: probe, apply: apply, log: log, stop: make(chan struct{}),
 		peers: make(map[string]*rotationPeer, len(peers)),
 	}

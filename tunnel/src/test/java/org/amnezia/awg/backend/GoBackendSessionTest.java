@@ -113,7 +113,7 @@ public class GoBackendSessionTest {
         f.nativeCalls.result = -2;
 
         assertThrows(IllegalStateException.class, () ->
-                failed.enableRotation(ip(10, 0, 0, 1), 5, Map.of(f.peerA, f.planA)));
+                failed.enableRotation(ip(10, 0, 0, 1), Map.of(f.peerA, f.planA)));
         f.owner.close(failed);
         final TestTunnel replacement = new TestTunnel();
         final GoBackendSession live = f.publish(new Object(), replacement, NEW_HANDLE);
@@ -399,7 +399,7 @@ public class GoBackendSessionTest {
         assertEquals(List.of(NEW_A), session.candidates().get(f.peerA));
     }
 
-    /** Long rekey values and first-candidate order cross the JNI boundary unchanged. */
+    /** The native start header carries only the probe source, followed by the peer row. */
     @Test
     public void usesExactNativeStartWireFormat() throws Exception {
         final Fixture f = new Fixture();
@@ -407,11 +407,11 @@ public class GoBackendSessionTest {
         final GoBackendSession.PeerPlan literal = new GoBackendSession.PeerPlan(
                 InetEndpoint.parse("192.0.2.2:51820"), f.planB.target(), f.planB.initialCandidates());
 
-        session.enableRotation(ip(10, 0, 0, 1), 4294967295L, Map.of(f.peerB, literal));
+        session.enableRotation(ip(10, 0, 0, 1), Map.of(f.peerB, literal));
         assertFalse(session.resetRotation());
         assertTrue(f.owner.publish(session));
         assertTrue(session.resetRotation());
-        assertEquals("10.0.0.1\t4294967295\n" + f.peerB.toHex() + "\t10.0.0.3\t0\t" + OLD_B + "\n", f.nativeCalls.spec);
+        assertEquals("10.0.0.1\n" + f.peerB.toHex() + "\t10.0.0.3\t0\t" + OLD_B + "\n", f.nativeCalls.spec);
         assertEquals(List.of(OLD_HANDLE), f.nativeCalls.resets);
     }
 
@@ -489,7 +489,7 @@ public class GoBackendSessionTest {
 
         private GoBackendSession rotating(final int handle) {
             final GoBackendSession session = begin(new Object(), new TestTunnel(), handle);
-            session.enableRotation(ip(10, 0, 0, 1), 5, Map.of(peerA, planA, peerB, planB));
+            session.enableRotation(ip(10, 0, 0, 1), Map.of(peerA, planA, peerB, planB));
             assertTrue(owner.publish(session));
             scheduler.advance(0);
             return session;

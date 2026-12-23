@@ -337,10 +337,10 @@ final class GoBackendSession {
     }
 
     /** Starts native rotation for this pending handle after protection and before publication. */
-    void enableRotation(final Inet4Address source, final long rekeyTimeoutSeconds, final Map<Key, PeerPlan> plans) {
+    void enableRotation(final Inet4Address source, final Map<Key, PeerPlan> plans) {
         final Map<Key, RotatingPeer> rotating = new HashMap<>();
         final StringBuilder spec = new StringBuilder()
-                .append(source.getHostAddress()).append('\t').append(rekeyTimeoutSeconds).append('\n');
+                .append(source.getHostAddress()).append('\n');
         plans.forEach((key, plan) -> {
             final RotatingPeer peer = new RotatingPeer(plan);
             rotating.put(key, peer);

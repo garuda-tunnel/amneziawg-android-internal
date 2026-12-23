@@ -17,7 +17,7 @@ import (
 )
 
 const controlKey = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-const controlHeader = "198.51.100.1\t5\n"
+const controlHeader = "198.51.100.1\n"
 const controlRow = controlKey + "\t198.51.100.11\t1\t192.0.2.1:51820\n"
 const controlSpec = controlHeader + controlRow
 
@@ -31,9 +31,8 @@ func TestControlRejectsMalformedStartWithoutWork(t *testing.T) {
 	}
 	for _, tt := range []struct{ name, spec string }{
 		{"empty", controlHeader},
-		{"source", strings.Replace(controlSpec, "198.51.100.1\t", "::1\t", 1)},
-		{"timeout sign", strings.Replace(controlSpec, "\t5\n", "\t+5\n", 1)},
-		{"timeout overflow", strings.Replace(controlSpec, "\t5\n", "\t4294967296\n", 1)},
+		{"source", strings.Replace(controlSpec, "198.51.100.1\n", "::1\n", 1)},
+		{"legacy header", "198.51.100.1\t4294967295\n" + controlRow},
 		{"key length", controlHeader + controlRow[1:]},
 		{"key uppercase", controlHeader + strings.ToUpper(controlKey) + controlRow[len(controlKey):]},
 		{"key hex digit", controlHeader + "g" + controlRow[1:]},

@@ -6,10 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
-	"strconv"
 	"strings"
 	"sync"
-	"time"
 )
 
 // ErrControlNotLive reports that there is no active rotation session.
@@ -40,12 +38,11 @@ func NewControl(clock Clock, probe ProbeFunc, stopPump func() error, apply Apply
 // Start validates the entire ASCII spec before starting any peer. The wire
 // format is one header followed by one or more peer rows:
 //
-//	<source IPv4> TAB <RekeyTimeout seconds> LF
+//	<source IPv4> LF
 //	<public key> TAB <target IPv4> TAB <DNS flag> TAB <candidates> LF
 //
 // TAB and LF are literal bytes (0x09 and 0x0a); the final LF is mandatory.
-// The timeout is an unsigned 32-bit decimal number of seconds (0 selects the
-// default). Each key is exactly 64 lowercase hexadecimal digits. The DNS flag
+// Each key is exactly 64 lowercase hexadecimal digits. The DNS flag
 // is 0 for a literal endpoint (one candidate) or 1 for DNS resolution.
 // Candidates are 1–16 comma-separated numeric IPv4:port pairs, without spaces
 // and with the same nonzero port. The first candidate must already be applied.
@@ -61,11 +58,11 @@ func (c *Control) Start(spec string) error {
 	if c.session != nil {
 		return errors.New("rotation already started")
 	}
-	source, timeout, peers, err := parseRotationSpec(spec)
+	source, peers, err := parseRotationSpec(spec)
 	if err != nil {
 		return err
 	}
-	session, err := Start(c.clock, source, timeout, peers, c.probe, c.apply, c.log)
+	session, err := Start(c.clock, source, peers, c.probe, c.apply, c.log)
 	if err != nil {
 		return err
 	}
@@ -164,42 +161,40 @@ func (c *Control) Stop() error {
 	return c.stopErr
 }
 
-func parseRotationSpec(spec string) (netip.Addr, time.Duration, []PeerConfig, error) {
+func parseRotationSpec(spec string) (netip.Addr, []PeerConfig, error) {
 	spec, terminated := strings.CutSuffix(spec, "\n")
 	header, rows, hasPeers := strings.Cut(spec, "\n")
 	if !terminated || !hasPeers {
-		return netip.Addr{}, 0, nil, errors.New("rotation spec requires a header and at least one terminated peer row")
+		return netip.Addr{}, nil, errors.New("rotation spec requires a header and at least one terminated peer row")
 	}
-	sourceText, timeoutText, separated := strings.Cut(header, "\t")
-	source, ipErr := netip.ParseAddr(sourceText)
-	seconds, timeoutErr := strconv.ParseUint(timeoutText, 10, 32)
-	if !separated || ipErr != nil || !source.Is4() || timeoutErr != nil {
-		return netip.Addr{}, 0, nil, errors.New("invalid rotation header")
+	source, ipErr := netip.ParseAddr(header)
+	if ipErr != nil || !source.Is4() {
+		return netip.Addr{}, nil, errors.New("invalid rotation header")
 	}
 	var peers []PeerConfig
 	for row := range strings.SplitSeq(rows, "\n") {
 		fields := strings.SplitN(row, "\t", 4)
 		if len(fields) != 4 || !validPublicKey(fields[0]) || (fields[2] != "0" && fields[2] != "1") {
-			return netip.Addr{}, 0, nil, errors.New("invalid rotation peer fields")
+			return netip.Addr{}, nil, errors.New("invalid rotation peer fields")
 		}
 		target, err := netip.ParseAddr(fields[1])
 		if err != nil || !target.Is4() {
-			return netip.Addr{}, 0, nil, errors.New("invalid rotation target IPv4 address")
+			return netip.Addr{}, nil, errors.New("invalid rotation target IPv4 address")
 		}
 		candidates, err := parseCandidateList(fields[3], 0)
 		if err != nil {
-			return netip.Addr{}, 0, nil, err
+			return netip.Addr{}, nil, err
 		}
 		resolve := fields[2] == "1"
 		if !resolve && len(candidates) != 1 {
-			return netip.Addr{}, 0, nil, errors.New("literal rotation endpoint requires exactly one candidate")
+			return netip.Addr{}, nil, errors.New("literal rotation endpoint requires exactly one candidate")
 		}
 		// The key is the only retained text; detach it from the JNI buffer.
 		peers = append(peers, PeerConfig{PublicKeyHex: strings.Clone(fields[0]), Target: target, Candidates: candidates, Resolve: resolve})
 	}
 	// Session.Start additionally rejects duplicate keys and targets before
 	// launching any workers.
-	return source, time.Duration(seconds) * time.Second, peers, nil
+	return source, peers, nil
 }
 
 func validPublicKey(key string) bool {

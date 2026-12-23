@@ -3,14 +3,10 @@
 package org.amnezia.awg.backend;
 
 import org.amnezia.awg.backend.GoBackendSessionTest.ManualScheduler;
-import org.amnezia.awg.config.BadConfigException;
-import org.amnezia.awg.config.Config;
 import org.amnezia.awg.config.InetEndpoint;
 
 import org.junit.Test;
 
-import java.io.BufferedReader;
-import java.io.StringReader;
 import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.net.UnknownHostException;
@@ -153,22 +149,6 @@ public class GoBackendAdaptersTest {
         assertTrue(stuck.isCancelled());
     }
 
-    /** Missing overrides default to five seconds; uint32 range ceilings are not truncated. */
-    @Test
-    public void usesDefaultAndExplicitRekeyTimeoutCeiling() throws Exception {
-        assertEquals(5, GoBackendStartup.rekeyTimeoutSeconds(config("")));
-        assertEquals(4294967295L, GoBackendStartup.rekeyTimeoutSeconds(config("RekeyTimeout=20-4294967295\n")));
-    }
-
-    /** A malformed rotation timeout is a typed config error at RekeyTimeout. */
-    @Test
-    public void malformedRekeyTimeoutIdentifiesConfigField() {
-        final BadConfigException error = assertThrows(BadConfigException.class,
-                () -> GoBackendStartup.rekeyTimeoutSeconds(config("RekeyTimeout=7-3\n")));
-        assertEquals(BadConfigException.Location.REKEY_TIMEOUT, error.getLocation());
-        assertEquals(BadConfigException.Reason.INVALID_NUMBER, error.getReason());
-    }
-
     /** Empty and IPv6-only responses cannot start an IPv4 probe session. */
     @Test
     public void emptyOrIpv6OnlyInitialAnswerFailsWithDnsReason() throws Exception {
@@ -217,11 +197,6 @@ public class GoBackendAdaptersTest {
 
         assertEquals(List.of(5, 6), protectedSockets);
         assertEquals(2, warnings.size());
-    }
-
-    private static Config config(final String extra) throws Exception {
-        return Config.parse(new BufferedReader(new StringReader(
-                "[Interface]\nPrivateKey=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n" + extra)));
     }
 
     private static Inet4Address ipv4(final int last) throws UnknownHostException {

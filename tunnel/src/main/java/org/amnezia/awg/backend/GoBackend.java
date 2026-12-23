@@ -279,7 +279,6 @@ public final class GoBackend implements Backend {
         final GoBackendSession session = service.register(this, tunnel, config);
         try {
             final boolean rotating = config.hasEndpointRotationProbe();
-            final long rekeyTimeout = rotating ? GoBackendStartup.rekeyTimeoutSeconds(config) : 0;
             final Map<Key, PeerPlan> plans = new HashMap<>();
             final Map<Key, Inet4Address> selected = new HashMap<>();
             final DnsBudget budget = new DnsBudget(SystemClock::elapsedRealtime, Thread::sleep);
@@ -300,7 +299,7 @@ public final class GoBackend implements Backend {
                 final Inet4Address source = config.getInterface().getAddresses().stream()
                         .map(InetNetwork::getAddress).filter(Inet4Address.class::isInstance)
                         .map(Inet4Address.class::cast).findFirst().orElseThrow();
-                session.enableRotation(source, rekeyTimeout, plans);
+                session.enableRotation(source, plans);
             }
             if (!sessions.publish(session))
                 throw new IllegalStateException("VPN session stopped during startup");

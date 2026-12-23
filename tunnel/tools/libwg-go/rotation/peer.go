@@ -12,6 +12,7 @@ import (
 const (
 	healthyInterval = 30 * time.Second
 	probeTimeout    = 5 * time.Second
+	trialTimeout    = 10 * time.Second
 	maxMisses       = 3
 	initialBackoff  = 5 * time.Second
 	maxBackoff      = 60 * time.Second
@@ -111,12 +112,12 @@ func (p *rotationPeer) scan(candidates []netip.AddrPort, start, count int) bool 
 	return true
 }
 
-// The first trial has a longer deadline. After any success, probes return to
-// the healthy schedule; a missed probe starts confirmation without an idle gap.
+// The first trial probe has a 10s deadline followed by 5s confirmations.
+// A success returns to the healthy schedule; a miss starts confirmation without an idle gap.
 // The return value is true after three misses and false after a reset or stop.
 func (p *rotationPeer) probeAddress() bool {
 	s := p.session
-	timeout := s.trialTimeout
+	timeout := trialTimeout
 	for misses := 0; misses < maxMisses; {
 		if !p.ready() {
 			return false

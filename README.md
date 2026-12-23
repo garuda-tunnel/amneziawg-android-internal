@@ -32,7 +32,7 @@ This fork lets a peer move between the public IPv4 addresses of its server when 
 
 - **Healthy:** one probe every 30 s with a 5 s reply deadline.
 - **Confirming:** after a miss, two more probes 5 s apart. Three consecutive misses mean the address is dead; worst-case detection is about 45 s.
-- **Trial** after a switch: the first probe goes out immediately with a deadline of `max(10 s, 2 × RekeyTimeout)` to leave room for a WireGuard handshake (`RekeyTimeout` is the upper bound of the `[Interface]` override when set, else 5 s). After that, probes every 5 s with a 5 s deadline. Three misses move to the next address; a reply returns the peer to healthy.
+- **Trial** after start, a switch, or a reset: the first probe goes out immediately with a fixed 10 s deadline, followed by up to two confirmations with 5 s deadlines. Three misses move to the next address; a reply returns the peer to healthy.
 - **Backoff:** after every address failed once, the client waits 5, 10, 20, 40, then 60 s (cap) before the next round. The delay resets when an address passes its trial.
 - **Candidates:** after the last address of the list, the client asks for a fresh DNS resolution on the underlying network. An empty answer or a timeout keeps the old list. When all addresses are dead, the client keeps cycling silently and the tunnel stays "connected".
 - A switch changes only the peer's endpoint in place (`IpcSet`): the keys and the session are kept, the client's source port is kept, and there is no forced handshake, teardown, VPN interface flap or per-probe log line.

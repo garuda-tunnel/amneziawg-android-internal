@@ -110,12 +110,12 @@ func enginePeer(n int, candidates ...netip.AddrPort) PeerConfig {
 	}
 }
 
-func startEngine(t *testing.T, rekey time.Duration, apply ApplyEndpoint, peers ...PeerConfig) *engineHarness {
+func startEngine(t *testing.T, apply ApplyEndpoint, peers ...PeerConfig) *engineHarness {
 	t.Helper()
-	return startEngineWithProbeError(t, rekey, apply, nil, peers...)
+	return startEngineWithProbeError(t, apply, nil, peers...)
 }
 
-func startEngineWithProbeError(t *testing.T, rekey time.Duration, apply ApplyEndpoint, probeError error, peers ...PeerConfig) *engineHarness {
+func startEngineWithProbeError(t *testing.T, apply ApplyEndpoint, probeError error, peers ...PeerConfig) *engineHarness {
 	t.Helper()
 	h := &engineHarness{
 		t: t, clock: &engineClock{now: engineEpoch, timers: make(map[*engineTimer]time.Time)},
@@ -129,7 +129,7 @@ func startEngineWithProbeError(t *testing.T, rekey time.Duration, apply ApplyEnd
 		applied.Store(p.Target, p.Candidates[0])
 	}
 	var err error
-	h.session, err = Start(h.clock, engineSource, rekey, peers, func(source, target netip.Addr) (<-chan ProbeReply, func(), error) {
+	h.session, err = Start(h.clock, engineSource, peers, func(source, target netip.Addr) (<-chan ProbeReply, func(), error) {
 		endpoint, ok := applied.Load(target)
 		if source != engineSource || !ok {
 			t.Errorf("unexpected probe from %v to %v", source, target)
@@ -252,7 +252,7 @@ func checkRetired(t *testing.T, p engineProbe) {
 func TestHealthyConfirmingAndRecovery(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		p := enginePeer(1, engineA, engineB)
-		h := startEngine(t, 0, nil, p)
+		h := startEngine(t, nil, p)
 		h.reply(h.takeProbe(p, engineA, 0))
 		h.at(30*time.Second - time.Nanosecond)
 		h.noProbeOrUpdate()
@@ -278,7 +278,7 @@ func TestHealthyConfirmingAndRecovery(t *testing.T) {
 func TestThreeMissesStartTrialAndRejectRetiredReply(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		p := enginePeer(1, engineA, engineB)
-		h := startEngine(t, 0, nil, p)
+		h := startEngine(t, nil, p)
 		h.reply(h.takeProbe(p, engineA, 0))
 		var stale engineProbe
 		for _, seconds := range []time.Duration{30, 35, 40} {
@@ -305,44 +305,33 @@ func TestThreeMissesStartTrialAndRejectRetiredReply(t *testing.T) {
 	})
 }
 
-// TestTrialDeadlinesAndThreeMisses pins both branches of the first deadline
-// and proves only the first probe gets a handshake-sized window.
+// TestTrialDeadlinesAndThreeMisses pins the first 10s deadline, 5s
+// confirmations, and next-address selection after the third miss.
 func TestTrialDeadlinesAndThreeMisses(t *testing.T) {
-	for _, tc := range []struct{ rekey, want time.Duration }{{0, 10}, {2, 10}, {5, 10}, {8, 16}} {
-		t.Run(fmt.Sprint(tc.rekey*time.Second), func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				p := enginePeer(1, engineA, engineB, engineC)
-				h := startEngine(t, tc.rekey*time.Second, nil, p)
-				h.takeProbe(p, engineA, 0)
-				deadline := tc.want * time.Second
-				for _, offset := range []time.Duration{deadline, deadline + 5*time.Second} {
-					h.at(offset - time.Nanosecond)
-					h.noProbeOrUpdate()
-					h.at(offset)
-					h.takeProbe(p, engineA, offset)
-					h.noProbeOrUpdate()
-				}
-				switched := deadline + 10*time.Second
-				h.at(switched - time.Nanosecond)
+	synctest.Test(t, func(t *testing.T) {
+		p := enginePeer(1, engineA, engineB, engineC)
+		h := startEngine(t, nil, p)
+		h.takeProbe(p, engineA, 0)
+		for _, trial := range []struct {
+			start    time.Duration
+			endpoint netip.AddrPort
+			next     netip.AddrPort
+		}{{0, engineA, engineB}, {20 * time.Second, engineB, engineC}} {
+			for _, offset := range []time.Duration{10 * time.Second, 15 * time.Second} {
+				h.at(trial.start + offset - time.Nanosecond)
 				h.noProbeOrUpdate()
-				h.at(switched)
-				h.update(p, engineB)
-				h.takeProbe(p, engineB, switched)
-				for _, offset := range []time.Duration{deadline, deadline + 5*time.Second} {
-					h.at(switched + offset - time.Nanosecond)
-					h.noProbeOrUpdate()
-					h.at(switched + offset)
-					h.takeProbe(p, engineB, switched+offset)
-					h.noProbeOrUpdate()
-				}
-				h.at(2*switched - time.Nanosecond)
+				h.at(trial.start + offset)
+				h.takeProbe(p, trial.endpoint, trial.start+offset)
 				h.noProbeOrUpdate()
-				h.at(2 * switched)
-				h.update(p, engineC)
-				h.takeProbe(p, engineC, 2*switched)
-			})
-		})
-	}
+			}
+			switched := trial.start + 20*time.Second
+			h.at(switched - time.Nanosecond)
+			h.noProbeOrUpdate()
+			h.at(switched)
+			h.update(p, trial.next)
+			h.takeProbe(p, trial.next, switched)
+		}
+	})
 }
 
 // TestTrialReplyUsesArrivalTime covers a deadline and reply delivery racing.
@@ -365,7 +354,7 @@ func TestTrialReplyUsesArrivalTime(t *testing.T) {
 				sent := make(chan time.Time, 4)
 				firstReply := make(chan ProbeReply, 1)
 				p := enginePeer(1, engineA)
-				s, err := Start(h.clock, engineSource, 0, []PeerConfig{p}, func(_, _ netip.Addr) (<-chan ProbeReply, func(), error) {
+				s, err := Start(h.clock, engineSource, []PeerConfig{p}, func(_, _ netip.Addr) (<-chan ProbeReply, func(), error) {
 					now := h.clock.Now()
 					sent <- now
 					if tc.direct && now.Equal(engineEpoch) {
@@ -424,7 +413,7 @@ func TestProbeStartErrorWarnsOncePerAddress(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		p := enginePeer(1, engineA, engineB)
 		probeErr := errors.New("probe already outstanding")
-		h := startEngineWithProbeError(t, 0, nil, probeErr, p)
+		h := startEngineWithProbeError(t, nil, probeErr, p)
 		for _, endpoint := range []netip.AddrPort{engineA, engineB} {
 			start := h.clock.Now().Sub(engineEpoch)
 			h.takeProbe(p, endpoint, start)
@@ -453,7 +442,7 @@ func TestProbeStartErrorWarnsOncePerAddress(t *testing.T) {
 func TestApplyFailureDoesNotProbeFailedCandidate(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		p := enginePeer(1, engineA, engineB, engineC)
-		h := startEngine(t, 0, func(_ string, endpoint netip.AddrPort) error {
+		h := startEngine(t, func(_ string, endpoint netip.AddrPort) error {
 			if endpoint == engineB {
 				return errors.New("endpoint rejected")
 			}
@@ -487,7 +476,7 @@ func testStopJoinsNativeApply(t *testing.T) {
 		unblock := make(chan struct{})
 		release := sync.OnceFunc(func() { close(unblock) })
 		defer release()
-		h := startEngine(t, 0, func(key string, _ netip.AddrPort) error {
+		h := startEngine(t, func(key string, _ netip.AddrPort) error {
 			if key == p.PublicKeyHex {
 				<-unblock
 			}
@@ -535,7 +524,7 @@ func testResolutionDoesNotHoldOtherPeer(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		p, q := enginePeer(1, engineA), enginePeer(2, engineB, engineC)
 		p.Resolve = true
-		h := startEngine(t, 0, nil, p, q)
+		h := startEngine(t, nil, p, q)
 		for _, seconds := range []time.Duration{0, 10, 15} {
 			at := seconds * time.Second
 			h.at(at)
@@ -610,7 +599,7 @@ func TestResolutionBackoffAndCap(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			p := enginePeer(1, engineA)
 			p.Resolve = true
-			h := startEngine(t, 0, nil, p)
+			h := startEngine(t, nil, p)
 			var at time.Duration
 			var previous ResolveRequest
 			for i, delay := range []time.Duration{5, 10, 20, 40, 60, 60} {
@@ -672,7 +661,7 @@ func TestResolutionBackoffAndCap(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			p := enginePeer(1, engineA)
 			p.Resolve = true
-			h := startEngine(t, 0, nil, p)
+			h := startEngine(t, nil, p)
 			h.missThree(p, engineA, 0)
 			h.at(20 * time.Second)
 			req := h.request(p)
@@ -710,7 +699,7 @@ func TestResolutionBackoffAndCap(t *testing.T) {
 	t.Run("literal skips resolution", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			p := enginePeer(1, engineA)
-			h := startEngine(t, 0, nil, p)
+			h := startEngine(t, nil, p)
 			h.missThree(p, engineA, 0)
 			h.at(20 * time.Second)
 			h.noRequests()
@@ -730,7 +719,7 @@ func TestResolutionWithNoFreshCandidatesRestartsAtFirstAddress(t *testing.T) {
 		t.Run(result, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				p := enginePeer(1, engineA, engineB)
-				h := startEngine(t, 0, nil, p)
+				h := startEngine(t, nil, p)
 				h.missThree(p, engineA, 0)
 				h.at(20 * time.Second)
 				h.update(p, engineB)
@@ -772,7 +761,7 @@ func TestNetworkResetRetiresPendingWork(t *testing.T) {
 	t.Run("probe and scan position", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			p := enginePeer(1, engineA, engineB, engineC)
-			h := startEngine(t, 0, nil, p)
+			h := startEngine(t, nil, p)
 			h.missThree(p, engineA, 0)
 			h.at(20 * time.Second)
 			h.update(p, engineB)
@@ -806,7 +795,7 @@ func TestNetworkResetRetiresPendingWork(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			p := enginePeer(1, engineA)
 			p.Resolve = true
-			h := startEngine(t, 0, nil, p)
+			h := startEngine(t, nil, p)
 			h.missThree(p, engineA, 0)
 			h.at(20 * time.Second)
 			retired := h.request(p)
@@ -835,7 +824,7 @@ func TestNetworkResetRetiresPendingWork(t *testing.T) {
 			unblock := make(chan struct{})
 			release := sync.OnceFunc(func() { close(unblock) })
 			defer release()
-			h := startEngine(t, 0, func(_ string, _ netip.AddrPort) error {
+			h := startEngine(t, func(_ string, _ netip.AddrPort) error {
 				<-unblock
 				return nil
 			}, p)
@@ -859,7 +848,7 @@ func TestNetworkResetRetiresPendingWork(t *testing.T) {
 	t.Run("retains the backoff level", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			p := enginePeer(1, engineA)
-			h := startEngine(t, 0, nil, p)
+			h := startEngine(t, nil, p)
 			h.missThree(p, engineA, 0)
 			h.at(20 * time.Second)
 			h.at(22 * time.Second)

@@ -212,7 +212,7 @@ func configurePeer(t *testing.T, dev *device.Device, key string, port bindtest.C
 
 func (p *testPair) start(t *testing.T, probe ProbeFunc) *Session {
 	t.Helper()
-	session, err := Start(p.clock, p.client.ip, 0, []PeerConfig{{
+	session, err := Start(p.clock, p.client.ip, []PeerConfig{{
 		PublicKeyHex: p.responder.key, Target: p.responder.ip, Candidates: []netip.AddrPort{firstEndpoint, secondEndpoint},
 	}}, probe, func(key string, addr netip.AddrPort) error {
 		if err := SetEndpoint(p.client.dev, key, addr.String()); err != nil {

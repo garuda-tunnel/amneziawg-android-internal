@@ -67,7 +67,7 @@ The previous design inferred liveness from `rx_bytes` growth and handshake timer
 - Timings are fixed constants, to be tuned later:
   - **Healthy:** one probe every 30 s, with a 5 s reply deadline.
   - **Confirming:** after a miss, up to two more probes 5 s apart. Three consecutive misses mean the address is dead. Worst-case detection is about 45 s.
-  - **Trial** after a switch: the first probe is sent immediately with a deadline of `max(10 s, 2 × RekeyTimeout)`, which leaves room for a WireGuard handshake. `RekeyTimeout` is the interface override's upper bound, or 5 s when unset. amneziawg-go rate-limits initiations to one per `RekeyTimeout`, across endpoint changes too. After that, probes go every 5 s with a 5 s deadline. A matching reply means success and the peer returns to healthy. Three consecutive misses move to the next address.
+  - **Trial** after start, a switch, or a reset: the first probe is sent immediately with a fixed 10 s deadline, followed by up to two confirmations with 5 s deadlines. A matching reply returns the peer to healthy. Three consecutive misses move to the next address. The interface's `RekeyTimeout` does not affect rotation.
   - **Backoff** after a full failed round: 5, 10, 20, 40, then 60 s (cap). It resets when an address passes its trial.
 - **Next address:** the peer cycles through its shuffled candidate list, at most 16 addresses taken from one resolution. After the last address, it asks Java for a fresh resolution, then applies backoff. If no fresh list arrives, it keeps the old list. A literal IPv4 `Endpoint` is a one-element list that is never re-resolved.
 - **Endpoint update result.** Applying an address uses `IpcSet` only, with no forced handshake initiation; probe traffic triggers the handshake. If `IpcSet` fails, the address was not applied. This is logged and treated as a failed trial of that address, separate from a probe failure. The "applied endpoint" shown to the user is always read back from amneziawg-go.
@@ -145,7 +145,6 @@ ICMP probe criterion, per-peer probe target in `[Peer]`, three consecutive misse
 - The operation mutex in `TunnelManager`, with the save reading the actual state, as the fix for the save race. It replaces a backend lock.
 - No probe pause while offline; the earlier discussion had one, dropped after the builder check because the signal is unreliable.
 - A probe key on a repeated public-key section is rejected.
-- Trial deadline scales with `RekeyTimeout`.
 - Stalls in shared native work are outside the guarantees. Return-path symmetry is a deployment requirement. Rotation is the sole endpoint writer.
 - The two upstream `BadConfigExceptionTest` cases: no `@Ignore`. Determine the intended contract from upstream history, then fix the fixture or the parser accordingly, and document the choice.
 - CI runs `go test -race` for the rotation package.

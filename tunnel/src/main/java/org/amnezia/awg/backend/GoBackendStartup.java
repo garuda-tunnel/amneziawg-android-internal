@@ -2,9 +2,6 @@
 
 package org.amnezia.awg.backend;
 
-import org.amnezia.awg.config.Attribute;
-import org.amnezia.awg.config.BadConfigException;
-import org.amnezia.awg.config.Config;
 import org.amnezia.awg.config.InetEndpoint;
 import org.amnezia.awg.util.NonNullForAll;
 
@@ -76,19 +73,6 @@ final class GoBackendStartup {
 
     static BackendException dnsFailure(final InetEndpoint endpoint) {
         return new BackendException(BackendException.Reason.DNS_RESOLUTION_FAILURE, endpoint.getHost());
-    }
-
-    /** Reads the rotating rekey timeout in seconds, or defaults to 5 when absent. */
-    static long rekeyTimeoutSeconds(final Config config) throws BadConfigException {
-        final String override = config.getInterface().getRekeyTimeout().orElse(null);
-        if (override == null)
-            return 5;
-        try {
-            return Attribute.parseUintRangeUpperBound(override);
-        } catch (final NumberFormatException e) {
-            throw new BadConfigException(BadConfigException.Section.INTERFACE,
-                    BadConfigException.Location.REKEY_TIMEOUT, override, e);
-        }
     }
 
     /** Resolves and shuffles the capped, distinct starting IPv4 addresses; empty fails startup. */
