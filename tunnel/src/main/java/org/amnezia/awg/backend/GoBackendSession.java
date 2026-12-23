@@ -75,6 +75,9 @@ final class GoBackendSession {
         void log(String message, @Nullable Throwable cause);
     }
 
+    /** An admitted job, or a refusal reason for the caller to report. */
+    record DnsAdmission<T>(@Nullable Future<T> job, @Nullable String refusal) { }
+
     /** Serializes ownership, not native I/O. Executors live for the backend, not for a session. */
     static final class Owner {
         private final Object lock = new Object();
@@ -108,22 +111,21 @@ final class GoBackendSession {
             return new ThreadPoolExecutor(0, 32, 60_000, MILLISECONDS, new SynchronousQueue<>());
         }
 
-        /** Returns no job if the peer already has one or the pool is saturated. */
-        @Nullable <T> Future<T> submitDns(final Key key, final Callable<T> lookup) {
+        /** Admits work without waiting; callers decide how to report or retry refusals. */
+        <T> DnsAdmission<T> submitDns(final Key key, final Callable<T> lookup) {
             synchronized (lock) {
                 if (dnsJobs.containsKey(key))
-                    return null;
+                    return new DnsAdmission<>(null, "key busy");
                 final DnsJob<T> job = new DnsJob<>(key, lookup);
                 dnsJobs.put(key, job);
                 try {
                     dnsExecutor.execute(job.task);
-                    return job.task;
+                    return new DnsAdmission<>(job.task, null);
                 } catch (final RuntimeException | Error e) {
                     dnsJobs.remove(key, job);
                     if (!(e instanceof RejectedExecutionException))
                         throw e;
-                    warn.log("DNS worker rejected lookup for peer " + key.toHex(), e);
-                    return null;
+                    return new DnsAdmission<>(null, "pool saturated");
                 }
             }
         }
@@ -449,7 +451,7 @@ final class GoBackendSession {
             job.task = owner.submitDns(key, () -> {
                 reportFailures("Rotation DNS worker failed", () -> resolve(job));
                 return null;
-            });
+            }).job();
             if (job.task != null) {
                 job.deadline = owner.scheduler.schedule(() -> reportFailures("Rotation DNS deadline failed",
                         () -> finishResolution(job, List.of(), true, null)), DNS_TIMEOUT_MILLIS, MILLISECONDS);

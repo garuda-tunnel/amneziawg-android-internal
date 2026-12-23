@@ -146,7 +146,7 @@ public final class GoBackend implements Backend.InMemoryState {
             try {
                 if (endpoint.isResolved())
                     return GoBackendStartup.initialCandidates(endpoint, InetAddress::getAllByName);
-                return budget.await(endpoint, () -> sessions.submitDns(key,
+                return budget.await(endpoint, key, () -> sessions.submitDns(key,
                         () -> GoBackendStartup.initialCandidates(endpoint, InetAddress::getAllByName)));
             } catch (final ExecutionException e) {
                 if (e.getCause() instanceof BackendException failure)
@@ -174,7 +174,7 @@ public final class GoBackend implements Backend.InMemoryState {
                 if (endpoint == null || rotation.containsKey(key) || resolved.containsKey(peer))
                     continue;
                 final Optional<InetEndpoint> answer = endpoint.isResolved() ? Optional.of(endpoint)
-                        : budget.await(endpoint, () -> sessions.submitDns(key, endpoint::getResolved));
+                        : budget.await(endpoint, key, () -> sessions.submitDns(key, endpoint::getResolved));
                 if (answer.isEmpty()) {
                     if (i == DNS_RESOLUTION_RETRIES - 1)
                         throw GoBackendStartup.dnsFailure(endpoint);
@@ -281,7 +281,8 @@ public final class GoBackend implements Backend.InMemoryState {
             final boolean rotating = config.hasEndpointRotationProbe();
             final Map<Key, PeerPlan> plans = new HashMap<>();
             final Map<Key, Inet4Address> selected = new HashMap<>();
-            final DnsBudget budget = new DnsBudget(SystemClock::elapsedRealtime, Thread::sleep);
+            final DnsBudget budget = new DnsBudget(SystemClock::elapsedRealtime, Thread::sleep,
+                    warning -> Log.w(TAG, warning));
             for (final Peer peer : config.getPeers()) {
                 final Inet4Address target = peer.getEndpointRotationProbe().orElse(null);
                 if (target == null)

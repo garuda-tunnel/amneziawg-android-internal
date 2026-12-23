@@ -2,8 +2,10 @@
 
 package org.amnezia.awg.backend;
 
+import org.amnezia.awg.backend.GoBackendSession.DnsAdmission;
 import org.amnezia.awg.backend.GoBackendSessionTest.ManualScheduler;
 import org.amnezia.awg.config.InetEndpoint;
+import org.amnezia.awg.crypto.Key;
 
 import org.junit.Test;
 
@@ -122,13 +124,15 @@ public class GoBackendAdaptersTest {
     @Test
     public void startupBudgetIncludesPriorLookupsAndRetriesAndExpiresAtThirtySeconds() throws Exception {
         final ManualScheduler clock = new ManualScheduler();
-        final GoBackendStartup.DnsBudget budget = new GoBackendStartup.DnsBudget(clock::now, clock::advance);
+        final GoBackendStartup.DnsBudget budget = new GoBackendStartup.DnsBudget(clock::now, clock::advance,
+                warning -> { throw new AssertionError(warning); });
         final InetEndpoint endpoint = InetEndpoint.parse("vpn.example.com:51820");
+        final Key key = Key.fromHex("01".repeat(32));
         final FutureTask<List<Inet4Address>> first = new FutureTask<>(() -> List.of(ipv4(1)));
         first.run();
-        assertEquals(List.of(ipv4(1)), budget.await(endpoint, () -> {
+        assertEquals(List.of(ipv4(1)), budget.await(endpoint, key, () -> {
             clock.advance(7000);
-            return first;
+            return new DnsAdmission<>(first, null);
         }));
         budget.retry(endpoint);
         final FutureTask<List<Inet4Address>> stuck = new FutureTask<>(List::of) {
@@ -143,7 +147,8 @@ public class GoBackendAdaptersTest {
                 throw new TimeoutException();
             }
         };
-        final BackendException failure = assertThrows(BackendException.class, () -> budget.await(endpoint, () -> stuck));
+        final BackendException failure = assertThrows(BackendException.class,
+                () -> budget.await(endpoint, key, () -> new DnsAdmission<>(stuck, null)));
         assertEquals(BackendException.Reason.DNS_RESOLUTION_FAILURE, failure.getReason());
         assertEquals(30_000, clock.now());
         assertTrue(stuck.isCancelled());
@@ -153,34 +158,40 @@ public class GoBackendAdaptersTest {
     @Test
     public void startupRetriesBusySlotUntilItFreesWithinBudget() throws Exception {
         final ManualScheduler clock = new ManualScheduler();
-        final GoBackendStartup.DnsBudget budget = new GoBackendStartup.DnsBudget(clock::now, clock::advance);
+        final List<String> warnings = new ArrayList<>();
+        final GoBackendStartup.DnsBudget budget = new GoBackendStartup.DnsBudget(clock::now, clock::advance, warnings::add);
         final InetEndpoint endpoint = InetEndpoint.parse("vpn.example.com:51820");
+        final Key key = Key.fromHex("01".repeat(32));
         final FutureTask<List<Inet4Address>> answer = new FutureTask<>(() -> List.of(ipv4(1)));
         answer.run();
         final List<Long> submissions = new ArrayList<>();
 
-        assertEquals(List.of(ipv4(1)), budget.await(endpoint, () -> {
+        assertEquals(List.of(ipv4(1)), budget.await(endpoint, key, () -> {
             submissions.add(clock.now());
-            return clock.now() >= 3000 ? answer : null;
+            return clock.now() >= 3000 ? new DnsAdmission<>(answer, null) : new DnsAdmission<>(null, "key busy");
         }));
         assertEquals(List.of(0L, 1000L, 2000L, 3000L), submissions);
+        assertEquals(List.of("Startup DNS for peer " + key.toHex() + ": admission refused: key busy"), warnings);
     }
 
     /** A slot that never frees does not consume lookup attempts or extend the shared deadline. */
     @Test
     public void startupFailsAtThirtySecondsWhenSlotStaysBusy() throws Exception {
         final ManualScheduler clock = new ManualScheduler();
-        final GoBackendStartup.DnsBudget budget = new GoBackendStartup.DnsBudget(clock::now, clock::advance);
+        final List<String> warnings = new ArrayList<>();
+        final GoBackendStartup.DnsBudget budget = new GoBackendStartup.DnsBudget(clock::now, clock::advance, warnings::add);
         final InetEndpoint endpoint = InetEndpoint.parse("vpn.example.com:51820");
+        final Key key = Key.fromHex("01".repeat(32));
         final List<Long> submissions = new ArrayList<>();
 
-        final BackendException failure = assertThrows(BackendException.class, () -> budget.await(endpoint, () -> {
+        final BackendException failure = assertThrows(BackendException.class, () -> budget.await(endpoint, key, () -> {
             submissions.add(clock.now());
-            return null;
+            return new DnsAdmission<>(null, "key busy");
         }));
         assertEquals(BackendException.Reason.DNS_RESOLUTION_FAILURE, failure.getReason());
         assertEquals(30_000, clock.now());
         assertEquals(29_000L, (long) submissions.get(submissions.size() - 1));
+        assertEquals(List.of("Startup DNS for peer " + key.toHex() + ": admission refused: key busy"), warnings);
     }
 
     /** Empty and IPv6-only responses cannot start an IPv4 probe session. */

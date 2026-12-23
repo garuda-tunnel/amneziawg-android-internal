@@ -2,6 +2,7 @@
 
 package org.amnezia.awg.backend;
 
+import org.amnezia.awg.backend.GoBackendSession.DnsAdmission;
 import org.amnezia.awg.config.Config;
 import org.amnezia.awg.config.InetEndpoint;
 import org.amnezia.awg.crypto.Key;
@@ -25,6 +26,7 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Delayed;
 import java.util.concurrent.FutureTask;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -246,7 +248,7 @@ public class GoBackendSessionTest {
         f.resolver = (endpoint, cancelled) -> {
             f.owner.close(old);
             f.rotating(NEW_HANDLE);
-            assertNull(f.owner.submitDns(f.peerA, () -> { throw new AssertionError("duplicate startup lookup"); }));
+            assertNull(f.owner.submitDns(f.peerA, () -> { throw new AssertionError("duplicate startup lookup"); }).job());
             f.nativeCalls.request(f.peerA, 1);
             f.scheduler.advance(1000);
             replacementQueuedWork.add(!f.work.isEmpty());
@@ -269,7 +271,7 @@ public class GoBackendSessionTest {
         assertEquals(new Submission(NEW_HANDLE, f.peerA.toHex(), 2, NEW_A), f.nativeCalls.submissions.get(1));
     }
 
-    /** A saturated backend returns immediately, logs a warning, and never queues another lookup. */
+    /** A saturated backend reports the refusal immediately and never queues another lookup. */
     @Test
     public void dnsRejectsNewKeysWhenThirtyTwoPhysicalWorkersAreBlocked() throws Exception {
         final Fixture f = new Fixture();
@@ -285,16 +287,63 @@ public class GoBackendSessionTest {
                     started.countDown();
                     release.await();
                     return List.of();
-                }));
+                }).job());
             assertTrue(started.await(5, TimeUnit.SECONDS));
-            assertNull(owner.submitDns(Key.fromHex("ff".repeat(32)), () -> List.of()));
+            final var refused = owner.submitDns(Key.fromHex("ff".repeat(32)), () -> List.of());
+            assertNull(refused.job());
+            assertEquals("pool saturated", refused.refusal());
             assertEquals(32, pool.getLargestPoolSize());
-            assertEquals(1, f.warnings.size());
+            assertTrue(f.warnings.isEmpty());
         } finally {
             release.countDown();
             pool.shutdownNow();
         }
         assertTrue(pool.awaitTermination(5, TimeUnit.SECONDS));
+    }
+
+    /** Repeated startup admission refusals warn only once per lookup, with the first reason. */
+    @Test
+    public void startupDnsWarnsOncePerLookupWithAdmissionRefusalReason() throws Exception {
+        final Fixture f = new Fixture();
+        final GoBackendStartup.DnsBudget budget = new GoBackendStartup.DnsBudget(
+                f.scheduler::now, f.scheduler::advance, f.warnings::add);
+        final InetEndpoint endpoint = f.planA.endpoint();
+        assertNotNull(f.owner.submitDns(f.peerA, () -> List.of()).job());
+        f.scheduler.schedule(() -> f.work.remove().run(), 2000, TimeUnit.MILLISECONDS);
+
+        final Supplier<DnsAdmission<List<String>>> lookup = () -> {
+            final var admission = f.owner.submitDns(f.peerA, () -> List.of(NEW_A));
+            if (admission.job() != null)
+                f.work.remove().run();
+            return admission;
+        };
+        assertEquals(List.of(NEW_A), budget.await(endpoint, f.peerA, lookup));
+
+        f.work.onExecute = () -> {
+            if (f.scheduler.now() < 4000)
+                throw new RejectedExecutionException("test pool saturation");
+        };
+        assertEquals(List.of(NEW_A), budget.await(endpoint, f.peerA, lookup));
+
+        final String prefix = "Startup DNS for peer " + f.peerA.toHex() + ": admission refused: ";
+        assertEquals(List.of(prefix + "key busy", prefix + "pool saturated"), f.warnings);
+        assertTrue(f.causes.isEmpty());
+    }
+
+    /** Re-resolution acknowledges a saturated-pool skip with one warning and no worker. */
+    @Test
+    public void saturatedRotationLookupLogsOneSkipWarning() throws Exception {
+        final Fixture f = new Fixture();
+        f.rotating(OLD_HANDLE);
+        f.work.onExecute = () -> { throw new RejectedExecutionException("test pool saturation"); };
+        f.nativeCalls.request(f.peerA, 1);
+        f.scheduler.advance(1000);
+
+        assertTrue(f.work.isEmpty());
+        assertEquals(List.of(new Submission(OLD_HANDLE, f.peerA.toHex(), 1, "")), f.nativeCalls.submissions);
+        assertEquals(List.of("Rotation DNS for peer " + f.peerA.toHex()
+                + ": lookup skipped: slot busy or pool saturated"), f.warnings);
+        assertTrue(f.causes.isEmpty());
     }
 
     /** An executor failure before lookup starts must propagate without stranding the peer's slot. */
@@ -307,7 +356,7 @@ public class GoBackendSessionTest {
         assertSame(failure, assertThrows(OutOfMemoryError.class,
                 () -> f.owner.submitDns(f.peerA, () -> List.of())));
         f.work.onExecute = () -> { };
-        final var replacement = f.owner.submitDns(f.peerA, () -> List.of(NEW_A));
+        final var replacement = f.owner.submitDns(f.peerA, () -> List.of(NEW_A)).job();
         assertNotNull(replacement);
         f.work.remove().run();
         assertEquals(List.of(NEW_A), replacement.get());

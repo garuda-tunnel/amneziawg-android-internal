@@ -2,7 +2,9 @@
 
 package org.amnezia.awg.backend;
 
+import org.amnezia.awg.backend.GoBackendSession.DnsAdmission;
 import org.amnezia.awg.config.InetEndpoint;
+import org.amnezia.awg.crypto.Key;
 import org.amnezia.awg.util.NonNullForAll;
 
 import java.net.Inet4Address;
@@ -33,22 +35,31 @@ final class GoBackendStartup {
         private final LongSupplier elapsedMillis;
         private final long deadline;
         private final Sleeper sleeper;
+        private final Consumer<String> warn;
 
-        DnsBudget(final LongSupplier elapsedMillis, final Sleeper sleeper) {
+        DnsBudget(final LongSupplier elapsedMillis, final Sleeper sleeper, final Consumer<String> warn) {
             this.elapsedMillis = elapsedMillis;
             deadline = elapsedMillis.getAsLong() + 30_000;
             this.sleeper = sleeper;
+            this.warn = warn;
         }
 
-        <T> T await(final InetEndpoint endpoint, final Supplier<Future<T>> submit)
+        <T> T await(final InetEndpoint endpoint, final Key key, final Supplier<DnsAdmission<T>> submit)
                 throws BackendException, ExecutionException, InterruptedException {
             Future<T> job;
+            boolean warned = false;
             do {
                 remaining(endpoint);
-                job = submit.get();
+                final DnsAdmission<T> admission = submit.get();
+                job = admission.job();
                 // No physical attempt ran; retry admission within the same startup budget.
-                if (job == null)
+                if (job == null) {
+                    if (!warned) {
+                        warn.accept("Startup DNS for peer " + key.toHex() + ": admission refused: " + admission.refusal());
+                        warned = true;
+                    }
                     retry(endpoint);
+                }
             } while (job == null);
             try {
                 final T result = job.get(remaining(endpoint), MILLISECONDS);
