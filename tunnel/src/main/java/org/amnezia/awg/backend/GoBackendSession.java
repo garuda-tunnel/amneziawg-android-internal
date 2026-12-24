@@ -95,7 +95,10 @@ final class GoBackendSession {
         private final Map<Tunnel, GoBackendSession> latestPublished = new IdentityHashMap<>();
         @Nullable private GoBackendSession active;
 
-        /** The service stopper must test idleness while excluding registration on that service. */
+        /**
+         * The callback executor delivers callbacks serially in submission order. The service
+         * stopper must test idleness while excluding registration on that service.
+         */
         Owner(final Native nativeCalls, final Resolver resolver, final ScheduledExecutorService scheduler,
               final ExecutorService dnsExecutor, final Executor callbackExecutor,
               final StatusCallback statusCallback, final BiConsumer<Object, BooleanSupplier> serviceStopper,

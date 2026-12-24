@@ -41,10 +41,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ExecutionException;
-import java.util.concurrent.FutureTask;
-import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.BooleanSupplier;
 
@@ -57,9 +54,8 @@ import static org.amnezia.awg.GoBackend.*;
 public final class GoBackend implements Backend.InMemoryState {
     private static final int DNS_RESOLUTION_RETRIES = 10;
     private static final String TAG = "AmneziaWG/GoBackend";
-    private static final Object SERVICE_LOCK = new Object();
+    private static final GoBackendServices<VpnService> SERVICES = new GoBackendServices<>();
     @Nullable private static volatile AlwaysOnCallback alwaysOnCallback;
-    private static volatile ServiceFuture vpnService = new ServiceFuture();
     private final Context context;
     private final ScheduledThreadPoolExecutor scheduler = new ScheduledThreadPoolExecutor(3);
     private final GoBackendSession.Owner sessions;
@@ -263,7 +259,7 @@ public final class GoBackend implements Backend.InMemoryState {
         if (VpnService.prepare(context) != null)
             throw new BackendException(Reason.VPN_NOT_AUTHORIZED);
 
-        final ServiceFuture serviceFuture = vpnService;
+        final GoBackendServices.Pending<VpnService> serviceFuture = SERVICES.pending();
         if (serviceFuture.peek() == null) {
             Log.d(TAG, "Requesting to start VpnService");
             context.startService(new Intent(context, VpnService.class));
@@ -396,80 +392,37 @@ public final class GoBackend implements Backend.InMemoryState {
         @Override @Nullable public String getConfig(final int handle) { return awgGetConfig(handle); }
     }
 
-    private static final class ServiceFuture {
-        private final LinkedBlockingQueue<VpnService> completion = new LinkedBlockingQueue<>(1);
-        private final FutureTask<VpnService> result = new FutureTask<>(completion::peek);
-
-        private void complete(final VpnService service) {
-            if (completion.offer(service))
-                result.run();
-        }
-
-        @Nullable
-        private VpnService peek() {
-            return completion.peek();
-        }
-
-        private VpnService get() throws ExecutionException, InterruptedException, TimeoutException {
-            return result.get(2, TimeUnit.SECONDS);
-        }
-    }
-
     /** Android service generation used as the session registration token. */
     public static class VpnService extends android.net.VpnService {
-        @Nullable private GoBackend owner;
-        private boolean stopping;
+        private final GoBackendServices<VpnService>.Generation generation = SERVICES.new Generation(this);
 
         /** Creates a builder bound to this service generation. */
         public Builder getBuilder() {
             return new Builder();
         }
 
-        private synchronized void checkAlive() {
-            if (stopping)
-                throw new IllegalStateException("VPN service stopped during startup");
+        private void checkAlive() {
+            generation.checkAlive();
         }
 
-        private synchronized void stopIfIdle(final BooleanSupplier idle) {
-            // The same monitor guards register(), so a replacement cannot claim this service
-            // between the idle check and the stop request.
-            if (!stopping && idle.getAsBoolean()) {
-                stopping = true;
-                stopSelf();
-            }
+        private void stopIfIdle(final BooleanSupplier idle) {
+            generation.stopIfIdle(idle, this::stopSelf);
         }
 
-        private synchronized GoBackendSession register(final GoBackend backend, final Tunnel tunnel, final Config config) {
-            checkAlive();
-            final GoBackendSession session = backend.sessions.begin(this, tunnel, config);
-            owner = backend;
-            return session;
+        private GoBackendSession register(final GoBackend backend, final Tunnel tunnel, final Config config) {
+            return generation.register(backend.sessions, tunnel, config);
         }
 
         @Override
         public void onCreate() {
             super.onCreate();
-            synchronized (SERVICE_LOCK) {
-                if (vpnService.peek() != null)
-                    vpnService = new ServiceFuture();
-                vpnService.complete(this);
-            }
+            generation.create();
         }
 
         @Override
         public void onDestroy() {
-            final GoBackend backend;
-            synchronized (this) {
-                stopping = true;
-                backend = owner;
-            }
-            synchronized (SERVICE_LOCK) {
-                if (vpnService.peek() == this)
-                    vpnService = new ServiceFuture();
-            }
             try {
-                if (backend != null)
-                    backend.sessions.destroyService(this);
+                generation.destroy();
             } finally {
                 super.onDestroy();
             }

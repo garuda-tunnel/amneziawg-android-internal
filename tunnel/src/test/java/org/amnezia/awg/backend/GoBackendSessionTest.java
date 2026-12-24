@@ -17,6 +17,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.PriorityQueue;
@@ -254,6 +255,54 @@ public class GoBackendSessionTest {
                 assertTrue(f.owner.publish(replacement));
             assertSame(replacement, f.owner.current());
         }
+    }
+
+    /** An explicit DOWN requests stop but can be followed by UP before Android destroys the service. */
+    @Test
+    public void explicitDownAllowsImmediateUpOnSameService() throws Exception {
+        assertImmediateUpAfterStop(false);
+    }
+
+    /** A delivered native self-close stop request leaves the service reusable until destruction. */
+    @Test
+    public void selfCloseAllowsImmediateUpOnSameService() throws Exception {
+        assertImmediateUpAfterStop(true);
+    }
+
+    private static void assertImmediateUpAfterStop(final boolean nativeExit) throws Exception {
+        final Fixture f = new Fixture();
+        final Object service = new Object();
+        final TestTunnel tunnel = new TestTunnel();
+        final GoBackendSession original = f.publish(service, tunnel, OLD_HANDLE);
+        final GoBackendServices.Pending<Object> first = f.services.pending();
+        f.scheduler.advance(0);
+        f.deliver();
+
+        if (nativeExit) {
+            f.nativeCalls.closed = true;
+            f.scheduler.advance(1000);
+            f.nativeCalls.closed = false;
+            f.deliver();
+        } else {
+            f.owner.close(original);
+            f.owner.stopServiceIfIdle(original);
+        }
+
+        assertEquals(List.of(service), f.stoppedServices);
+        assertSame(first, f.services.pending());
+        assertSame(service, first.get());
+        final GoBackendSession replacement = f.publish(service, tunnel, NEW_HANDLE);
+        assertSame(replacement, f.owner.current());
+
+        final var generation = f.generations.get(service);
+        generation.destroy();
+        assertNull(f.owner.current());
+        assertNull(f.services.pending().peek());
+        assertThrows(IllegalStateException.class, () -> generation.register(f.owner, tunnel, f.config));
+        final Object newService = new Object();
+        f.publish(newService, tunnel, NEW_HANDLE + 1);
+        generation.destroy();
+        assertSame(newService, f.services.pending().get());
     }
 
     /** A DNS call that ignores interruption cannot block another peer or deliver into a replacement. */
@@ -600,6 +649,8 @@ public class GoBackendSessionTest {
         private final Queue<Runnable> callbacks = new ArrayDeque<>();
         private final List<Tunnel> deliveredConnectedCallbacks = new ArrayList<>();
         private final List<Object> stoppedServices = new ArrayList<>();
+        private final GoBackendServices<Object> services = new GoBackendServices<>();
+        private final Map<Object, GoBackendServices<Object>.Generation> generations = new IdentityHashMap<>();
         private final List<String> warnings = new ArrayList<>();
         private final List<Throwable> causes = new ArrayList<>();
         private final FakeNative nativeCalls = new FakeNative(scheduler);
@@ -618,10 +669,10 @@ public class GoBackendSessionTest {
                     ((TestTunnel) tunnel).connected = connected;
                     if (connected)
                         deliveredConnectedCallbacks.add(tunnel);
-                }, (service, idle) -> {
-                    if (idle.getAsBoolean())
-                        stoppedServices.add(service);
-                }, (message, cause) -> {
+                }, (service, idle) -> generations.get(service).stopIfIdle(idle, () -> {
+                    assertTrue(Thread.holdsLock(service));
+                    stoppedServices.add(service);
+                }), (message, cause) -> {
                     warnings.add(message);
                     if (cause != null)
                         causes.add(cause);
@@ -630,7 +681,12 @@ public class GoBackendSessionTest {
         private Fixture() throws Exception { }
 
         private GoBackendSession begin(final Object service, final TestTunnel tunnel, final int handle) {
-            final GoBackendSession session = owner.begin(service, tunnel, config);
+            final var generation = generations.computeIfAbsent(service, token -> {
+                final var created = services.new Generation(token);
+                created.create();
+                return created;
+            });
+            final GoBackendSession session = generation.register(owner, tunnel, config);
             assertTrue(owner.attachHandle(session, handle));
             return session;
         }

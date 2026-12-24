@@ -78,7 +78,7 @@ The previous design inferred liveness from `rx_bytes` growth and handshake timer
 ### Session lifetime (Go)
 
 - The per-peer goroutines and the TUN wrapper belong to the tunnel handle. `awgTurnOff` stops them, waiting a bounded time, before `device.Close`. No goroutine outlives its handle. The existing handle-table lock and non-reused handles stay.
-- A terminal TUN error can close the device before `awgTurnOff`. The handle watches the device's close signal and stops rotation before retiring; a terminal poll retires the matching Java session, delivers DOWN, and stops the VPN service unless a replacement now owns it. Ordinary live handles also answer the poll.
+- A terminal TUN error can close the device before `awgTurnOff`. The handle watches the device's close signal and stops rotation before retiring; a terminal poll retires the matching Java session and delivers DOWN. Both this path and explicit DOWN request `stopSelf()` only if the service is idle, under the same monitor used for registration. Another UP can reuse that instance until Android delivers `onDestroy`. Ordinary live handles also answer the poll.
 - The Android native build uses the pinned Go 1.25 toolchain with the Linux runtime's monotonic reads patched to `CLOCK_BOOTTIME`, so Go timers can account for suspend. Automatic toolchain switching is disabled, and the Android CI build prints the version used for `libwg-go`.
 
 ### Java side
@@ -181,7 +181,10 @@ ICMP probe criterion, per-peer probe target in `[Peer]`, three consecutive misse
   - ordinary traffic stays inside the VPN during rotation;
   - internal and external probe targets both work;
   - with per-app VPN and a blocked VPN path, the underlay never produces a false success;
-  - a config save during UP keeps the tunnel up.
+  - a config save during UP keeps the tunnel up;
+  - renaming an UP Go tunnel leaves it UP under its new name;
+  - back-to-back `SET_TUNNEL_DOWN` and `SET_TUNNEL_UP` intents leave the Go tunnel UP;
+  - after a native self-close, immediately bringing the same Go tunnel UP succeeds.
 
 ## Left to the builder
 
