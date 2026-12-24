@@ -76,7 +76,8 @@ public final class GoBackend implements Backend.InMemoryState {
                     final StatusCallback callback = statusCallback;
                     if (callback != null)
                         callback.onStatusChanged(tunnel, connected);
-                }, (message, cause) -> Log.w(TAG, message, cause));
+                }, (service, idle) -> ((VpnService) service).stopIfIdle(idle),
+                (message, cause) -> Log.w(TAG, message, cause));
     }
 
     /** Registers a callback for service starts initiated by the system's Always-on VPN mode. */
@@ -252,7 +253,7 @@ public final class GoBackend implements Backend.InMemoryState {
             }
         } else if (wasUp) {
             sessions.close(original);
-            ((VpnService) original.serviceToken()).stopSelf();
+            sessions.stopServiceIfIdle(original);
         }
         return getState(tunnel);
     }
@@ -417,7 +418,7 @@ public final class GoBackend implements Backend.InMemoryState {
     /** Android service generation used as the session registration token. */
     public static class VpnService extends android.net.VpnService {
         @Nullable private GoBackend owner;
-        private boolean destroyed;
+        private boolean stopping;
 
         /** Creates a builder bound to this service generation. */
         public Builder getBuilder() {
@@ -425,8 +426,17 @@ public final class GoBackend implements Backend.InMemoryState {
         }
 
         private synchronized void checkAlive() {
-            if (destroyed)
+            if (stopping)
                 throw new IllegalStateException("VPN service stopped during startup");
+        }
+
+        private synchronized void stopIfIdle(final BooleanSupplier idle) {
+            // The same monitor guards register(), so a replacement cannot claim this service
+            // between the idle check and the stop request.
+            if (!stopping && idle.getAsBoolean()) {
+                stopping = true;
+                stopSelf();
+            }
         }
 
         private synchronized GoBackendSession register(final GoBackend backend, final Tunnel tunnel, final Config config) {
@@ -450,7 +460,7 @@ public final class GoBackend implements Backend.InMemoryState {
         public void onDestroy() {
             final GoBackend backend;
             synchronized (this) {
-                destroyed = true;
+                stopping = true;
                 backend = owner;
             }
             synchronized (SERVICE_LOCK) {

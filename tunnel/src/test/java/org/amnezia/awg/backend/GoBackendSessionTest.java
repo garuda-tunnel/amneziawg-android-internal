@@ -211,7 +211,8 @@ public class GoBackendSessionTest {
         for (final boolean rotating : List.of(true, false)) {
             final Fixture f = new Fixture();
             final TestTunnel tunnel = new TestTunnel();
-            final GoBackendSession session = f.begin(new Object(), tunnel, OLD_HANDLE);
+            final Object service = new Object();
+            final GoBackendSession session = f.begin(service, tunnel, OLD_HANDLE);
             if (rotating)
                 session.enableRotation(ip(10, 0, 0, 1), Map.of(f.peerA, f.planA));
             assertTrue(f.owner.publish(session));
@@ -226,6 +227,32 @@ public class GoBackendSessionTest {
             assertNull(f.owner.current());
             assertEquals(List.of(Tunnel.State.UP, Tunnel.State.DOWN), tunnel.states);
             assertEquals(List.of(OLD_HANDLE), f.nativeCalls.handlesClosed);
+            assertEquals(List.of(service), f.stoppedServices);
+        }
+    }
+
+    /** A pending or published replacement may adopt the same service before its stop is delivered. */
+    @Test
+    public void terminalNativePollDoesNotStopServiceUsedByReplacement() throws Exception {
+        for (final boolean published : List.of(false, true)) {
+            final Fixture f = new Fixture();
+            final Object service = new Object();
+            f.publish(service, new TestTunnel(), OLD_HANDLE);
+            f.scheduler.advance(0);
+            f.deliver();
+
+            f.nativeCalls.closed = true;
+            f.scheduler.advance(1000);
+            f.nativeCalls.closed = false;
+            final GoBackendSession replacement = f.begin(service, new TestTunnel(), NEW_HANDLE);
+            if (published)
+                assertTrue(f.owner.publish(replacement));
+            f.deliver();
+
+            assertTrue(f.stoppedServices.isEmpty());
+            if (!published)
+                assertTrue(f.owner.publish(replacement));
+            assertSame(replacement, f.owner.current());
         }
     }
 
@@ -326,6 +353,7 @@ public class GoBackendSessionTest {
         final ThreadPoolExecutor pool = GoBackendSession.Owner.newDnsExecutor();
         final GoBackendSession.Owner owner = new GoBackendSession.Owner(f.nativeCalls, f.resolver,
                 f.scheduler, pool, f.callbacks::add, (tunnel, connected) -> { },
+                (service, idle) -> { },
                 (message, cause) -> f.warnings.add(message));
         final CountDownLatch started = new CountDownLatch(32);
         final CountDownLatch release = new CountDownLatch(1);
@@ -571,6 +599,7 @@ public class GoBackendSessionTest {
         private final ManualExecutor work = new ManualExecutor();
         private final Queue<Runnable> callbacks = new ArrayDeque<>();
         private final List<Tunnel> deliveredConnectedCallbacks = new ArrayList<>();
+        private final List<Object> stoppedServices = new ArrayList<>();
         private final List<String> warnings = new ArrayList<>();
         private final List<Throwable> causes = new ArrayList<>();
         private final FakeNative nativeCalls = new FakeNative(scheduler);
@@ -589,6 +618,9 @@ public class GoBackendSessionTest {
                     ((TestTunnel) tunnel).connected = connected;
                     if (connected)
                         deliveredConnectedCallbacks.add(tunnel);
+                }, (service, idle) -> {
+                    if (idle.getAsBoolean())
+                        stoppedServices.add(service);
                 }, (message, cause) -> {
                     warnings.add(message);
                     if (cause != null)

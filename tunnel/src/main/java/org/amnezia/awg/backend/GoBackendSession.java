@@ -25,6 +25,7 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadPoolExecutor;
+import java.util.function.BiConsumer;
 import java.util.function.BooleanSupplier;
 
 import androidx.annotation.Nullable;
@@ -87,22 +88,25 @@ final class GoBackendSession {
         private final ExecutorService dnsExecutor;
         private final Executor callbackExecutor;
         private final StatusCallback statusCallback;
+        private final BiConsumer<Object, BooleanSupplier> serviceStopper;
         private final Warning warn;
         private final Map<Key, DnsJob<?>> dnsJobs = new HashMap<>();
         // Keep a published generation only while it is current or its DOWN is awaiting delivery.
         private final Map<Tunnel, GoBackendSession> latestPublished = new IdentityHashMap<>();
         @Nullable private GoBackendSession active;
 
-        /** Uses a serial delivery executor and workers that can serve different peers concurrently. */
+        /** The service stopper must test idleness while excluding registration on that service. */
         Owner(final Native nativeCalls, final Resolver resolver, final ScheduledExecutorService scheduler,
               final ExecutorService dnsExecutor, final Executor callbackExecutor,
-              final StatusCallback statusCallback, final Warning warn) {
+              final StatusCallback statusCallback, final BiConsumer<Object, BooleanSupplier> serviceStopper,
+              final Warning warn) {
             this.nativeCalls = nativeCalls;
             this.resolver = resolver;
             this.scheduler = scheduler;
             this.dnsExecutor = dnsExecutor;
             this.callbackExecutor = callbackExecutor;
             this.statusCallback = statusCallback;
+            this.serviceStopper = serviceStopper;
             this.warn = warn;
         }
 
@@ -234,12 +238,36 @@ final class GoBackendSession {
 
         /** Retires only this generation; repeating cleanup is a no-op. */
         void close(final GoBackendSession session) {
+            if (retire(session))
+                session.finishClose();
+        }
+
+        private boolean retire(final GoBackendSession session) {
             synchronized (lock) {
                 if (active != session)
-                    return;
+                    return false;
                 active = null;
+                return true;
             }
-            session.finishClose();
+        }
+
+        private void closeAfterNativeExit(final GoBackendSession session) {
+            if (!retire(session))
+                return;
+            try {
+                session.finishClose();
+            } finally {
+                callbackExecutor.execute(() -> stopServiceIfIdle(session));
+            }
+        }
+
+        /** Stop the captured service only while no pending or published session owns it. */
+        void stopServiceIfIdle(final GoBackendSession session) {
+            serviceStopper.accept(session.serviceToken, () -> {
+                synchronized (lock) {
+                    return active == null || active.serviceToken != session.serviceToken;
+                }
+            });
         }
 
         /** Retires only the pending or published generation registered by this service instance. */
@@ -308,11 +336,6 @@ final class GoBackendSession {
         this.serviceToken = serviceToken;
         this.tunnel = tunnel;
         this.config = config;
-    }
-
-    /** Returns the exact service instance that registered this session. */
-    Object serviceToken() {
-        return serviceToken;
     }
 
     /** Returns the tunnel captured at startup. */
@@ -418,7 +441,7 @@ final class GoBackendSession {
             return;
         final String requests = owner.nativeCalls.pollRotationRequests(handle);
         if (requests == null) {
-            owner.close(this);
+            owner.closeAfterNativeExit(this);
             return;
         }
         if (requests.isEmpty())
