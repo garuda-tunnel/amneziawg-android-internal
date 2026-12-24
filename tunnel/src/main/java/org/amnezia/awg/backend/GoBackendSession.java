@@ -52,7 +52,7 @@ final class GoBackendSession {
         void turnOff(int handle);
         /** Starts native rotation using the {@code Control.Start} wire format. */
         int startRotation(int handle, String spec);
-        /** Claims requests in {@code Control.Poll} format; null means rotation is not live. */
+        /** Claims rotation requests; ordinary live devices return empty, closed devices return null. */
         @Nullable String pollRotationRequests(int handle);
         /** Returns zero only when the native controller accepts this token and answer. */
         int submitResolution(int handle, String publicKeyHex, long token, String endpoints);
@@ -200,8 +200,10 @@ final class GoBackendSession {
                 latestPublished.put(session.tunnel, session);
             }
             callbackExecutor.execute(() -> {
-                if (isCurrent(session))
+                if (isCurrent(session)) {
                     session.tunnel.onStateChange(Tunnel.State.UP);
+                    statusCallback.onStatusChanged(session.tunnel, false);
+                }
             });
             synchronized (lock) {
                 if (active != session)
@@ -209,10 +211,9 @@ final class GoBackendSession {
                 session.statusPoll = scheduler.scheduleWithFixedDelay(
                         () -> session.reportFailures("Handshake poll failed", session::pollStatus),
                         0, POLL_MILLIS, MILLISECONDS);
-                if (!session.peers.isEmpty())
-                    session.rotationPoll = scheduler.scheduleWithFixedDelay(
-                            () -> session.reportFailures("Rotation request poll failed", session::pollRotation),
-                            0, POLL_MILLIS, MILLISECONDS);
+                session.rotationPoll = scheduler.scheduleWithFixedDelay(
+                        () -> session.reportFailures("Native session poll failed", session::pollRotation),
+                        0, POLL_MILLIS, MILLISECONDS);
                 return true;
             }
         }
@@ -417,13 +418,11 @@ final class GoBackendSession {
             return;
         final String requests = owner.nativeCalls.pollRotationRequests(handle);
         if (requests == null) {
-            final Future<?> poll;
-            synchronized (owner.lock) {
-                poll = rotationPoll;
-            }
-            cancel(poll, false);
+            owner.close(this);
             return;
         }
+        if (requests.isEmpty())
+            return;
         for (final String row : requests.split("\n")) {
             final int separator = row.indexOf('\t');
             if (separator < 0)

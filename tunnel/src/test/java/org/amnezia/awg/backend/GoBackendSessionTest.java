@@ -181,6 +181,54 @@ public class GoBackendSessionTest {
         assertEquals(List.of(Tunnel.State.UP), tunnel.states);
     }
 
+    /** A replacement with no handshake never inherits the previous session's connected status. */
+    @Test
+    public void replacementResetsConnectionStatusWithEitherCallbackOrder() throws Exception {
+        for (final boolean deliverOldDownFirst : List.of(true, false)) {
+            final Fixture f = new Fixture();
+            final TestTunnel tunnel = new TestTunnel();
+            final GoBackendSession a = f.publish(new Object(), tunnel, OLD_HANDLE);
+            f.scheduler.advance(0);
+            f.deliver();
+            assertTrue(tunnel.connected);
+
+            f.owner.close(a);
+            if (deliverOldDownFirst)
+                f.deliver();
+            f.nativeCalls.readConfig = () -> "last_handshake_time_sec=0\n";
+            f.publish(new Object(), tunnel, NEW_HANDLE);
+            f.scheduler.advance(0);
+            f.deliver();
+
+            assertEquals(Tunnel.State.UP, tunnel.states.get(tunnel.states.size() - 1));
+            assertFalse("retained CONNECTED when old DOWN delivered first: " + deliverOldDownFirst, tunnel.connected);
+        }
+    }
+
+    /** A terminal native poll must retire even a connected ordinary or rotating session. */
+    @Test
+    public void terminalNativePollRetiresSessionAndDeliversDown() throws Exception {
+        for (final boolean rotating : List.of(true, false)) {
+            final Fixture f = new Fixture();
+            final TestTunnel tunnel = new TestTunnel();
+            final GoBackendSession session = f.begin(new Object(), tunnel, OLD_HANDLE);
+            if (rotating)
+                session.enableRotation(ip(10, 0, 0, 1), Map.of(f.peerA, f.planA));
+            assertTrue(f.owner.publish(session));
+            f.scheduler.advance(0);
+            f.deliver();
+            assertTrue(tunnel.connected);
+
+            f.nativeCalls.closed = true;
+            f.scheduler.advance(1000);
+            f.deliver();
+
+            assertNull(f.owner.current());
+            assertEquals(List.of(Tunnel.State.UP, Tunnel.State.DOWN), tunnel.states);
+            assertEquals(List.of(OLD_HANDLE), f.nativeCalls.handlesClosed);
+        }
+    }
+
     /** A DNS call that ignores interruption cannot block another peer or deliver into a replacement. */
     @Test
     public void blockedDnsDoesNotDelayOtherPeerAndLateResultCannotAlterCandidates() throws Exception {
@@ -505,10 +553,15 @@ public class GoBackendSessionTest {
     }
 
     private static final class TestTunnel implements Tunnel {
+        private boolean connected;
         private final List<State> states = new ArrayList<>();
 
         @Override public String getName() { return "test"; }
-        @Override public void onStateChange(final State state) { states.add(state); }
+        @Override public void onStateChange(final State state) {
+            states.add(state);
+            if (state == State.DOWN)
+                connected = false;
+        }
     }
 
     private record Submission(int handle, String key, long token, String endpoints) { }
@@ -533,8 +586,9 @@ public class GoBackendSessionTest {
         private final GoBackendSession.Owner owner = new GoBackendSession.Owner(nativeCalls,
                 (endpoint, cancelled) -> resolver.resolve(endpoint, cancelled), scheduler, work,
                 callbacks::add, (tunnel, connected) -> {
-                    assertTrue(connected);
-                    deliveredConnectedCallbacks.add(tunnel);
+                    ((TestTunnel) tunnel).connected = connected;
+                    if (connected)
+                        deliveredConnectedCallbacks.add(tunnel);
                 }, (message, cause) -> {
                     warnings.add(message);
                     if (cause != null)
@@ -587,6 +641,7 @@ public class GoBackendSessionTest {
         private Runnable onReset = () -> { };
         private Supplier<String> readConfig = () -> "last_handshake_time_sec=123\n";
         private Runnable onPoll = () -> { };
+        private boolean closed;
 
         private FakeNative(final ManualScheduler scheduler) {
             this.scheduler = scheduler;
@@ -604,6 +659,8 @@ public class GoBackendSessionTest {
         public String pollRotationRequests(final int handle) {
             onPoll.run();
             polls.add(scheduler.now);
+            if (closed)
+                return null;
             final StringBuilder rows = new StringBuilder();
             requests.forEach((key, token) -> rows.append(key.toHex()).append('\t').append(token).append('\n'));
             requests.clear();

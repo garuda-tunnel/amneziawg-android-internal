@@ -193,20 +193,9 @@ func awgTurnOn(interfaceName string, tunFd int32, settings string, rotating bool
 		}
 	}
 
-	if err := dev.Up(); err != nil {
+	if err := startDevice(handle.uapi, dev.IpcHandle, dev.Up); err != nil {
 		logger.Errorf("Unable to bring up device: %v", err)
 		return -1
-	}
-	if handle.uapi != nil {
-		go func(uapi net.Listener) {
-			for {
-				client, err := uapi.Accept()
-				if err != nil {
-					return
-				}
-				go dev.IpcHandle(client)
-			}
-		}(handle.uapi)
 	}
 	logger.Verbosef("Device started")
 
@@ -214,6 +203,7 @@ func awgTurnOn(interfaceName string, tunFd int32, settings string, rotating bool
 	tunnelHandles[id] = handle
 	tunnelHandlesMutex.Unlock()
 	published = true
+	go watchDeviceClose(dev.Wait(), handle.control, func() { awgTurnOff(id) })
 	return id
 }
 
@@ -255,18 +245,21 @@ func awgStartRotation(tunnelHandle int32, spec string) int32 {
 	return 0
 }
 
-// awgPollRotationRequests returns caller-owned ASCII, or nil without a
-// live control.
+// awgPollRotationRequests returns caller-owned ASCII. An ordinary live
+// device returns an empty string; a retired handle returns nil.
 //
 //export awgPollRotationRequests
 func awgPollRotationRequests(tunnelHandle int32) *C.char {
 	tunnelHandlesMutex.RLock()
 	defer tunnelHandlesMutex.RUnlock()
-	control := tunnelHandles[tunnelHandle].control
-	if control == nil {
+	handle, ok := tunnelHandles[tunnelHandle]
+	if !ok {
 		return nil
 	}
-	rows, live := control.Poll()
+	if handle.control == nil {
+		return C.CString("")
+	}
+	rows, live := handle.control.Poll()
 	if !live {
 		return nil
 	}

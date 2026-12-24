@@ -78,6 +78,7 @@ The previous design inferred liveness from `rx_bytes` growth and handshake timer
 ### Session lifetime (Go)
 
 - The per-peer goroutines and the TUN wrapper belong to the tunnel handle. `awgTurnOff` stops them, waiting a bounded time, before `device.Close`. No goroutine outlives its handle. The existing handle-table lock and non-reused handles stay.
+- A terminal TUN error can close the device before `awgTurnOff`. The handle watches the device's close signal and stops rotation before retiring; a terminal poll retires the matching Java session and delivers DOWN. Ordinary live handles also answer the poll.
 - The Android native build uses the pinned Go 1.25 toolchain with the Linux runtime's monotonic reads patched to `CLOCK_BOOTTIME`, so Go timers can account for suspend. Automatic toolchain switching is disabled, and the Android CI build prints the version used for `libwg-go`.
 
 ### Java side
@@ -90,7 +91,7 @@ The previous design inferred liveness from `rx_bytes` growth and handshake timer
   - The event is only a hint. If it never comes, for example because Android cannot validate a network where Google is blocked, ordinary probing still finds a dead path.
   - There is no pause while offline. `NetworkState` cannot reliably tell "no underlying network at all" from a handoff, and a missed resume would strand probing. Offline, a peer cycles under the 60 s backoff cap, which costs nothing because there is no network to send on, and recovers on the next probe or reset.
   - Tunnels without rotating peers keep today's restart unchanged.
-- **Display:** `Statistics.PeerStats` gains the applied endpoint, parsed from the `endpoint=` that `awgGetConfig` already returns, for every peer. For rotating peers it also gains the session's latest candidate list. The details screen shows "active endpoint" for every peer while the tunnel is UP, and "candidates" for rotating peers. It uses the per-second refresh it already does for transfer and handshake.
+- **Display:** a newly published Go session resets connection status to CONNECTING, even if the retired session's DOWN was suppressed; only a handshake from the new session marks it CONNECTED. `Statistics.PeerStats` gains the applied endpoint, parsed from the `endpoint=` that `awgGetConfig` already returns, for every peer. For rotating peers it also gains the session's latest candidate list. The details screen shows "active endpoint" for every peer while the tunnel is UP, and "candidates" for rotating peers. It uses the per-second refresh it already does for transfer and handshake.
 - **Logging** with the backend tag:
   - INFO per switch: peer public key, old and new address, and the reason (probe failure or update failure).
   - WARN when a full round fails or a resolution returns nothing.
