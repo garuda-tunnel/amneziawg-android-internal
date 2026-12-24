@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"net"
 	"os"
-	"runtime"
+	"reflect"
 	"sync"
 	"time"
 
@@ -16,9 +16,10 @@ import (
 	"github.com/amnezia-vpn/amneziawg-go/v3/device"
 )
 
-const shutdownWait = time.Second
+// shutdownWait bounds every teardown wait; a variable only so tests can shorten it.
+var shutdownWait = time.Second
 
-var errTunnelShutdownTimeout = fmt.Errorf("timed out after %v waiting for tunnel teardown", shutdownWait)
+var errTunnelShutdownTimeout = errors.New("timed out waiting for tunnel teardown")
 
 // TunnelHandle owns the resources of one native tunnel.
 type TunnelHandle struct {
@@ -33,11 +34,10 @@ type TunnelHandle struct {
 // handle's workers. After shutdownWait it returns errTunnelShutdownTimeout and
 // leaves only work stuck inside amneziawg-go running.
 func (h TunnelHandle) close() error {
-	timer := time.NewTimer(shutdownWait)
-	defer timer.Stop()
-	done := make(chan error, 1)
+	var err error
+	done := make(chan struct{})
 	go func() {
-		var err error
+		defer close(done)
 		if h.uapi != nil {
 			err = h.uapi.Close()
 		}
@@ -46,13 +46,23 @@ func (h TunnelHandle) close() error {
 		}
 		h.device.Close()
 		h.workers.Wait()
-		done <- err
 	}()
+	if waitErr := waitTeardown(done); waitErr != nil {
+		return waitErr
+	}
+	return err
+}
+
+// waitTeardown waits at most shutdownWait for done, which a teardown closes
+// when it has finished, and returns errTunnelShutdownTimeout otherwise.
+func waitTeardown(done <-chan struct{}) error {
+	timer := time.NewTimer(shutdownWait)
+	defer timer.Stop()
 	select {
-	case err := <-done:
-		return err
+	case <-done:
+		return nil
 	case <-timer.C:
-		return errTunnelShutdownTimeout
+		return fmt.Errorf("%w after %v", errTunnelShutdownTimeout, shutdownWait)
 	}
 }
 
@@ -137,8 +147,9 @@ func (s *uapiServer) Close() error {
 // protectableBind pins sockets through JNI protection; see ../../../docs/workarounds.md#android-socket-protection-lifetime.
 type protectableBind struct {
 	conn.Bind
-	mu   sync.RWMutex
-	open bool
+	mu    sync.RWMutex
+	open  bool
+	warnf func(format string, args ...any)
 }
 
 func (b *protectableBind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
@@ -166,24 +177,53 @@ func (b *protectableBind) withSocketFDs(protect func(int, int)) {
 		protect(-1, -1)
 		return
 	}
-	protect(peekSocketFD(sockets.PeekLookAtSocketFd4), peekSocketFD(sockets.PeekLookAtSocketFd6))
+	peek4, peek6 := sockets.PeekLookAtSocketFd4, sockets.PeekLookAtSocketFd6
+	std, ok := b.Bind.(*conn.StdNetBind)
+	if !ok {
+		v4, _ := peek4()
+		v6, _ := peek6()
+		protect(v4, v6)
+		return
+	}
+	fields, err := stdNetBindLayout()
+	if err != nil {
+		stdNetBindLayoutWarning.Do(func() { b.warnf("Cannot locate transport sockets to protect: %v", err) })
+		protect(-1, -1)
+		return
+	}
+	sockets4, sockets6 := reflect.ValueOf(std).Elem().FieldByIndex(fields[0]), reflect.ValueOf(std).Elem().FieldByIndex(fields[1])
+	protect(peekOpenFamily(sockets4, peek4), peekOpenFamily(sockets6, peek6))
 }
 
-// peekSocketFD returns -1 for a family the open bind lacks: the pinned getter
-// dereferences its nil socket, and the bind API cannot tell which family opened.
-func peekSocketFD(peek func() (int, error)) (fd int) {
-	defer func() {
-		if r := recover(); r != nil {
-			// Only the nil-socket dereference is expected; any other panic is a real bug.
-			if _, ok := r.(runtime.Error); !ok {
-				panic(r)
-			}
-			fd = -1
-		}
-	}()
-	fd, _ = peek()
+// The pinned getter dereferences the family's socket, which is nil when Open
+// could not create that family.
+func peekOpenFamily(socket reflect.Value, peek func() (int, error)) int {
+	if socket.IsNil() {
+		return -1
+	}
+	fd, _ := peek()
 	return fd
 }
+
+// stdNetBindSockets returns the field indexes of the pinned StdNetBind's ipv4
+// and ipv6 sockets; the bind API cannot say which family Open created.
+func stdNetBindSockets(bind reflect.Type) ([2][]int, error) {
+	var fields [2][]int
+	for i, name := range []string{"ipv4", "ipv6"} {
+		field, ok := bind.FieldByName(name)
+		if !ok || field.Type != reflect.TypeFor[*net.UDPConn]() {
+			return fields, fmt.Errorf("%v.%s is not a *net.UDPConn field", bind, name)
+		}
+		fields[i] = field.Index
+	}
+	return fields, nil
+}
+
+var stdNetBindLayout = sync.OnceValues(func() ([2][]int, error) {
+	return stdNetBindSockets(reflect.TypeFor[conn.StdNetBind]())
+})
+
+var stdNetBindLayoutWarning = new(sync.Once)
 
 // Consume pinned UAPI's terminal errors even if device activation fails.
 func (h TunnelHandle) startDevice(handleClient func(net.Conn), up func() error) error {

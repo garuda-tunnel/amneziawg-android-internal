@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"runtime"
 	"strings"
@@ -120,7 +121,7 @@ func TestFailedDeviceStartupAlreadyHasUAPIAcceptConsumer(t *testing.T) {
 // Listener shutdown must release a handler blocked on an accepted idle client.
 func TestUAPICloseReleasesIdleHandler(t *testing.T) {
 	baseline := runtime.NumGoroutine()
-	listener := pinnedUAPI(t)
+	listener, _ := pinnedUAPI(t)
 	handle := newUAPITestHandle(t, listener, 0)
 	handling := make(chan struct{})
 	done := make(chan error, 1)
@@ -223,14 +224,16 @@ func (l handoffListener) Close() error {
 	return err
 }
 
-func pinnedUAPI(t *testing.T) net.Listener {
+// pinnedUAPI returns the pinned listener and the original listening socket,
+// which stays open until cleanup so tests can inspect its accept queue.
+func pinnedUAPI(t *testing.T) (net.Listener, *net.UnixListener) {
 	t.Helper()
 	name := filepath.Join(t.TempDir(), "u")
 	socket, err := net.ListenUnix("unix", &net.UnixAddr{Name: name + ".sock", Net: "unix"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer socket.Close()
+	t.Cleanup(func() { _ = socket.Close() })
 	socket.SetUnlinkOnClose(false)
 	file, err := socket.File()
 	if err != nil {
@@ -242,7 +245,7 @@ func pinnedUAPI(t *testing.T) net.Listener {
 	if err != nil {
 		t.Fatalf("pinned UAPIListen (requires the host gate's socketDirectory linker flag): %v", err)
 	}
-	return listener
+	return listener, socket
 }
 
 // workerHold keeps one test worker busy after shutdown starts while the others
@@ -302,7 +305,8 @@ func newUAPITestHandle(t *testing.T, listener net.Listener, watcherHold time.Dur
 // Abandoning the pinned listener after a late handoff would strand its second error producer.
 func TestHandleCloseJoinsUAPIHandoff(t *testing.T) {
 	baseline := runtime.NumGoroutine()
-	listener := handoffListener{pinnedUAPI(t), make(chan struct{}), make(chan struct{}), workerHold}
+	pinned, _ := pinnedUAPI(t)
+	listener := handoffListener{pinned, make(chan struct{}), make(chan struct{}), workerHold}
 	handle := newUAPITestHandle(t, listener, 0)
 	if err := handle.startDevice(func(net.Conn) { t.Error("started a handler after Close") }, func() error { return nil }); err != nil {
 		t.Fatal(err)
@@ -324,18 +328,27 @@ func TestHandleCloseJoinsUAPIHandoff(t *testing.T) {
 	assertGoroutinesExit(t, baseline)
 }
 
-// waitPinnedAcceptBlocked waits until the pinned listener's accept worker blocks on its full connection queue.
-func waitPinnedAcceptBlocked(t *testing.T) {
+// waitAcceptQueueDrained waits until no connection is pending on the listening
+// socket: a listening socket polls readable exactly while its accept queue is not empty.
+func waitAcceptQueueDrained(t *testing.T, socket *net.UnixListener) {
 	t.Helper()
-	buf := make([]byte, 1<<20)
+	raw, err := socket.SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
 	for deadline := time.Now().Add(time.Second); ; {
-		for _, g := range strings.Split(string(buf[:runtime.Stack(buf, true)]), "\n\n") {
-			if strings.Contains(g, "[chan send") && strings.Contains(g, "ipc.UAPIListen.func2") {
-				return
-			}
+		pending := true
+		if err := raw.Control(func(fd uintptr) {
+			n, err := unix.Poll([]unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}, 0)
+			pending = err != nil || n > 0
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if !pending {
+			return
 		}
 		if time.Now().After(deadline) {
-			t.Fatal("pinned accept worker did not queue the clients")
+			t.Fatal("pinned accept worker did not take the queued clients")
 		}
 		time.Sleep(time.Millisecond)
 	}
@@ -344,7 +357,8 @@ func waitPinnedAcceptBlocked(t *testing.T) {
 // Stopping at the first terminal error would strand the pinned accept worker on its full queue.
 func TestHandleCloseDrainsQueuedUAPIClients(t *testing.T) {
 	baseline := runtime.NumGoroutine()
-	listener := handoffListener{pinnedUAPI(t), make(chan struct{}), make(chan struct{}), 0}
+	pinned, socket := pinnedUAPI(t)
+	listener := handoffListener{pinned, make(chan struct{}), make(chan struct{}), 0}
 	handle := newUAPITestHandle(t, listener, workerHold)
 	if err := handle.startDevice(func(net.Conn) { t.Error("started a handler after Close") }, func() error { return nil }); err != nil {
 		t.Fatal(err)
@@ -362,7 +376,10 @@ func TestHandleCloseDrainsQueuedUAPIClients(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("pinned listener did not hand off the client")
 	}
-	waitPinnedAcceptBlocked(t)
+	// Client 1 is held inside our Accept, so nothing reads the pinned one-slot
+	// queue: once the worker has taken all three, client 2 fills that queue and
+	// the worker is blocked sending client 3.
+	waitAcceptQueueDrained(t, socket)
 	if err := handle.close(); err != nil {
 		t.Fatal(err)
 	}
@@ -370,27 +387,157 @@ func TestHandleCloseDrainsQueuedUAPIClients(t *testing.T) {
 	assertGoroutinesExit(t, baseline)
 }
 
-// A StdNetBind family that did not open has a nil socket that its getter dereferences.
-func TestPeekSocketFDReportsUnopenedFamily(t *testing.T) {
-	sockets, ok := conn.NewStdNetBind().(conn.PeekLookAtSocketFd)
-	if !ok {
-		t.Fatal("StdNetBind no longer exposes descriptors")
+// Family detection reads the pinned StdNetBind's unexported sockets; a rename,
+// retype or change in what Open and Close store there must fail here.
+func TestStdNetBindSocketFieldsTrackOpenFamilies(t *testing.T) {
+	fields, err := stdNetBindLayout()
+	if err != nil {
+		t.Fatal(err)
 	}
-	for name, peek := range map[string]func() (int, error){"IPv4": sockets.PeekLookAtSocketFd4, "IPv6": sockets.PeekLookAtSocketFd6} {
-		if fd := peekSocketFD(peek); fd != -1 {
-			t.Errorf("%s: got descriptor %d for an unopened family; want -1", name, fd)
+	bind := conn.NewStdNetBind()
+	sockets := reflect.ValueOf(bind).Elem()
+	if _, _, err := bind.Open(0); err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range fields {
+		if sockets.FieldByIndex(field).IsNil() {
+			t.Fatalf("open StdNetBind field %v is nil", field)
+		}
+	}
+	if err := bind.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range fields {
+		if !sockets.FieldByIndex(field).IsNil() {
+			t.Fatalf("closed StdNetBind field %v is not nil", field)
 		}
 	}
 }
 
-// Only the nil-socket runtime error is a missing family; other panics must surface.
-func TestPeekSocketFDPropagatesUnexpectedPanic(t *testing.T) {
+func TestStdNetBindSocketFieldsRejectOtherLayout(t *testing.T) {
+	type renamed struct {
+		ipv4 *net.UDPConn
+		v6   *net.UDPConn
+	}
+	type retyped struct {
+		ipv4 *net.UDPConn
+		ipv6 *net.UnixConn
+	}
+	for _, layout := range []reflect.Type{reflect.TypeFor[renamed](), reflect.TypeFor[retyped]()} {
+		if _, err := stdNetBindSockets(layout); err == nil {
+			t.Errorf("%v accepted as the StdNetBind socket layout", layout)
+		}
+	}
+}
+
+// A family that Open could not create (EAFNOSUPPORT) must report -1 instead
+// of letting the pinned getter dereference its nil socket.
+func TestProtectStdBindSkipsUnopenedFamilies(t *testing.T) {
+	// Marked open without opening: both families stand in for a missing one.
+	bind := &protectableBind{Bind: conn.NewStdNetBind(), open: true}
+	v4, v6 := 0, 0
+	bind.withSocketFDs(func(a, b int) { v4, v6 = a, b })
+	if v4 != -1 || v6 != -1 {
+		t.Fatalf("got descriptors %d, %d for unopened families; want -1, -1", v4, v6)
+	}
+}
+
+// If the pinned layout cannot be located, protection reports no sockets and warns once.
+func TestProtectUnknownStdLayoutWarnsOnce(t *testing.T) {
+	layout, warning := stdNetBindLayout, stdNetBindLayoutWarning
+	t.Cleanup(func() { stdNetBindLayout, stdNetBindLayoutWarning = layout, warning })
+	stdNetBindLayout = func() ([2][]int, error) { return [2][]int{}, errors.New("layout changed") }
+	stdNetBindLayoutWarning = new(sync.Once)
+	warnings := 0
+	bind := &protectableBind{Bind: conn.NewStdNetBind(), warnf: func(string, ...any) { warnings++ }}
+	if _, _, err := bind.Open(0); err != nil {
+		t.Fatal(err)
+	}
+	defer bind.Close()
+	for range 2 {
+		v4, v6 := 0, 0
+		bind.withSocketFDs(func(a, b int) { v4, v6 = a, b })
+		if v4 != -1 || v6 != -1 {
+			t.Fatalf("got descriptors %d, %d with an unknown layout; want -1, -1", v4, v6)
+		}
+	}
+	if warnings != 1 {
+		t.Fatalf("logged %d layout warnings; want 1", warnings)
+	}
+}
+
+// outOfRangeBind's getters fail with an unrelated runtime error.
+type outOfRangeBind struct{ conn.Bind }
+
+func (outOfRangeBind) PeekLookAtSocketFd4() (int, error) {
+	var fds []int
+	return fds[len(fds)], nil
+}
+func (b outOfRangeBind) PeekLookAtSocketFd6() (int, error) { return b.PeekLookAtSocketFd4() }
+
+// A getter bug must surface, not be classified as a missing socket.
+func TestProtectSurfacesUnrelatedGetterPanic(t *testing.T) {
+	bind := &protectableBind{Bind: outOfRangeBind{bindtest.NewChannelBinds()[0]}}
+	if _, _, err := bind.Open(0); err != nil {
+		t.Fatal(err)
+	}
+	defer bind.Close()
 	defer func() {
-		if recover() == nil {
-			t.Fatal("peekSocketFD swallowed a non-runtime panic")
+		if _, ok := recover().(runtime.Error); !ok {
+			t.Fatal("an index-out-of-range getter panic did not surface")
 		}
 	}()
-	peekSocketFD(func() (int, error) { panic("unexpected getter failure") })
+	bind.withSocketFDs(func(int, int) {})
+}
+
+// withShutdownWait shortens the teardown bound for one test.
+func withShutdownWait(t *testing.T, wait time.Duration) {
+	previous := shutdownWait
+	shutdownWait = wait
+	t.Cleanup(func() { shutdownWait = previous })
+}
+
+// assertTimesOutWithinBound runs wait and expects errTunnelShutdownTimeout no
+// earlier than shutdownWait and well before an unbounded wait would end.
+func assertTimesOutWithinBound(t *testing.T, wait func() error) {
+	t.Helper()
+	start := time.Now()
+	result := make(chan error, 1)
+	go func() { result <- wait() }()
+	select {
+	case err := <-result:
+		if elapsed := time.Since(start); !errors.Is(err, errTunnelShutdownTimeout) || elapsed < shutdownWait {
+			t.Fatalf("returned %v after %v; want a teardown timeout after %v", err, elapsed, shutdownWait)
+		}
+	case <-time.After(shutdownWait + time.Second):
+		t.Fatalf("still waiting %v past the %v bound", time.Second, shutdownWait)
+	}
+}
+
+// A stalled worker must not hold close past the teardown bound.
+func TestHandleCloseTimesOutOnStalledWorker(t *testing.T) {
+	withShutdownWait(t, 50*time.Millisecond)
+	dev := device.NewDevice(tuntest.NewChannelTUN().TUN(), bindtest.NewChannelBinds()[0],
+		device.NewLogger(device.LogLevelSilent, ""))
+	handle := TunnelHandle{device: dev, workers: new(sync.WaitGroup)}
+	handle.workers.Add(1)
+	t.Cleanup(handle.workers.Done)
+	assertTimesOutWithinBound(t, handle.close)
+}
+
+// A second awgTurnOff waits for the self-close that owns teardown, but only up to the bound.
+func TestWaitTeardownForOtherCloser(t *testing.T) {
+	withShutdownWait(t, 50*time.Millisecond)
+	t.Run("finished", func(t *testing.T) {
+		done := make(chan struct{})
+		time.AfterFunc(10*time.Millisecond, func() { close(done) })
+		if err := waitTeardown(done); err != nil {
+			t.Fatalf("returned %v for a teardown that finished in time", err)
+		}
+	})
+	t.Run("stalled", func(t *testing.T) {
+		assertTimesOutWithinBound(t, func() error { return waitTeardown(make(chan struct{})) })
+	})
 }
 
 // peekCountingBind counts descriptor getter calls on a channel bind.
@@ -402,8 +549,7 @@ type peekCountingBind struct {
 func (b peekCountingBind) PeekLookAtSocketFd4() (int, error) { *b.calls++; return -1, nil }
 func (b peekCountingBind) PeekLookAtSocketFd6() (int, error) { *b.calls++; return -1, nil }
 
-// A closed bind must report no sockets without reaching the getters, whose
-// recover would otherwise hide a missing open-state check.
+// A closed bind must report no sockets without reaching the getters.
 func TestProtectClosedBindSkipsGetters(t *testing.T) {
 	calls := 0
 	bind := &protectableBind{Bind: peekCountingBind{bindtest.NewChannelBinds()[0], &calls}}

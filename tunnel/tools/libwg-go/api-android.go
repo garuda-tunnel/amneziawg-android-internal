@@ -25,7 +25,6 @@ import (
 	"runtime/debug"
 	"strings"
 	"sync"
-	"time"
 	"unsafe"
 
 	"github.com/amnezia-vpn/amneziawg-go/v3/conn"
@@ -133,7 +132,10 @@ func awgTurnOn(interfaceName string, tunFd int32, settings string, rotating bool
 	clock := rotation.SystemClock{}
 	tunDevice, probeTUN := rotation.WrapTUN(rawTUN, rotating, binary.BigEndian.Uint16(identifier[:]), clock.Now)
 	logger.Verbosef("Attaching to interface %v", name)
-	bind := &protectableBind{Bind: conn.NewStdNetBind()}
+	bind := &protectableBind{
+		Bind:  conn.NewStdNetBind(),
+		warnf: AndroidLogger{level: C.ANDROID_LOG_WARN, tag: cstring("AmneziaWG/GoBackend")}.Printf,
+	}
 	dev := device.NewDevice(tunDevice, bind, logger)
 	handle := TunnelHandle{device: dev, bind: bind, workers: new(sync.WaitGroup)}
 	if probeTUN != nil {
@@ -228,13 +230,7 @@ func awgTurnOff(tunnelHandle int32) {
 		finishTunnelClose(tunnelHandle, handle.close())
 	} else if closed != nil {
 		// A self-close may have detached the handle but still be joining its workers.
-		timer := time.NewTimer(shutdownWait)
-		defer timer.Stop()
-		select {
-		case <-closed:
-		case <-timer.C:
-			reportTunnelClose(tunnelHandle, errTunnelShutdownTimeout)
-		}
+		reportTunnelClose(tunnelHandle, waitTeardown(closed))
 	}
 }
 

@@ -51,7 +51,10 @@ returns. The wrapper excludes bind `Open` and `Close` through the callback.
 The getters also dereference UDP connections that `StdNetBind.Close` sets to
 nil, so the wrapper tracks whether the bind is open and reports no descriptors
 otherwise. An open bind can still lack one family (`EAFNOSUPPORT`), and the bind
-API cannot say which, so a getter's runtime panic reports -1 for that family.
+API cannot say which, so the wrapper nil-checks `StdNetBind`'s unexported `ipv4`
+and `ipv6` fields through reflection and calls a getter only for an open family.
+A test pins that layout; if it is missing at run time, protection reports no
+sockets and logs one warning.
 Remove it when the dependency provides a protection hook or holds the sockets
 live through the caller's full protection callback.
 
