@@ -21,29 +21,18 @@ import org.amnezia.awg.util.applicationScope
  * Encapsulates the volatile and nonvolatile state of an AmneziaWG tunnel.
  */
 class ObservableTunnel internal constructor(
-    private val owner: Owner,
+    private val manager: TunnelManager,
     private var name: String,
     config: Config?,
     state: Tunnel.State
 ) : BaseObservable(), Keyed<String>, Tunnel {
-    /** Owner of configuration, state requests, and backend-originated state notifications. */
-    interface Owner {
-        suspend fun setTunnelName(tunnel: ObservableTunnel, name: String): String
-        suspend fun setTunnelState(tunnel: ObservableTunnel, state: Tunnel.State): Tunnel.State
-        suspend fun getTunnelConfig(tunnel: ObservableTunnel): Config
-        suspend fun setTunnelConfig(tunnel: ObservableTunnel, config: Config): Config
-        suspend fun getTunnelStatistics(tunnel: ObservableTunnel): Statistics
-        suspend fun delete(tunnel: ObservableTunnel)
-        fun onBackendStateChange(tunnel: ObservableTunnel, state: Tunnel.State)
-    }
-
     override val key
         get() = name
 
     @Bindable
     override fun getName() = name
 
-    suspend fun setNameAsync(name: String): String = owner.setTunnelName(this, name)
+    suspend fun setNameAsync(name: String): String = manager.setTunnelName(this, name)
 
     fun onNameChanged(name: String): String {
         this.name = name
@@ -61,7 +50,7 @@ class ObservableTunnel internal constructor(
         private set
 
     override fun onStateChange(newState: Tunnel.State) {
-        owner.onBackendStateChange(this, newState)
+        manager.onBackendStateChange(this, newState)
     }
 
     fun onStateChanged(state: Tunnel.State): Tunnel.State {
@@ -81,6 +70,7 @@ class ObservableTunnel internal constructor(
         if (status != this.connectionStatus) {
             this.connectionStatus = status
             notifyPropertyChanged(BR.connectionStatus)
+            manager.writeLog { Log.d(TAG, "Connection status changed for $name: $status") }
         }
         return status
     }
@@ -91,7 +81,7 @@ class ObservableTunnel internal constructor(
         CONNECTED
     }
 
-    suspend fun setStateAsync(state: Tunnel.State): Tunnel.State = owner.setTunnelState(this, state)
+    suspend fun setStateAsync(state: Tunnel.State): Tunnel.State = manager.setTunnelState(this, state)
 
     internal var cachedConfig = config
         private set
@@ -103,7 +93,7 @@ class ObservableTunnel internal constructor(
             if (cachedConfig == null)
                 applicationScope.launch {
                     try {
-                        owner.getTunnelConfig(this@ObservableTunnel)
+                        manager.getTunnelConfig(this@ObservableTunnel)
                     } catch (e: Throwable) {
                         Log.e(TAG, Log.getStackTraceString(e))
                     }
@@ -112,10 +102,10 @@ class ObservableTunnel internal constructor(
         }
 
     suspend fun getConfigAsync(): Config = withContext(Dispatchers.Main.immediate) {
-        cachedConfig ?: owner.getTunnelConfig(this@ObservableTunnel)
+        cachedConfig ?: manager.getTunnelConfig(this@ObservableTunnel)
     }
 
-    suspend fun setConfigAsync(config: Config): Config = owner.setTunnelConfig(this, config)
+    suspend fun setConfigAsync(config: Config): Config = manager.setTunnelConfig(this, config)
 
     fun onConfigChanged(config: Config?): Config? {
         cachedConfig = config
@@ -132,7 +122,7 @@ class ObservableTunnel internal constructor(
             // Opportunistically fetch this if we don't have a cached one, and rely on data bindings to update it eventually
                 applicationScope.launch {
                     try {
-                        owner.getTunnelStatistics(this@ObservableTunnel)
+                        manager.getTunnelStatistics(this@ObservableTunnel)
                     } catch (e: Throwable) {
                         Log.e(TAG, Log.getStackTraceString(e))
                     }
@@ -144,7 +134,7 @@ class ObservableTunnel internal constructor(
     suspend fun getStatisticsAsync(): Statistics = withContext(Dispatchers.Main.immediate) {
         statistics.let {
             if (it == null || it.isStale)
-                owner.getTunnelStatistics(this@ObservableTunnel)
+                manager.getTunnelStatistics(this@ObservableTunnel)
             else
                 it
         }
@@ -157,7 +147,7 @@ class ObservableTunnel internal constructor(
     }
 
 
-    suspend fun deleteAsync() = owner.delete(this)
+    suspend fun deleteAsync() = manager.delete(this)
 
 
     companion object {

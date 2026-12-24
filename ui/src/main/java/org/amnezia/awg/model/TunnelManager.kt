@@ -49,7 +49,8 @@ class TunnelManager internal constructor(
     private val scope: CoroutineScope,
     saveRunningTunnels: suspend (Set<String>) -> Unit,
     private val saveLastUsedTunnel: suspend (String?) -> Unit,
-) : BaseObservable(), ObservableTunnel.Owner {
+    private val emitLog: (() -> Unit) -> Unit = { write -> write() },
+) : BaseObservable() {
     constructor(configStore: ConfigStore) : this(
         configStore, { getBackend() }, Dispatchers.Main.immediate, get().applicationScope,
         UserKnobs::setRunningTunnels, UserKnobs::setLastUsedTunnel,
@@ -67,6 +68,8 @@ class TunnelManager internal constructor(
 
     private suspend fun <T> serializeOnMain(action: suspend () -> T): T =
         withContext(mainDispatcher) { operations.serialize(action) }
+
+    internal fun writeLog(write: () -> Unit) = emitLog(write)
 
     private fun addToList(name: String, config: Config?, state: Tunnel.State): ObservableTunnel {
         val tunnel = ObservableTunnel(this, name, config, state)
@@ -86,7 +89,7 @@ class TunnelManager internal constructor(
         }
     }
 
-    override suspend fun delete(tunnel: ObservableTunnel): Unit = serializeOnMain {
+    suspend fun delete(tunnel: ObservableTunnel): Unit = serializeOnMain {
         if (!lifecycle.containsLocked(tunnel))
             return@serializeOnMain
         val backend = backendProvider()
@@ -131,7 +134,7 @@ class TunnelManager internal constructor(
         lastUsedTunnel = tunnel
     }
 
-    override suspend fun getTunnelConfig(tunnel: ObservableTunnel): Config = serializeOnMain {
+    suspend fun getTunnelConfig(tunnel: ObservableTunnel): Config = serializeOnMain {
         getTunnelConfigLocked(tunnel)
     }
 
@@ -221,7 +224,7 @@ class TunnelManager internal constructor(
 
     suspend fun saveState(): Unit = serializeOnMain { lifecycle.persistLocked() }
 
-    override suspend fun setTunnelConfig(tunnel: ObservableTunnel, config: Config): Config = serializeOnMain {
+    suspend fun setTunnelConfig(tunnel: ObservableTunnel, config: Config): Config = serializeOnMain {
         if (!lifecycle.containsLocked(tunnel))
             return@serializeOnMain tunnel.cachedConfig ?: config
         val current = appliedGoConfig
@@ -240,7 +243,7 @@ class TunnelManager internal constructor(
         }
     }
 
-    override suspend fun setTunnelName(tunnel: ObservableTunnel, name: String): String = serializeOnMain {
+    suspend fun setTunnelName(tunnel: ObservableTunnel, name: String): String = serializeOnMain {
         if (!lifecycle.containsLocked(tunnel))
             return@serializeOnMain tunnel.name
         if (name == tunnel.name) return@serializeOnMain tunnel.name
@@ -276,7 +279,7 @@ class TunnelManager internal constructor(
         }
     }
 
-    override suspend fun setTunnelState(tunnel: ObservableTunnel, state: Tunnel.State): Tunnel.State = serializeOnMain {
+    suspend fun setTunnelState(tunnel: ObservableTunnel, state: Tunnel.State): Tunnel.State = serializeOnMain {
         setTunnelStateLocked(backendProvider(), tunnel, state)
     }
 
@@ -301,7 +304,7 @@ class TunnelManager internal constructor(
     }
 
     /** Backend callbacks arrive outside the gate; cleanup persistence queues behind active intents. */
-    override fun onBackendStateChange(tunnel: ObservableTunnel, state: Tunnel.State) {
+    internal fun onBackendStateChange(tunnel: ObservableTunnel, state: Tunnel.State) {
         scope.launch {
             try {
                 lifecycle.backendStateChanged(tunnel, state)
@@ -343,7 +346,7 @@ class TunnelManager internal constructor(
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to handle network change for tunnel ${tunnel.name}", e)
             } finally {
-                Log.i(TAG, "Network change for tunnel ${tunnel.name}: $action")
+                writeLog { Log.i(TAG, "Network change for tunnel ${tunnel.name}: $action") }
             }
         }
     }
@@ -387,7 +390,7 @@ class TunnelManager internal constructor(
         tunnel.onStateChanged(operations.readStateLocked(backendProvider(), tunnel))
     }
 
-    override suspend fun getTunnelStatistics(tunnel: ObservableTunnel): Statistics = withContext(mainDispatcher) {
+    suspend fun getTunnelStatistics(tunnel: ObservableTunnel): Statistics = withContext(mainDispatcher) {
         val statistics = withContext(Dispatchers.IO) { backendProvider().getStatistics(tunnel) }
         check(statistics.isCurrent) { "Statistics source session is no longer current" }
         tunnel.onStatisticsChanged(statistics)!!

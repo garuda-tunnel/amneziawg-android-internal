@@ -25,7 +25,11 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import kotlin.coroutines.ContinuationInterceptor
 
-/** Exercises the real manager and observable with fake backend, files, and preference writes. */
+/**
+ * Exercises the real manager and observable: the operation gate, callbacks, persistence, and
+ * network restart with fake backend, files, and preferences. Does not exercise Android lifecycle,
+ * broadcasts, JNI, or the actual preference store.
+ */
 class TunnelManagerTest {
     private val config = Config.parse(("[Interface]\n" +
         "PrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n").reader().buffered())
@@ -110,16 +114,52 @@ class TunnelManagerTest {
         assertSame(replacementConfig, fixture.backend.appliedConfig)
     }
 
+    /** Committing UP persists the profile as last used; an earlier DOWN must not do so. */
+    @Test
+    fun managerSavesLastUsedTunnelAfterUp() = runBlocking {
+        val fixture = Fixture(this)
+        val tunnel = fixture.manager.create("vpn", config)
+        fixture.manager.setTunnelState(tunnel, DOWN)
+        assertTrue(fixture.lastUsedWrites.isEmpty())
+
+        assertEquals(UP, fixture.manager.setTunnelState(tunnel, UP))
+
+        assertEquals(listOf("vpn"), fixture.lastUsedWrites)
+        assertSame(tunnel, fixture.manager.lastUsedTunnel)
+    }
+
+    /** Restart after a failed file save uses the live config selected before going DOWN. */
+    @Test
+    fun networkRestartUsesLiveConfigAfterFailedSave() = runBlocking {
+        val fixture = Fixture(this)
+        val tunnel = fixture.manager.create("vpn", config)
+        fixture.manager.setTunnelState(tunnel, UP)
+        fixture.store.failSave = true
+        val failure = runCatching { fixture.manager.setTunnelConfig(tunnel, replacementConfig) }
+        assertTrue(failure.exceptionOrNull() is ConfigWriteFailed)
+        assertSame(config, fixture.store.load("vpn"))
+        fixture.backend.commands.clear()
+
+        fixture.manager.onNetworkChange(networkLost = false)
+
+        assertEquals(listOf(DOWN, UP), fixture.backend.commands)
+        assertSame(replacementConfig, fixture.backend.appliedConfig)
+        assertEquals(UP, tunnel.state)
+    }
+
+    /** A deleted object cannot overwrite the config of a different profile with the same name. */
     @Test
     fun deletedObjectCannotSaveANameReusingProfile() = runBlocking {
         assertStaleRequestIgnored(this) { manager, deleted -> manager.setTunnelConfig(deleted, replacementConfig) }
     }
 
+    /** A deleted object cannot rename a different profile with the same name. */
     @Test
     fun deletedObjectCannotRenameANameReusingProfile() = runBlocking {
         assertStaleRequestIgnored(this) { manager, deleted -> manager.setTunnelName(deleted, "ghost") }
     }
 
+    /** A deleted object cannot remove the file of a different profile with the same name. */
     @Test
     fun deletedObjectCannotDeleteANameReusingProfile() = runBlocking {
         assertStaleRequestIgnored(this) { manager, deleted -> manager.delete(deleted) }
@@ -149,9 +189,10 @@ class TunnelManagerTest {
         val store = MemoryStore()
         var saved = emptySet<String>()
             private set
+        val lastUsedWrites = mutableListOf<String?>()
         val manager = TunnelManager(store, { backend },
             scope.coroutineContext[ContinuationInterceptor] as CoroutineDispatcher, scope,
-            { names -> onSave(names); saved = names }, {})
+            { names -> onSave(names); saved = names }, { lastUsedWrites.add(it) }, emitLog = {})
     }
 
     private class FakeBackend : Backend.InMemoryState {
@@ -159,8 +200,10 @@ class TunnelManagerTest {
         var state = DOWN
         var appliedConfig: Config? = null
             private set
+        val commands = mutableListOf<State>()
         override fun getState(tunnel: Tunnel) = state
         override fun setState(tunnel: Tunnel, state: State, config: Config?): State {
+            commands.add(state)
             this.state = state
             appliedConfig = if (state == UP) config else null
             return state
