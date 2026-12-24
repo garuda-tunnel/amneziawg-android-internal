@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
+	"runtime"
 	"sync"
 	"time"
 
@@ -51,6 +53,19 @@ func (h TunnelHandle) close() error {
 		return err
 	case <-timer.C:
 		return errTunnelShutdownTimeout
+	}
+}
+
+// config returns the device's UAPI configuration, or false if it failed or
+// teardown has closed the device. Device.Close closes Wait before releasing the
+// IPC lock, so a read that waited behind Close sees it.
+func (h TunnelHandle) config() (string, bool) {
+	settings, err := h.device.IpcGet()
+	select {
+	case <-h.device.Wait():
+		return "", false
+	default:
+		return settings, err == nil
 	}
 }
 
@@ -112,7 +127,11 @@ func (s *uapiServer) Close() error {
 		// A returning handler may already have closed its socket.
 		_ = client.Close()
 	}
-	return s.Listener.Close()
+	// Pinned Close can race its own inotify worker to the cancel pipe; that is not a teardown failure.
+	if err := s.Listener.Close(); !errors.Is(err, os.ErrClosed) {
+		return err
+	}
+	return nil
 }
 
 // protectableBind pins sockets through JNI protection; see ../../../docs/workarounds.md#android-socket-protection-lifetime.
@@ -154,7 +173,11 @@ func (b *protectableBind) withSocketFDs(protect func(int, int)) {
 // dereferences its nil socket, and the bind API cannot tell which family opened.
 func peekSocketFD(peek func() (int, error)) (fd int) {
 	defer func() {
-		if recover() != nil {
+		if r := recover(); r != nil {
+			// Only the nil-socket dereference is expected; any other panic is a real bug.
+			if _, ok := r.(runtime.Error); !ok {
+				panic(r)
+			}
 			fd = -1
 		}
 	}()

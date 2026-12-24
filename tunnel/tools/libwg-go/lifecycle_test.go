@@ -7,7 +7,9 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"sync"
@@ -78,6 +80,7 @@ func TestDeviceSelfCloseStopsRotationBeforeRetiringHandle(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("self-close did not complete")
 	}
+	assertNoHandleWorkers(t)
 	assertGoroutinesExit(t, baseline)
 }
 
@@ -118,18 +121,15 @@ func TestFailedDeviceStartupAlreadyHasUAPIAcceptConsumer(t *testing.T) {
 func TestUAPICloseReleasesIdleHandler(t *testing.T) {
 	baseline := runtime.NumGoroutine()
 	listener := pinnedUAPI(t)
-	handle := newUAPITestHandle(t, listener)
+	handle := newUAPITestHandle(t, listener, 0)
 	handling := make(chan struct{})
 	done := make(chan error, 1)
-	allowExit := make(chan struct{})
-	release := sync.OnceFunc(func() { close(allowExit) })
-	defer release()
 	err := handle.startDevice(func(client net.Conn) {
 		defer client.Close()
 		close(handling)
 		_, err := client.Read(make([]byte, 1))
 		done <- err
-		<-allowExit
+		time.Sleep(workerHold)
 	}, func() error { return nil })
 	if err != nil {
 		t.Fatal(err)
@@ -156,18 +156,13 @@ func TestUAPICloseReleasesIdleHandler(t *testing.T) {
 	}
 	select {
 	case err := <-closed:
-		t.Fatalf("handle closed before the handler returned: %v", err)
-	case <-time.After(25 * time.Millisecond):
-	}
-	release()
-	select {
-	case err := <-closed:
 		if err != nil {
 			t.Fatal(err)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("handle did not close after the handler returned")
 	}
+	assertNoHandleWorkers(t)
 	assertGoroutinesExit(t, baseline)
 }
 
@@ -201,11 +196,12 @@ func TestProtectAfterBindCloseReportsNoSockets(t *testing.T) {
 	}
 }
 
-// Hold the first connection returned by pinned Accept until the server has marked itself closed.
+// Hold the first connection returned by pinned Accept until hold after the server has marked itself closed.
 type handoffListener struct {
 	net.Listener
 	accepted chan struct{}
 	release  chan struct{}
+	hold     time.Duration
 }
 
 func (l handoffListener) Accept() (net.Conn, error) {
@@ -223,7 +219,7 @@ func (l handoffListener) Accept() (net.Conn, error) {
 
 func (l handoffListener) Close() error {
 	err := l.Listener.Close()
-	close(l.release)
+	time.AfterFunc(l.hold, func() { close(l.release) })
 	return err
 }
 
@@ -249,6 +245,34 @@ func pinnedUAPI(t *testing.T) net.Listener {
 	return listener
 }
 
+// workerHold keeps one test worker busy after shutdown starts while the others
+// exit at once, so a close that does not join that worker returns while it runs.
+// Each WaitGroup pair has a test that holds only its worker: the handler in
+// TestUAPICloseReleasesIdleHandler, the accept loop in
+// TestHandleCloseJoinsUAPIHandoff and the watcher in
+// TestHandleCloseDrainsQueuedUAPIClients.
+const workerHold = 200 * time.Millisecond
+
+var handleWorkerFrame = regexp.MustCompile(`\(\*uapiServer\)\.serve(\.func\d+)?\(|TunnelHandle\.(startDevice|watchDeviceClose)\.func1\(`)
+
+// assertNoHandleWorkers fails if a goroutine still runs the UAPI accept loop, a
+// handler or the device-close watcher. The retry, far below workerHold, only lets
+// joined workers finish returning after WaitGroup.Done.
+func assertNoHandleWorkers(t *testing.T) {
+	t.Helper()
+	buf := make([]byte, 1<<20)
+	for deadline := time.Now().Add(20 * time.Millisecond); ; {
+		stacks := buf[:runtime.Stack(buf, true)]
+		if !handleWorkerFrame.Match(stacks) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("a handle worker outlived close:\n%s", stacks)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 func assertGoroutinesExit(t *testing.T, baseline int) {
 	t.Helper()
 	for deadline := time.Now().Add(time.Second); runtime.NumGoroutine() > baseline; {
@@ -260,22 +284,26 @@ func assertGoroutinesExit(t *testing.T, baseline int) {
 	}
 }
 
-func newUAPITestHandle(t *testing.T, listener net.Listener) TunnelHandle {
+// newUAPITestHandle starts a watcher that runs watcherHold past device close.
+func newUAPITestHandle(t *testing.T, listener net.Listener, watcherHold time.Duration) TunnelHandle {
 	t.Helper()
 	dev := device.NewDevice(tuntest.NewChannelTUN().TUN(), bindtest.NewChannelBinds()[0],
 		device.NewLogger(device.LogLevelSilent, ""))
 	handle := TunnelHandle{device: dev, uapi: &uapiServer{Listener: listener}, workers: new(sync.WaitGroup)}
 	t.Cleanup(dev.Close)
 	t.Cleanup(func() { _ = handle.uapi.Close() })
-	handle.watchDeviceClose(func() bool { return false }, func(error) { t.Error("external close did not own teardown") })
+	handle.watchDeviceClose(func() bool {
+		time.Sleep(watcherHold)
+		return false
+	}, func(error) { t.Error("external close did not own teardown") })
 	return handle
 }
 
 // Abandoning the pinned listener after a late handoff would strand its second error producer.
 func TestHandleCloseJoinsUAPIHandoff(t *testing.T) {
 	baseline := runtime.NumGoroutine()
-	listener := handoffListener{pinnedUAPI(t), make(chan struct{}), make(chan struct{})}
-	handle := newUAPITestHandle(t, listener)
+	listener := handoffListener{pinnedUAPI(t), make(chan struct{}), make(chan struct{}), workerHold}
+	handle := newUAPITestHandle(t, listener, 0)
 	if err := handle.startDevice(func(net.Conn) { t.Error("started a handler after Close") }, func() error { return nil }); err != nil {
 		t.Fatal(err)
 	}
@@ -292,6 +320,7 @@ func TestHandleCloseJoinsUAPIHandoff(t *testing.T) {
 	if err := handle.close(); err != nil {
 		t.Fatal(err)
 	}
+	assertNoHandleWorkers(t)
 	assertGoroutinesExit(t, baseline)
 }
 
@@ -315,8 +344,8 @@ func waitPinnedAcceptBlocked(t *testing.T) {
 // Stopping at the first terminal error would strand the pinned accept worker on its full queue.
 func TestHandleCloseDrainsQueuedUAPIClients(t *testing.T) {
 	baseline := runtime.NumGoroutine()
-	listener := handoffListener{pinnedUAPI(t), make(chan struct{}), make(chan struct{})}
-	handle := newUAPITestHandle(t, listener)
+	listener := handoffListener{pinnedUAPI(t), make(chan struct{}), make(chan struct{}), 0}
+	handle := newUAPITestHandle(t, listener, workerHold)
 	if err := handle.startDevice(func(net.Conn) { t.Error("started a handler after Close") }, func() error { return nil }); err != nil {
 		t.Fatal(err)
 	}
@@ -337,6 +366,7 @@ func TestHandleCloseDrainsQueuedUAPIClients(t *testing.T) {
 	if err := handle.close(); err != nil {
 		t.Fatal(err)
 	}
+	assertNoHandleWorkers(t)
 	assertGoroutinesExit(t, baseline)
 }
 
@@ -350,6 +380,125 @@ func TestPeekSocketFDReportsUnopenedFamily(t *testing.T) {
 		if fd := peekSocketFD(peek); fd != -1 {
 			t.Errorf("%s: got descriptor %d for an unopened family; want -1", name, fd)
 		}
+	}
+}
+
+// Only the nil-socket runtime error is a missing family; other panics must surface.
+func TestPeekSocketFDPropagatesUnexpectedPanic(t *testing.T) {
+	defer func() {
+		if recover() == nil {
+			t.Fatal("peekSocketFD swallowed a non-runtime panic")
+		}
+	}()
+	peekSocketFD(func() (int, error) { panic("unexpected getter failure") })
+}
+
+// peekCountingBind counts descriptor getter calls on a channel bind.
+type peekCountingBind struct {
+	conn.Bind
+	calls *int
+}
+
+func (b peekCountingBind) PeekLookAtSocketFd4() (int, error) { *b.calls++; return -1, nil }
+func (b peekCountingBind) PeekLookAtSocketFd6() (int, error) { *b.calls++; return -1, nil }
+
+// A closed bind must report no sockets without reaching the getters, whose
+// recover would otherwise hide a missing open-state check.
+func TestProtectClosedBindSkipsGetters(t *testing.T) {
+	calls := 0
+	bind := &protectableBind{Bind: peekCountingBind{bindtest.NewChannelBinds()[0], &calls}}
+	if _, _, err := bind.Open(0); err != nil {
+		t.Fatal(err)
+	}
+	if err := bind.Close(); err != nil {
+		t.Fatal(err)
+	}
+	v4, v6 := 0, 0
+	bind.withSocketFDs(func(a, b int) { v4, v6 = a, b })
+	if v4 != -1 || v6 != -1 || calls != 0 {
+		t.Fatalf("got descriptors %d, %d and %d getter calls after Close; want -1, -1 and none", v4, v6, calls)
+	}
+}
+
+type acceptResult struct {
+	conn net.Conn
+	err  error
+}
+
+// scriptedListener returns scripted Accept results in order.
+type scriptedListener struct {
+	net.Listener
+	t       *testing.T
+	results []acceptResult
+	calls   int
+}
+
+func (l *scriptedListener) Accept() (net.Conn, error) {
+	l.calls++
+	if l.calls > len(l.results) {
+		l.t.Error("Accept called after both terminal errors")
+		return nil, net.ErrClosed
+	}
+	r := l.results[l.calls-1]
+	return r.conn, r.err
+}
+
+func (l *scriptedListener) Close() error { return nil }
+
+// A connection queued between the pinned listener's two terminal errors must
+// not end the drain, and after Close it is closed instead of handed off.
+func TestServeAfterCloseDrainsBothTerminalErrors(t *testing.T) {
+	late, peer := net.Pipe()
+	defer peer.Close()
+	listener := &scriptedListener{t: t, results: []acceptResult{{err: net.ErrClosed}, {conn: late}, {err: net.ErrClosed}}}
+	server := &uapiServer{Listener: listener}
+	// net.Pipe rejects deadlines once either end is closed.
+	if err := peer.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if err := server.Close(); err != nil {
+		t.Fatal(err)
+	}
+	server.serve(new(sync.WaitGroup), func(net.Conn) { t.Error("handed off a connection after Close") })
+	if listener.calls != 3 {
+		t.Fatalf("serve called Accept %d times; want 3, through the second terminal error", listener.calls)
+	}
+	if _, err := peer.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+		t.Fatalf("late connection read returned %v, want EOF after serve closed it", err)
+	}
+}
+
+type closeErrListener struct {
+	net.Listener
+	err error
+}
+
+func (l closeErrListener) Close() error { return l.err }
+
+// Pinned listener Close can lose its cancel pipe to its own inotify worker;
+// that race must not be reported as a teardown failure, unlike other errors.
+func TestUAPICloseIgnoresPinnedCancelPipeRace(t *testing.T) {
+	cancelRace := &os.PathError{Op: "write", Path: "|1", Err: os.ErrClosed}
+	if err := (&uapiServer{Listener: closeErrListener{err: cancelRace}}).Close(); err != nil {
+		t.Fatalf("cancel-pipe race reported as %v", err)
+	}
+	other := errors.New("inotify close failed")
+	if err := (&uapiServer{Listener: closeErrListener{err: other}}).Close(); !errors.Is(err, other) {
+		t.Fatalf("listener close returned %v, want %v", err, other)
+	}
+}
+
+// A configuration read that waited behind teardown must not report the closed device.
+func TestConfigAfterDeviceCloseReportsMissing(t *testing.T) {
+	dev := device.NewDevice(tuntest.NewChannelTUN().TUN(), bindtest.NewChannelBinds()[0],
+		device.NewLogger(device.LogLevelSilent, ""))
+	handle := TunnelHandle{device: dev}
+	if _, ok := handle.config(); !ok {
+		t.Fatal("live device reported no configuration")
+	}
+	dev.Close()
+	if settings, ok := handle.config(); ok {
+		t.Fatalf("closed device returned configuration %q", settings)
 	}
 }
 

@@ -338,14 +338,15 @@ func awgProtectSockets(tunnelHandle int32, env *C.JNIEnv, service C.jobject, met
 
 //export awgGetConfig
 func awgGetConfig(tunnelHandle int32) *C.char {
+	// A stuck IpcGet must not hold the table lock that awgTurnOff needs.
 	tunnelHandlesMutex.RLock()
-	defer tunnelHandlesMutex.RUnlock()
 	handle, ok := tunnelHandles[tunnelHandle]
+	tunnelHandlesMutex.RUnlock()
 	if !ok {
 		return nil
 	}
-	settings, err := handle.device.IpcGet()
-	if err != nil {
+	settings, ok := handle.config()
+	if !ok {
 		return nil
 	}
 	return C.CString(settings)

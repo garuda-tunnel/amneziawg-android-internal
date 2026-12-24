@@ -51,7 +51,8 @@ returns. The wrapper excludes bind `Open` and `Close` through the callback.
 The getters also dereference UDP connections that `StdNetBind.Close` sets to
 nil, so the wrapper tracks whether the bind is open and reports no descriptors
 otherwise. An open bind can still lack one family (`EAFNOSUPPORT`), and the bind
-API cannot say which, so a getter panic reports -1 for that family. Remove it when the dependency provides a protection hook or holds the sockets
+API cannot say which, so a getter's runtime panic reports -1 for that family.
+Remove it when the dependency provides a protection hook or holds the sockets
 live through the caller's full protection callback.
 
 ## Accepted UAPI connection teardown
@@ -63,7 +64,12 @@ send one terminal error into a one-slot channel, and the accept worker first
 queues accepted connections into another one-slot channel. A consumer that stops
 at the first error can leave the accept worker blocked on that queue, so the
 server keeps calling `Accept` until it has consumed both errors, and closes any
-connection handed off after `Close`. Remove the wrapper when the dependency
+connection handed off after `Close`. After both errors, at most one connection
+can remain in the pinned one-slot queue; it is never handed off, and Go's
+`netFD` finalizer closes it at GC. Pinned listener `Close` closes the inotify
+descriptor before writing to its cancel pipe, so the inotify worker can close
+that pipe first; the server drops the resulting `os.ErrClosed`. Remove the wrapper when the dependency
 closes accepted connections on handle teardown or otherwise unblocks all their
 handlers. Remove the error drain when listener `Close` stops its workers without
-a consumer.
+a consumer, and the `os.ErrClosed` filter when it cancels before closing the
+inotify descriptor.
