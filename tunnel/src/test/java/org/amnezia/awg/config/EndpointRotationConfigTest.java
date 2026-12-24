@@ -81,6 +81,23 @@ public class EndpointRotationConfigTest {
     // Fixtures: documentation addresses only (RFC 5737 / RFC 3849), synthetic keys and literal
     // endpoints, so nothing here resolves DNS.
 
+    /** Probe trials need both bounds of the pinned device's handshake delay to fit. */
+    @Test
+    public void probe_requires_rekey_timeout_at_most_five_seconds() throws Exception {
+        for (final String value : List.of("6", "1-6", "5-60", "4294967295"))
+            assertReason(probeConfig(PROBE_LINE, PROBE_OWNER_PREFIX)
+                            .replace("[Interface]\n", "[Interface]\nRekeyTimeout = " + value + "\n"),
+                    Section.INTERFACE, Location.REKEY_TIMEOUT, Reason.INVALID_VALUE);
+        for (final String value : List.of("0", "5", "0-5", "05", "5-5"))
+            assertTrue(parse(probeConfig(PROBE_LINE, PROBE_OWNER_PREFIX)
+                    .replace("[Interface]\n", "[Interface]\nRekeyTimeout = " + value + "\n")).hasEndpointRotationProbe());
+        for (final String value : List.of("+5", "5-3", "1 - 5"))
+            assertReason(probeConfig(PROBE_LINE, PROBE_OWNER_PREFIX)
+                            .replace("[Interface]\n", "[Interface]\nRekeyTimeout = " + value + "\n"),
+                    Section.INTERFACE, Location.REKEY_TIMEOUT, Reason.INVALID_NUMBER);
+        assertEquals("60", parse(config("RekeyTimeout = 60\n", "")).getInterface().getRekeyTimeout().orElseThrow());
+    }
+
     @Test
     public void probe_round_trips_without_keepalive_and_never_reaches_uapi() throws Exception {
         // Rotation no longer depends on inbound keepalives, so a probe peer needs no

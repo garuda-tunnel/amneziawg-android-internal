@@ -21,6 +21,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/amnezia-vpn/amneziawg-go/v3/conn"
@@ -57,10 +58,11 @@ const (
 // return cut models symmetric NAT: responder-to-client packets are dropped
 // only while the client has the first alias selected.
 type testPath struct {
-	mu       sync.Mutex
-	selected netip.AddrPort
-	cut      direction
-	dropped  chan struct{}
+	mu         sync.Mutex
+	selected   netip.AddrPort
+	cut        direction
+	dropped    chan struct{}
+	handshakes chan conn.Endpoint
 }
 
 type dropBind struct {
@@ -76,6 +78,16 @@ func (b *dropBind) Send(bufs [][]byte, dst conn.Endpoint) error {
 	drop := b.path.cut == b.direction && (b.direction == outbound && dst == firstPort ||
 		b.direction == inbound && b.path.selected == firstEndpoint)
 	b.path.mu.Unlock()
+	if b.direction == outbound {
+		for _, packet := range bufs {
+			if len(packet) >= 4 && binary.LittleEndian.Uint32(packet) == device.MessageInitiationType {
+				select {
+				case b.path.handshakes <- dst:
+				default:
+				}
+			}
+		}
+	}
 	if !drop {
 		return b.Bind.Send(bufs, dst)
 	}
@@ -156,7 +168,12 @@ type testPair struct {
 
 func genTestPair(t *testing.T) *testPair {
 	t.Helper()
-	path := &testPath{selected: firstEndpoint, dropped: make(chan struct{}, 1)}
+	return genTestPairWithRekey(t, "")
+}
+
+func genTestPairWithRekey(t *testing.T, timeout string) *testPair {
+	t.Helper()
+	path := &testPath{selected: firstEndpoint, dropped: make(chan struct{}, 1), handshakes: make(chan conn.Endpoint, 32)}
 	clock := &integrationClock{
 		engineClock: engineClock{now: engineEpoch, timers: make(map[*engineTimer]time.Time)},
 		armed:       make(chan time.Duration, 2),
@@ -169,12 +186,56 @@ func genTestPair(t *testing.T) *testPair {
 	wrapped, probe := WrapTUN(raw, true, 17, clock.Now)
 	client := newTestNode(t, clientTUN, wrapped, clientBind, clientIP, "client")
 	responder := newTestNode(t, responderTUN, responderTUN.TUN(), responderBind, responderIP, "responder")
+	if timeout != "" {
+		configure(t, client.dev, "rekey_timeout="+timeout+"\n")
+	}
 	configurePeer(t, client.dev, responder.key, firstPort, netip.PrefixFrom(responderIP, 32))
 	// Like awgTurnOn, disable roaming after IpcSet creates the client peer.
 	// The test bind reports the replacement alias even on the first path.
 	client.dev.DisableSomeRoamingForBrokenMobileSemantics()
 	configurePeer(t, responder.dev, client.key, clientPort, netip.PrefixFrom(clientIP, 32))
 	return &testPair{client, responder, clientBind, raw, probe, path, clock}
+}
+
+// TestRotationColdStartTriesEachCandidateOnWire checks native initiation with
+// no session keys, a blocked first address, and the same peer on the second.
+func TestRotationColdStartTriesEachCandidateOnWire(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := genTestPairWithRekey(t, "5")
+		p.path.mu.Lock()
+		p.path.cut = outbound
+		p.path.mu.Unlock()
+		p.start(t, p.probe.Probe)
+		p.clock.expectTimer(t, 10*time.Second)
+		if got := await(t, p.path.handshakes, "first candidate handshake"); got != firstPort {
+			t.Fatalf("first initiation via %v, want %v", got, firstPort)
+		}
+		for i, step := range []time.Duration{10 * time.Second, 5 * time.Second, 5 * time.Second} {
+			time.Sleep(step)
+			p.clock.advance(t, step)
+			next := 5 * time.Second
+			if i == 2 {
+				next = 10 * time.Second
+			}
+			p.clock.expectTimer(t, next)
+		}
+		p.expectEndpoint(t, secondEndpoint.String())
+		// Keep the second trial active while each confirmation allows another
+		// chance to initiate if the preceding address sent just before the switch.
+		for _, step := range []time.Duration{10 * time.Second, 5 * time.Second} {
+			time.Sleep(step)
+			p.clock.advance(t, step)
+			p.clock.expectTimer(t, 5*time.Second)
+		}
+		time.Sleep(5*time.Second - time.Nanosecond)
+		synctest.Wait()
+		for len(p.path.handshakes) != 0 {
+			if <-p.path.handshakes == replacementPort {
+				return
+			}
+		}
+		t.Fatal("second candidate received no initiation before its third miss")
+	})
 }
 
 func newTestNode(t *testing.T, raw *tuntest.ChannelTUN, nic tun.Device, bind conn.Bind, ip netip.Addr, name string) testNode {

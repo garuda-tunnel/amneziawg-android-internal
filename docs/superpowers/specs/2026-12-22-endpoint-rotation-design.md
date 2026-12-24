@@ -55,7 +55,8 @@ The previous design inferred liveness from `rx_bytes` growth and handshake timer
   2. the target is a valid IPv4 address;
   3. the interface has at least one IPv4 `Address`, which is the probe's source;
   4. the target is routed to this peer. Over the effective AllowedIPs of the whole config, the longest-prefix owner of the target is this peer. "Effective" means what amneziawg-go builds: sections are applied in order, repeated public-key sections merge into one peer, and a later identical prefix for another peer takes the prefix over;
-  5. the peer's public key appears in exactly one `[Peer]` section. Otherwise the endpoint and host that Go ends up using would differ from the section that carries the probe.
+  5. the peer's public key appears in exactly one `[Peer]` section. Otherwise the endpoint and host that Go ends up using would differ from the section that carries the probe;
+  6. the interface's `RekeyTimeout`, if set, is a valid single value or range with no value above 5 s. The device preserves its last initiation time on an endpoint change and uses the range for suppression and retransmission.
 - Accepted consequence: a config with the key fails to import into stock amneziawg-android (`UNKNOWN_ATTRIBUTE`).
 
 ## Behaviour
@@ -67,7 +68,7 @@ The previous design inferred liveness from `rx_bytes` growth and handshake timer
 - Timings are fixed constants, to be tuned later:
   - **Healthy:** one probe every 30 s, with a 5 s reply deadline.
   - **Confirming:** after a miss, up to two more probes 5 s apart. Three consecutive misses mean the address is dead. Worst-case detection is about 45 s.
-  - **Trial** after start, a switch, or a reset: the first probe is sent immediately with a fixed 10 s deadline, followed by up to two confirmations with 5 s deadlines. A matching reply returns the peer to healthy. Three consecutive misses move to the next address. The interface's `RekeyTimeout` does not affect rotation.
+  - **Trial** after start, a switch, or a reset: the first probe is sent immediately with a fixed 10 s deadline, followed by up to two confirmations with 5 s deadlines. A matching reply returns the peer to healthy. Three consecutive misses move to the next address. The validated `RekeyTimeout` does not scale these deadlines.
   - **Backoff** after a full failed round: 5, 10, 20, 40, then 60 s (cap). It resets when an address passes its trial.
 - **Next address:** the peer cycles through its shuffled candidate list, at most 16 addresses taken from one resolution. After the last address, it asks Java for a fresh resolution, then applies backoff. If no fresh list arrives, it keeps the old list. A literal IPv4 `Endpoint` is a one-element list that is never re-resolved.
 - **Endpoint update result.** Applying an address uses `IpcSet` only, with no forced handshake initiation; probe traffic triggers the handshake. If `IpcSet` fails, the address was not applied. This is logged and treated as a failed trial of that address, separate from a probe failure. The "applied endpoint" shown to the user is always read back from amneziawg-go.

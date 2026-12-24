@@ -254,7 +254,8 @@ public final class Config {
          * public-key sections merge into one peer, the longest matching IPv4 prefix wins and an
          * equal-length prefix is taken over by the later one; sections with the interface's own
          * public key are ignored (amneziawg-go drops them). Configs without a probe are not
-         * validated; {@code PersistentKeepalive} is an ordinary, independent option.
+         * validated; {@code PersistentKeepalive} is an ordinary, independent option. With a
+         * probe, every configured {@code RekeyTimeout} value must be at most five seconds.
          *
          * @return the built {@code Config}
          * @throws BadConfigException for a probe peer: {@code Location.ENDPOINT} with
@@ -277,6 +278,7 @@ public final class Config {
                 probing |= peer.getEndpointRotationProbe().isPresent();
             if (!probing)
                 return;
+            validateProbeRekeyTimeout();
             if (!hasIpv4Address())
                 throw new BadConfigException(Section.INTERFACE, Location.ADDRESS,
                         Reason.MISSING_ATTRIBUTE, null);
@@ -303,6 +305,36 @@ public final class Config {
                     throw new BadConfigException(Section.PEER, Location.ALLOWED_IPS,
                             Reason.INVALID_VALUE, peer.getEndpointRotationProbe().get().getHostAddress());
             }
+        }
+
+        private void validateProbeRekeyTimeout() throws BadConfigException {
+            final String value = interfaze.getRekeyTimeout().orElse(null);
+            if (value == null)
+                return;
+            final long hi;
+            try {
+                final String[] bounds = value.split("-", -1);
+                if (bounds.length > 2)
+                    throw new NumberFormatException("Expected a value or range");
+                final long lo = parseRekeySeconds(bounds[0]);
+                hi = bounds.length == 1 ? lo : parseRekeySeconds(bounds[1]);
+                if (hi < lo)
+                    throw new NumberFormatException("Inverted range");
+            } catch (final NumberFormatException e) {
+                throw new BadConfigException(Section.INTERFACE, Location.REKEY_TIMEOUT, value, e);
+            }
+            // The device suppresses initiations using Lo and retransmits using a value up to Hi.
+            if (hi > 5)
+                throw new BadConfigException(Section.INTERFACE, Location.REKEY_TIMEOUT, Reason.INVALID_VALUE, value);
+        }
+
+        private static long parseRekeySeconds(final String value) {
+            if (value.isEmpty() || !value.chars().allMatch(c -> c >= '0' && c <= '9'))
+                throw new NumberFormatException("Expected unsigned decimal seconds");
+            final long seconds = Long.parseLong(value);
+            if (seconds > 0xffff_ffffL)
+                throw new NumberFormatException("Value outside uint32");
+            return seconds;
         }
 
         private boolean hasIpv4Address() {
