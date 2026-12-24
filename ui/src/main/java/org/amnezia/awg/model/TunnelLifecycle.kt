@@ -17,6 +17,9 @@ internal class TunnelLifecycle<T : Tunnel>(
     private val persist: suspend (Set<String>) -> Unit,
     private val onApplied: (Backend, T, Config, Tunnel.State) -> Unit = { _, _, _, _ -> },
 ) {
+    /** Membership is by object identity, not a name that another profile can reuse. */
+    fun containsLocked(tunnel: T): Boolean = tunnels.any { it === tunnel }
+
     suspend fun persistLocked() {
         persist(tunnels.filter { stateOf(it) == Tunnel.State.UP }.mapTo(mutableSetOf()) { it.name })
     }
@@ -26,7 +29,7 @@ internal class TunnelLifecycle<T : Tunnel>(
         onUp: suspend () -> Unit = {},
     ): Tunnel.State {
         // An object captured before entering the gate may have been deleted or replaced.
-        if (tunnels.none { it === tunnel })
+        if (!containsLocked(tunnel))
             return Tunnel.State.DOWN
         return persistResultLocked {
             val actual = try {

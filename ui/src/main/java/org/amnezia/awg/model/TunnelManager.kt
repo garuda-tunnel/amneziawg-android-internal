@@ -14,6 +14,8 @@ import androidx.databinding.BaseObservable
 import androidx.databinding.Bindable
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
@@ -40,19 +42,31 @@ import org.amnezia.awg.util.applicationScope
 /**
  * Maintains and mediates changes to the set of available AmneziaWG tunnels,
  */
-class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
+class TunnelManager internal constructor(
+    private val configStore: ConfigStore,
+    private val backendProvider: suspend () -> Backend,
+    private val mainDispatcher: CoroutineDispatcher,
+    private val scope: CoroutineScope,
+    saveRunningTunnels: suspend (Set<String>) -> Unit,
+    private val saveLastUsedTunnel: suspend (String?) -> Unit,
+) : BaseObservable(), ObservableTunnel.Owner {
+    constructor(configStore: ConfigStore) : this(
+        configStore, { getBackend() }, Dispatchers.Main.immediate, get().applicationScope,
+        UserKnobs::setRunningTunnels, UserKnobs::setLastUsedTunnel,
+    )
+
     private val operations = TunnelOperations()
     private val tunnels = CompletableDeferred<ObservableSortedKeyedArrayList<String, ObservableTunnel>>()
-    private val context: Context = get()
+    private val context: Context get() = get()
     private val tunnelMap: ObservableSortedKeyedArrayList<String, ObservableTunnel> = ObservableSortedKeyedArrayList(TunnelComparator)
     private var haveLoaded = false
     /** Maintained by the manager under the gate so routing uses the live Go config even if saving it to disk failed. */
     private var appliedGoConfig: Pair<ObservableTunnel, Config>? = null
     private val lifecycle = TunnelLifecycle(operations, tunnelMap, { it.state },
-        { tunnel, state -> tunnel.onStateChanged(state) }, UserKnobs::setRunningTunnels, ::recordAppliedConfig)
+        { tunnel, state -> tunnel.onStateChanged(state) }, saveRunningTunnels, ::recordAppliedConfig)
 
     private suspend fun <T> serializeOnMain(action: suspend () -> T): T =
-        withContext(Dispatchers.Main.immediate) { operations.serialize(action) }
+        withContext(mainDispatcher) { operations.serialize(action) }
 
     private fun addToList(name: String, config: Config?, state: Tunnel.State): ObservableTunnel {
         val tunnel = ObservableTunnel(this, name, config, state)
@@ -72,8 +86,10 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
         }
     }
 
-    suspend fun delete(tunnel: ObservableTunnel): Unit = serializeOnMain {
-        val backend = getBackend()
+    override suspend fun delete(tunnel: ObservableTunnel): Unit = serializeOnMain {
+        if (!lifecycle.containsLocked(tunnel))
+            return@serializeOnMain
+        val backend = backendProvider()
         val originalState = withContext(Dispatchers.IO) { backend.getState(tunnel) }
         val originalConfig = if (originalState == Tunnel.State.UP) selectConfigLocked(tunnel) else null
         val wasLastUsed = tunnel == lastUsedTunnel
@@ -111,11 +127,11 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
 
     private suspend fun setLastUsedTunnelLocked(tunnel: ObservableTunnel?) {
         if (tunnel == lastUsedTunnel) return
-        UserKnobs.setLastUsedTunnel(tunnel?.name)
+        saveLastUsedTunnel(tunnel?.name)
         lastUsedTunnel = tunnel
     }
 
-    suspend fun getTunnelConfig(tunnel: ObservableTunnel): Config = serializeOnMain {
+    override suspend fun getTunnelConfig(tunnel: ObservableTunnel): Config = serializeOnMain {
         getTunnelConfigLocked(tunnel)
     }
 
@@ -126,10 +142,10 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
         appliedGoConfig?.takeIf { it.first === tunnel }?.second ?: getTunnelConfigLocked(tunnel)
 
     fun onCreate() {
-        applicationScope.launch {
+        scope.launch {
             try {
                 serializeOnMain {
-                    val backend = getBackend()
+                    val backend = backendProvider()
                     val present = withContext(Dispatchers.IO) { configStore.enumerate() }
                     val running = operations.runningTunnelNamesLocked(backend)
                     for (name in present)
@@ -170,10 +186,10 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
         }
     }
 
-    private suspend fun refreshTunnelStates() = serializeOnMain {
+    private suspend fun refreshTunnelStates() = serializeOnMain<Unit> {
         try {
             if (haveLoaded) {
-                val running = operations.runningTunnelNamesLocked(getBackend())
+                val running = operations.runningTunnelNamesLocked(backendProvider())
                 for (tunnel in tunnelMap)
                     tunnel.onStateChanged(Tunnel.State.of(running.contains(tunnel.name)))
             }
@@ -186,7 +202,7 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
 
     suspend fun restoreState(force: Boolean): Unit = serializeOnMain {
         if (haveLoaded && (force || UserKnobs.restoreOnBoot.first()))
-            restoreStateLocked(getBackend())
+            restoreStateLocked(backendProvider())
     }
 
     private suspend fun restoreStateLocked(backend: Backend) {
@@ -205,13 +221,15 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
 
     suspend fun saveState(): Unit = serializeOnMain { lifecycle.persistLocked() }
 
-    suspend fun setTunnelConfig(tunnel: ObservableTunnel, config: Config): Config = serializeOnMain {
+    override suspend fun setTunnelConfig(tunnel: ObservableTunnel, config: Config): Config = serializeOnMain {
+        if (!lifecycle.containsLocked(tunnel))
+            return@serializeOnMain tunnel.cachedConfig ?: config
         val current = appliedGoConfig
         val cached = tunnel.cachedConfig
         if (cached != null && cached == config &&
             (current == null || current.first !== tunnel || current.second == config))
             return@serializeOnMain cached
-        val backend = getBackend()
+        val backend = backendProvider()
         withContext(NonCancellable) {
             val saved = operations.saveLocked(backend, tunnel, config) { applied ->
                 if (current?.first === tunnel)
@@ -222,14 +240,16 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
         }
     }
 
-    suspend fun setTunnelName(tunnel: ObservableTunnel, name: String): String = serializeOnMain {
+    override suspend fun setTunnelName(tunnel: ObservableTunnel, name: String): String = serializeOnMain {
+        if (!lifecycle.containsLocked(tunnel))
+            return@serializeOnMain tunnel.name
         if (name == tunnel.name) return@serializeOnMain tunnel.name
         if (Tunnel.isNameInvalid(name))
             throw IllegalArgumentException(context.getString(R.string.tunnel_error_invalid_name))
         if (tunnelMap.containsKey(name)) {
             throw IllegalArgumentException(context.getString(R.string.tunnel_error_already_exists, name))
         }
-        val backend = getBackend()
+        val backend = backendProvider()
         val originalState = withContext(Dispatchers.IO) { backend.getState(tunnel) }
         val originalConfig = if (originalState == Tunnel.State.UP) selectConfigLocked(tunnel) else null
         val wasLastUsed = tunnel == lastUsedTunnel
@@ -256,8 +276,8 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
         }
     }
 
-    suspend fun setTunnelState(tunnel: ObservableTunnel, state: Tunnel.State): Tunnel.State = serializeOnMain {
-        setTunnelStateLocked(getBackend(), tunnel, state)
+    override suspend fun setTunnelState(tunnel: ObservableTunnel, state: Tunnel.State): Tunnel.State = serializeOnMain {
+        setTunnelStateLocked(backendProvider(), tunnel, state)
     }
 
     private suspend fun setTunnelStateLocked(
@@ -272,7 +292,7 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
     }
 
     private fun recordAppliedConfig(backend: Backend, tunnel: ObservableTunnel, config: Config, actualState: Tunnel.State) {
-        if (backend is GoBackend) {
+        if (backend is Backend.InMemoryState) {
             if (actualState == Tunnel.State.UP)
                 appliedGoConfig = tunnel to config
             else if (appliedGoConfig?.first === tunnel)
@@ -281,8 +301,8 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
     }
 
     /** Backend callbacks arrive outside the gate; cleanup persistence queues behind active intents. */
-    internal fun onBackendStateChange(tunnel: ObservableTunnel, state: Tunnel.State) {
-        applicationScope.launch {
+    override fun onBackendStateChange(tunnel: ObservableTunnel, state: Tunnel.State) {
+        scope.launch {
             try {
                 lifecycle.backendStateChanged(tunnel, state)
             } catch (e: CancellationException) {
@@ -295,7 +315,7 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
 
     /** Routes network hints against the state and config at the time this intent reaches the gate. */
     suspend fun onNetworkChange(networkLost: Boolean): Unit = serializeOnMain {
-        val backend = getBackend()
+        val backend = backendProvider()
         for (tunnel in tunnelMap.toList()) {
             var action = "skip"
             try {
@@ -352,7 +372,7 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
                     manager.serializeOnMain<Unit> {
                         val tunnel = manager.tunnelMap[tunnelName]
                         if (tunnel != null)
-                            manager.setTunnelStateLocked(getBackend(), tunnel, state)
+                            manager.setTunnelStateLocked(manager.backendProvider(), tunnel, state)
                     }
                 } catch (e: CancellationException) {
                     throw e
@@ -364,11 +384,11 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
     }
 
     suspend fun getTunnelState(tunnel: ObservableTunnel): Tunnel.State = serializeOnMain {
-        tunnel.onStateChanged(operations.readStateLocked(getBackend(), tunnel))
+        tunnel.onStateChanged(operations.readStateLocked(backendProvider(), tunnel))
     }
 
-    suspend fun getTunnelStatistics(tunnel: ObservableTunnel): Statistics = withContext(Dispatchers.Main.immediate) {
-        val statistics = withContext(Dispatchers.IO) { getBackend().getStatistics(tunnel) }
+    override suspend fun getTunnelStatistics(tunnel: ObservableTunnel): Statistics = withContext(mainDispatcher) {
+        val statistics = withContext(Dispatchers.IO) { backendProvider().getStatistics(tunnel) }
         check(statistics.isCurrent) { "Statistics source session is no longer current" }
         tunnel.onStatisticsChanged(statistics)!!
     }
