@@ -133,6 +133,16 @@ func TestUAPICloseReleasesIdleHandler(t *testing.T) {
 	}
 }
 
+// Binds without descriptor access still report that there are no sockets to protect.
+func TestProtectWindowWithoutDescriptorAccess(t *testing.T) {
+	bind := &protectableBind{Bind: bindtest.NewChannelBinds()[0]}
+	v4, v6 := 0, 0
+	bind.withSocketFDs(func(a, b int) { v4, v6 = a, b })
+	if v4 != -1 || v6 != -1 {
+		t.Fatalf("got descriptors %d, %d; want neither", v4, v6)
+	}
+}
+
 // A protection window exposes live bind sockets and excludes both lifecycle writers.
 func TestProtectWindowPinsSocketDescriptors(t *testing.T) {
 	for _, closeBind := range []bool{true, false} {

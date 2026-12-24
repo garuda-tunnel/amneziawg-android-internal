@@ -10,6 +10,7 @@ import (
 	"github.com/amnezia-vpn/amneziawg-go/v3/conn"
 )
 
+// uapiServer closes handed-off connections too; see ../../../docs/workarounds.md#accepted-uapi-connection-teardown.
 type uapiServer struct {
 	net.Listener
 	mu      sync.Mutex
@@ -62,7 +63,7 @@ func (s *uapiServer) Close() error {
 	return s.Listener.Close()
 }
 
-// The pinned device owns Open and Close; JNI may inspect sockets only inside the read lock.
+// protectableBind pins sockets through JNI protection; see ../../../docs/workarounds.md#android-socket-protection-lifetime.
 type protectableBind struct {
 	conn.Bind
 	mu sync.RWMutex
@@ -83,7 +84,11 @@ func (b *protectableBind) Close() error {
 func (b *protectableBind) withSocketFDs(protect func(int, int)) {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
-	sockets := b.Bind.(conn.PeekLookAtSocketFd)
+	sockets, ok := b.Bind.(conn.PeekLookAtSocketFd)
+	if !ok {
+		protect(-1, -1)
+		return
+	}
 	v4, _ := sockets.PeekLookAtSocketFd4()
 	v6, _ := sockets.PeekLookAtSocketFd6()
 	protect(v4, v6)

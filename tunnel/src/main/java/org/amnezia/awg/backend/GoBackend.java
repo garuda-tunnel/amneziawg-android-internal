@@ -59,18 +59,40 @@ public final class GoBackend implements Backend.LiveConfig {
     private static final String TAG = "AmneziaWG/GoBackend";
     private static final GoBackendServices<VpnService> SERVICES = new GoBackendServices<>();
     @Nullable private static volatile AlwaysOnCallback alwaysOnCallback;
-    private final Context context;
     private final ScheduledThreadPoolExecutor scheduler = new ScheduledThreadPoolExecutor(3);
     private final GoBackendSession.Owner sessions;
+    private final BooleanSupplier prepareVpn;
+    private final FreshStart startFresh;
+    private final LiveReplacement replace;
     @Nullable private volatile StatusCallback statusCallback;
+
+    interface FreshStart {
+        void start(Tunnel tunnel, Config config) throws Exception;
+    }
+
+    interface LiveReplacement {
+        State replace(GoBackendSession original, Tunnel tunnel, Config config) throws Exception;
+    }
+
+    /** Allows the state routes to run independently of Android and JNI. */
+    GoBackend(final GoBackendSession.Owner sessions, final BooleanSupplier prepareVpn,
+              final FreshStart startFresh, final LiveReplacement replace) {
+        this.sessions = sessions;
+        this.prepareVpn = prepareVpn;
+        this.startFresh = startFresh;
+        this.replace = replace;
+    }
 
     /** Creates a backend which owns the shared poll scheduler and DNS workers. */
     public GoBackend(final Context context) {
         SharedLibraryLoader.loadSharedLibrary(context, "wg-go");
-        this.context = context;
+        prepareVpn = () -> VpnService.prepare(context) == null;
+        startFresh = (tunnel, config) -> startOnce(getOrStartService(context), tunnel, config);
+        replace = this::replaceLiveSession;
         scheduler.setRemoveOnCancelPolicy(true);
         final Handler main = new Handler(Looper.getMainLooper());
-        sessions = new GoBackendSession.Owner(new NativeCalls(), this::resolveOnUnderlyingNetwork, scheduler,
+        sessions = new GoBackendSession.Owner(new NativeCalls(),
+                (endpoint, cancelled) -> resolveOnUnderlyingNetwork(context, endpoint, cancelled), scheduler,
                 GoBackendSession.Owner.newDnsExecutor(), main::post, (tunnel, connected) -> {
                     final StatusCallback callback = statusCallback;
                     if (callback != null)
@@ -199,7 +221,8 @@ public final class GoBackend implements Backend.LiveConfig {
      * slices do not discard a valid answer within the total budget, or run another lookup while
      * Android is still resolving on the peer's worker.
      */
-    private List<Inet4Address> resolveOnUnderlyingNetwork(final InetEndpoint endpoint, final BooleanSupplier cancelled) {
+    private List<Inet4Address> resolveOnUnderlyingNetwork(final Context context, final InetEndpoint endpoint,
+                                                         final BooleanSupplier cancelled) {
         final long deadline = SystemClock.elapsedRealtime() + GoBackendSession.DNS_TIMEOUT_MILLIS;
         final ConnectivityManager connectivity = context.getSystemService(ConnectivityManager.class);
         final List<InetEndpoint.Resolver> validated = new ArrayList<>();
@@ -234,11 +257,14 @@ public final class GoBackend implements Backend.LiveConfig {
         if (state == State.UP) {
             if (config == null)
                 throw new BackendException(Reason.TUNNEL_MISSING_CONFIG);
-            if (original != null)
-                return replaceLiveSession(original, tunnel, config);
-            if (VpnService.prepare(context) != null)
+            if (original != null) {
+                final State result = replace.replace(original, tunnel, config);
+                if (result != State.DOWN || sessions.current() != null)
+                    return result;
+            }
+            if (!prepareVpn.getAsBoolean())
                 throw new BackendException(Reason.VPN_NOT_AUTHORIZED);
-            startOnce(getOrStartService(), tunnel, config);
+            startFresh.start(tunnel, config);
         } else if (wasUp) {
             sessions.closeAndRequestServiceStop(original);
         }
@@ -248,7 +274,7 @@ public final class GoBackend implements Backend.LiveConfig {
     @Override
     public State updateConfigIfUp(final Tunnel tunnel, final Config config) throws Exception {
         final GoBackendSession original = sessions.current();
-        return original != null && original.tunnel() == tunnel ? replaceLiveSession(original, tunnel, config) : State.DOWN;
+        return original != null && original.tunnel() == tunnel ? replace.replace(original, tunnel, config) : State.DOWN;
     }
 
     private State replaceLiveSession(final GoBackendSession original, final Tunnel tunnel, final Config config) throws Exception {
@@ -267,7 +293,7 @@ public final class GoBackend implements Backend.LiveConfig {
         }
     }
 
-    private VpnService getOrStartService() throws Exception {
+    private VpnService getOrStartService(final Context context) throws Exception {
         final GoBackendServices.Pending<VpnService> serviceFuture = SERVICES.pending();
         if (serviceFuture.peek() == null) {
             Log.d(TAG, "Requesting to start VpnService");

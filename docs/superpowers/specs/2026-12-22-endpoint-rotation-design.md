@@ -123,7 +123,7 @@ The previous design inferred liveness from `rx_bytes` growth and handshake timer
 | `GoBackend` | Android glue: `VpnService`, `ConnectivityManager`, JNI. Delegates ownership to the unit above. |
 | `InetEndpoint` | `resolveAllIpv4(resolver, max)`, kept from the superseded implementation. |
 | `Peer` / `Config` | `EndpointRotationProbe` parsing, serialization, and the validation above. |
-| UI: `PeerProxy`, peer editor/detail layouts, `TunnelDetailFragment`, `Application`, `TunnelManager` | Probe target field in the peer editor (empty = off). Details rows. Network-change routing. The operation mutex and the save-reads-actual-state rule. |
+| UI: `PeerProxy`, peer editor/detail layouts, `TunnelDetailFragment`, `Application`, `TunnelManager` | Probe target field (empty = off), detail rows, and network-change routing. Go saves use conditional replacement under the session-owner lock. Other backends read state then reapply under the manager mutex. |
 
 Removed from the superseded implementation: `EndpointRotationPolicy`, `EndpointRotationMonitor` and their tests, the interface flag and its UI switch, the keepalive validation and its tests, the Go "gate" test, and `testOptions.unitTests.isReturnDefaultValues`.
 
@@ -146,7 +146,7 @@ ICMP probe criterion, per-peer probe target in `[Peer]`, three consecutive misse
 - An `IpcSet` failure counts as a failed trial.
 - Active endpoint shown for every peer, not only rotating ones.
 - The re-resolution request picked up by Java within about 1 s.
-- The operation mutex in `TunnelManager`, with the save reading the actual state, as the fix for the save race. It replaces a backend lock.
+- The manager mutex orders saves and power requests. Go applies saves as conditional replacements under the session-owner lock; other backends read state and reapply under the manager mutex.
 - No probe pause while offline; the earlier discussion had one, dropped after the builder check because the signal is unreliable.
 - A probe key on a repeated public-key section is rejected.
 - Stalls in shared native work are outside the guarantees. Return-path symmetry is a deployment requirement. Rotation is the sole endpoint writer.

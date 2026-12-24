@@ -125,6 +125,26 @@ public class GoBackendSessionTest {
         assertEquals(Tunnel.State.DOWN, state);
         assertNull(f.owner.current());
         assertEquals(List.of(Tunnel.State.UP, Tunnel.State.DOWN), tunnel.states);
+        final List<String> calls = new ArrayList<>();
+        final GoBackend backend = f.stateBackend(calls, () -> fail("Save attempted a live replacement"));
+        assertEquals(Tunnel.State.DOWN, backend.updateConfigIfUp(tunnel, f.editedConfig));
+        assertEquals(List.of(), calls);
+        assertEquals(Tunnel.State.DOWN, backend.getState(tunnel));
+    }
+
+    /** Explicit UP can prepare and start when the previously observed service retires before replacement. */
+    @Test
+    public void explicitUpStartsFreshAfterLosingLiveSession() throws Exception {
+        final Fixture f = new Fixture();
+        final Object service = new Object();
+        final TestTunnel tunnel = new TestTunnel();
+        f.publish(service, tunnel, OLD_HANDLE);
+        final List<String> calls = new ArrayList<>();
+        final GoBackend backend = f.stateBackend(calls, () -> f.generation(service).destroy());
+
+        assertEquals(Tunnel.State.UP, backend.setState(tunnel, Tunnel.State.UP, f.editedConfig));
+        assertEquals(List.of("prepare", "start"), calls);
+        assertEquals(NEW_HANDLE, f.owner.current().handle());
     }
 
     /** An edit of a live session starts a pending replacement on the same service. */
@@ -848,6 +868,16 @@ public class GoBackendSessionTest {
                 });
 
         private Fixture() throws Exception { }
+
+        private GoBackend stateBackend(final List<String> calls, final Runnable beforeReplace) {
+            return new GoBackend(owner, () -> calls.add("prepare"), (tunnel, config) -> {
+                calls.add("start");
+                publish(new Object(), (TestTunnel) tunnel, NEW_HANDLE);
+            }, (original, tunnel, config) -> {
+                beforeReplace.run();
+                return owner.replaceCurrent(original, tunnel, config, pending -> fail("Retired session reached startup"));
+            });
+        }
 
         private GoBackendServices<Object>.Generation generation(final Object service) {
             return generations.computeIfAbsent(service, token -> {

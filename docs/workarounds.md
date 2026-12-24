@@ -42,3 +42,18 @@ visibly if Android destroys the captured service before startup publishes UP.
 
 Revisit the grace period only if service startup and teardown can be handed
 off without Android destroying a newly registered, not-yet-bound session.
+
+## Android socket protection lifetime
+
+`protectableBind` covers the Android startup JNI protection callback. Pinned
+amneziawg-go's `PeekLookAtSocketFd` returns a bare fd after `RawConn.Control`
+returns. The wrapper excludes bind `Open` and `Close` through the callback.
+Remove it when the dependency provides a protection hook or holds the sockets
+live through the caller's full protection callback.
+
+## Accepted UAPI connection teardown
+
+`uapiServer` owns connections handed off by the Android native tunnel listener.
+In the pin, listener `Close` does not close handed-off connections, so an idle
+handler can stay blocked. Remove the wrapper when the dependency closes accepted
+connections on handle teardown or otherwise unblocks all their handlers.
