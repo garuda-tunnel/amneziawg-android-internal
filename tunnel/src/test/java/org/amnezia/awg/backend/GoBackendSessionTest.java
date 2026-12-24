@@ -99,7 +99,9 @@ public class GoBackendSessionTest {
         final GoBackendSession session = f.publish(service, tunnel, OLD_HANDLE);
         f.deliver();
 
+        assertSame(service, f.services.pending().peek());
         f.generation(service).destroy();
+        assertNull("destroying the published service must reset the future", f.services.pending().peek());
         f.generation(service).destroy();
         f.owner.close(session);
         f.deliver();

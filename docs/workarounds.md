@@ -37,7 +37,7 @@ A registration cancels the pending stop; the timer still checks idleness
 under the service monitor. Failed startup re-arms the stop if it still
 owns the session. There is no automatic startup retry: calling `prepare()`
 again could reclaim the VPN slot after the user disconnected or switched VPNs.
-An UP about 2 seconds after DOWN can still race the deferred stop and fail
+An UP about 2 seconds after DOWN or a failed UP can still race the deferred stop and fail
 visibly if Android destroys the captured service before startup publishes UP.
 
 Revisit the grace period only if service startup and teardown can be handed
