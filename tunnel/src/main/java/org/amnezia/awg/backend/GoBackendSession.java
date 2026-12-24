@@ -186,13 +186,13 @@ final class GoBackendSession {
             void start(GoBackendSession session) throws Exception;
         }
 
-        /** Reserve the replacement under the same lock that retires the published session. */
-        Tunnel.State replaceCurrent(final GoBackendSession original, final Tunnel tunnel, final Config config,
-                                    final Startup startup) throws Exception {
+        /** Reserve under the owner lock; null means ownership was lost before any replacement started. */
+        @Nullable Tunnel.State replaceCurrent(final GoBackendSession original, final Tunnel tunnel, final Config config,
+                                              final Startup startup) throws Exception {
             final GoBackendSession replacement;
             synchronized (lock) {
                 if (active != original || !original.published)
-                    return Tunnel.State.DOWN;
+                    return null;
                 if (original.tunnel == tunnel && original.config == config)
                     return Tunnel.State.UP;
                 replacement = new GoBackendSession(this, original.serviceToken, tunnel, config);

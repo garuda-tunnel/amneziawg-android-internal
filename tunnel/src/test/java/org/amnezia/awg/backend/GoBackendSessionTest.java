@@ -122,7 +122,7 @@ public class GoBackendSessionTest {
         final var state = f.owner.replaceCurrent(observedUp, tunnel, f.editedConfig, pending ->
                 fail("Retired session reached startup"));
 
-        assertEquals(Tunnel.State.DOWN, state);
+        assertNull(state);
         assertNull(f.owner.current());
         assertEquals(List.of(Tunnel.State.UP, Tunnel.State.DOWN), tunnel.states);
         final List<String> calls = new ArrayList<>();
@@ -145,6 +145,28 @@ public class GoBackendSessionTest {
         assertEquals(Tunnel.State.UP, backend.setState(tunnel, Tunnel.State.UP, f.editedConfig));
         assertEquals(List.of("prepare", "start"), calls);
         assertEquals(NEW_HANDLE, f.owner.current().handle());
+    }
+
+    /** Retiring a replacement that began startup must not cause another prepare or start. */
+    @Test
+    public void explicitUpDoesNotRestartRetiredReplacement() throws Exception {
+        final Fixture f = new Fixture();
+        final Object service = new Object();
+        final TestTunnel tunnel = new TestTunnel();
+        f.publish(service, tunnel, OLD_HANDLE);
+        final List<String> calls = new ArrayList<>();
+        final GoBackend backend = new GoBackend(f.owner, () -> calls.add("prepare"),
+                (requestedTunnel, config) -> calls.add("start"),
+                (original, requestedTunnel, config) -> f.owner.replaceCurrent(original, requestedTunnel, config, pending -> {
+                    assertTrue(f.owner.attachHandle(pending, NEW_HANDLE));
+                    assertTrue(f.owner.publish(pending));
+                    f.generation(service).destroy();
+                }));
+
+        assertEquals(Tunnel.State.DOWN, backend.setState(tunnel, Tunnel.State.UP, f.editedConfig));
+        assertEquals(List.of(), calls);
+        assertEquals(Tunnel.State.DOWN, backend.getState(tunnel));
+        assertEquals(List.of(OLD_HANDLE, NEW_HANDLE), f.nativeCalls.handlesClosed);
     }
 
     /** An edit of a live session starts a pending replacement on the same service. */

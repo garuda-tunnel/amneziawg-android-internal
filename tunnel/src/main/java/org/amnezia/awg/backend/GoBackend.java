@@ -71,7 +71,8 @@ public final class GoBackend implements Backend.LiveConfig {
     }
 
     interface LiveReplacement {
-        State replace(GoBackendSession original, Tunnel tunnel, Config config) throws Exception;
+        /** Null means the original session was no longer current when replacement was requested. */
+        @Nullable State replace(GoBackendSession original, Tunnel tunnel, Config config) throws Exception;
     }
 
     /** Allows the state routes to run independently of Android and JNI. */
@@ -259,8 +260,10 @@ public final class GoBackend implements Backend.LiveConfig {
                 throw new BackendException(Reason.TUNNEL_MISSING_CONFIG);
             if (original != null) {
                 final State result = replace.replace(original, tunnel, config);
-                if (result != State.DOWN || sessions.current() != null)
+                if (result != null)
                     return result;
+                if (sessions.current() != null)
+                    return State.DOWN;
             }
             if (!prepareVpn.getAsBoolean())
                 throw new BackendException(Reason.VPN_NOT_AUTHORIZED);
@@ -274,10 +277,14 @@ public final class GoBackend implements Backend.LiveConfig {
     @Override
     public State updateConfigIfUp(final Tunnel tunnel, final Config config) throws Exception {
         final GoBackendSession original = sessions.current();
-        return original != null && original.tunnel() == tunnel ? replace.replace(original, tunnel, config) : State.DOWN;
+        if (original == null || original.tunnel() != tunnel)
+            return State.DOWN;
+        final State result = replace.replace(original, tunnel, config);
+        return result != null ? result : State.DOWN;
     }
 
-    private State replaceLiveSession(final GoBackendSession original, final Tunnel tunnel, final Config config) throws Exception {
+    @Nullable private State replaceLiveSession(final GoBackendSession original, final Tunnel tunnel,
+                                               final Config config) throws Exception {
         try {
             return sessions.replaceCurrent(original, tunnel, config, this::startRegistered);
         } catch (final Exception failure) {
