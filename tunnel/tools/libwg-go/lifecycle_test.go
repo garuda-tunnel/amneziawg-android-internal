@@ -87,7 +87,11 @@ type waitingListener struct {
 }
 
 func (l waitingListener) Accept() (net.Conn, error) {
-	close(l.called)
+	select {
+	case <-l.called:
+	default:
+		close(l.called)
+	}
 	return nil, net.ErrClosed
 }
 
@@ -197,7 +201,7 @@ func TestProtectAfterBindCloseReportsNoSockets(t *testing.T) {
 	}
 }
 
-// Hold a connection returned by pinned Accept until the server has marked itself closed.
+// Hold the first connection returned by pinned Accept until the server has marked itself closed.
 type handoffListener struct {
 	net.Listener
 	accepted chan struct{}
@@ -206,9 +210,13 @@ type handoffListener struct {
 
 func (l handoffListener) Accept() (net.Conn, error) {
 	c, err := l.Listener.Accept()
-	if err == nil {
-		close(l.accepted)
-		<-l.release
+	select {
+	case <-l.accepted:
+	default:
+		if err == nil {
+			close(l.accepted)
+			<-l.release
+		}
 	}
 	return c, err
 }
@@ -245,7 +253,8 @@ func assertGoroutinesExit(t *testing.T, baseline int) {
 	t.Helper()
 	for deadline := time.Now().Add(time.Second); runtime.NumGoroutine() > baseline; {
 		if time.Now().After(deadline) {
-			t.Fatalf("goroutines after close: %d, baseline: %d", runtime.NumGoroutine(), baseline)
+			buf := make([]byte, 1<<20)
+			t.Fatalf("goroutines after close: %d, baseline: %d\n%s", runtime.NumGoroutine(), baseline, buf[:runtime.Stack(buf, true)])
 		}
 		time.Sleep(time.Millisecond)
 	}
@@ -284,6 +293,64 @@ func TestHandleCloseJoinsUAPIHandoff(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertGoroutinesExit(t, baseline)
+}
+
+// waitPinnedAcceptBlocked waits until the pinned listener's accept worker blocks on its full connection queue.
+func waitPinnedAcceptBlocked(t *testing.T) {
+	t.Helper()
+	buf := make([]byte, 1<<20)
+	for deadline := time.Now().Add(time.Second); ; {
+		for _, g := range strings.Split(string(buf[:runtime.Stack(buf, true)]), "\n\n") {
+			if strings.Contains(g, "[chan send") && strings.Contains(g, "ipc.UAPIListen.func2") {
+				return
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("pinned accept worker did not queue the clients")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// Stopping at the first terminal error would strand the pinned accept worker on its full queue.
+func TestHandleCloseDrainsQueuedUAPIClients(t *testing.T) {
+	baseline := runtime.NumGoroutine()
+	listener := handoffListener{pinnedUAPI(t), make(chan struct{}), make(chan struct{})}
+	handle := newUAPITestHandle(t, listener)
+	if err := handle.startDevice(func(net.Conn) { t.Error("started a handler after Close") }, func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	// One client is held in the handoff, one fills the queue and one blocks the pinned worker.
+	for range 3 {
+		client, err := net.Dial("unix", listener.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer client.Close()
+	}
+	select {
+	case <-listener.accepted:
+	case <-time.After(time.Second):
+		t.Fatal("pinned listener did not hand off the client")
+	}
+	waitPinnedAcceptBlocked(t)
+	if err := handle.close(); err != nil {
+		t.Fatal(err)
+	}
+	assertGoroutinesExit(t, baseline)
+}
+
+// A StdNetBind family that did not open has a nil socket that its getter dereferences.
+func TestPeekSocketFDReportsUnopenedFamily(t *testing.T) {
+	sockets, ok := conn.NewStdNetBind().(conn.PeekLookAtSocketFd)
+	if !ok {
+		t.Fatal("StdNetBind no longer exposes descriptors")
+	}
+	for name, peek := range map[string]func() (int, error){"IPv4": sockets.PeekLookAtSocketFd4, "IPv6": sockets.PeekLookAtSocketFd6} {
+		if fd := peekSocketFD(peek); fd != -1 {
+			t.Errorf("%s: got descriptor %d for an unopened family; want -1", name, fd)
+		}
+	}
 }
 
 // A protection window exposes live bind sockets and excludes both lifecycle writers.

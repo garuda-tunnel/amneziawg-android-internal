@@ -62,17 +62,22 @@ type uapiServer struct {
 	clients map[net.Conn]struct{}
 }
 
+// uapiListenerWorkers is the number of pinned ipc.UAPIListener workers; each
+// sends exactly one terminal error, and the accept worker queues connections
+// before its own. Consuming both errors leaves neither blocked on a full channel.
+const uapiListenerWorkers = 2
+
 func (s *uapiServer) serve(workers *sync.WaitGroup, handleClient func(net.Conn)) {
-	for {
+	for terminal := 0; terminal < uapiListenerWorkers; {
 		client, err := s.Accept()
 		if err != nil {
-			return
+			terminal++
+			continue
 		}
 		s.mu.Lock()
 		if s.closed {
 			s.mu.Unlock()
 			_ = client.Close()
-			// Drain to a terminal error: both pinned listener workers send one into a one-slot channel.
 			continue
 		}
 		if s.clients == nil {
@@ -142,9 +147,19 @@ func (b *protectableBind) withSocketFDs(protect func(int, int)) {
 		protect(-1, -1)
 		return
 	}
-	v4, _ := sockets.PeekLookAtSocketFd4()
-	v6, _ := sockets.PeekLookAtSocketFd6()
-	protect(v4, v6)
+	protect(peekSocketFD(sockets.PeekLookAtSocketFd4), peekSocketFD(sockets.PeekLookAtSocketFd6))
+}
+
+// peekSocketFD returns -1 for a family the open bind lacks: the pinned getter
+// dereferences its nil socket, and the bind API cannot tell which family opened.
+func peekSocketFD(peek func() (int, error)) (fd int) {
+	defer func() {
+		if recover() != nil {
+			fd = -1
+		}
+	}()
+	fd, _ = peek()
+	return fd
 }
 
 // Consume pinned UAPI's terminal errors even if device activation fails.

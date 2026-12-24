@@ -50,7 +50,8 @@ amneziawg-go's `PeekLookAtSocketFd` returns a bare fd after `RawConn.Control`
 returns. The wrapper excludes bind `Open` and `Close` through the callback.
 The getters also dereference UDP connections that `StdNetBind.Close` sets to
 nil, so the wrapper tracks whether the bind is open and reports no descriptors
-otherwise. Remove it when the dependency provides a protection hook or holds the sockets
+otherwise. An open bind can still lack one family (`EAFNOSUPPORT`), and the bind
+API cannot say which, so a getter panic reports -1 for that family. Remove it when the dependency provides a protection hook or holds the sockets
 live through the caller's full protection callback.
 
 ## Accepted UAPI connection teardown
@@ -58,7 +59,11 @@ live through the caller's full protection callback.
 `uapiServer` owns connections handed off by the Android native tunnel listener.
 In the pin, listener `Close` does not close handed-off connections, so an idle
 handler can stay blocked. The pinned listener's inotify and accept workers each
-send one terminal error into a one-slot channel, so after `Close` the server
-closes any late handoff and keeps calling `Accept` until it gets an error.
-Remove the wrapper when the dependency closes accepted
-connections on handle teardown or otherwise unblocks all their handlers.
+send one terminal error into a one-slot channel, and the accept worker first
+queues accepted connections into another one-slot channel. A consumer that stops
+at the first error can leave the accept worker blocked on that queue, so the
+server keeps calling `Accept` until it has consumed both errors, and closes any
+connection handed off after `Close`. Remove the wrapper when the dependency
+closes accepted connections on handle teardown or otherwise unblocks all their
+handlers. Remove the error drain when listener `Close` stops its workers without
+a consumer.
