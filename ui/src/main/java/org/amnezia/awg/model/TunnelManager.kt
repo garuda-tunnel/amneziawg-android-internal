@@ -48,6 +48,8 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
     private var haveLoaded = false
     /** Maintained by the manager under the gate so routing uses the live Go config even if saving it to disk failed. */
     private var appliedGoConfig: Pair<ObservableTunnel, Config>? = null
+    private val lifecycle = TunnelLifecycle(operations, tunnelMap, { it.state },
+        { tunnel, state -> tunnel.onStateChanged(state) }, UserKnobs::setRunningTunnels, ::recordAppliedConfig)
 
     private suspend fun <T> serializeOnMain(action: suspend () -> T): T =
         withContext(Dispatchers.Main.immediate) { operations.serialize(action) }
@@ -78,26 +80,23 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
         withContext(NonCancellable) {
             if (wasLastUsed)
                 setLastUsedTunnelLocked(null)
-            tunnelMap.remove(tunnel)
-            try {
+            lifecycle.changeMembershipLocked(tunnel, keepMember = false, onRestoreMembership = {
+                if (wasLastUsed)
+                    setLastUsedTunnelLocked(tunnel)
+            }) {
                 if (originalConfig != null)
-                    transitionLocked(backend, tunnel, Tunnel.State.DOWN, originalConfig)
+                    lifecycle.transitionLocked(backend, tunnel, Tunnel.State.DOWN, originalConfig)
                 try {
                     withContext(Dispatchers.IO) { configStore.delete(tunnel.name) }
                 } catch (e: Exception) {
                     try {
                         if (originalConfig != null)
-                            transitionLocked(backend, tunnel, Tunnel.State.UP, originalConfig)
+                            lifecycle.transitionLocked(backend, tunnel, Tunnel.State.UP, originalConfig)
                     } catch (rollback: Exception) {
                         e.addSuppressed(rollback)
                     }
                     throw e
                 }
-            } catch (e: Exception) {
-                tunnelMap.add(tunnel)
-                if (wasLastUsed)
-                    setLastUsedTunnelLocked(tunnel)
-                throw e
             }
         }
     }
@@ -204,11 +203,7 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
         }
     }
 
-    suspend fun saveState(): Unit = serializeOnMain { saveStateLocked() }
-
-    private suspend fun saveStateLocked() {
-        UserKnobs.setRunningTunnels(tunnelMap.filter { it.state == Tunnel.State.UP }.map { it.name }.toSet())
-    }
+    suspend fun saveState(): Unit = serializeOnMain { lifecycle.persistLocked() }
 
     suspend fun setTunnelConfig(tunnel: ObservableTunnel, config: Config): Config = serializeOnMain {
         val current = appliedGoConfig
@@ -241,22 +236,22 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
         withContext(NonCancellable) {
             if (wasLastUsed)
                 setLastUsedTunnelLocked(null)
-            tunnelMap.remove(tunnel)
-            try {
-                if (originalConfig != null)
-                    transitionLocked(backend, tunnel, Tunnel.State.DOWN, originalConfig)
-                withContext(Dispatchers.IO) { configStore.rename(tunnel.name, name) }
-                tunnel.onNameChanged(name)
-                if (originalConfig != null)
-                    transitionLocked(backend, tunnel, Tunnel.State.UP, originalConfig)
-                name
-            } catch (e: Exception) {
-                operations.refreshAfterFailureLocked(backend, tunnel, e, tunnel::onStateChange)
-                throw e
-            } finally {
-                tunnelMap.add(tunnel)
+            lifecycle.changeMembershipLocked(tunnel, keepMember = true, onRestoreMembership = {
                 if (wasLastUsed)
                     setLastUsedTunnelLocked(tunnel)
+            }) {
+                try {
+                    if (originalConfig != null)
+                        lifecycle.transitionLocked(backend, tunnel, Tunnel.State.DOWN, originalConfig)
+                    withContext(Dispatchers.IO) { configStore.rename(tunnel.name, name) }
+                    tunnel.onNameChanged(name)
+                    if (originalConfig != null)
+                        lifecycle.transitionLocked(backend, tunnel, Tunnel.State.UP, originalConfig)
+                    name
+                } catch (e: Exception) {
+                    lifecycle.refreshAfterFailureLocked(backend, tunnel, e)
+                    throw e
+                }
             }
         }
     }
@@ -270,34 +265,32 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
     ): Tunnel.State {
         // Finish publishing a backend mutation even if its UI caller stops waiting.
         return withContext(NonCancellable) {
-            val actualState = try {
-                transitionLocked(backend, tunnel, state, config ?: getTunnelConfigLocked(tunnel))
-            } catch (e: Exception) {
-                operations.refreshAfterFailureLocked(backend, tunnel, e, tunnel::onStateChange)
-                try {
-                    saveStateLocked()
-                } catch (persistence: Exception) {
-                    e.addSuppressed(persistence)
-                }
-                throw e
-            }
-            if (actualState == Tunnel.State.UP)
+            lifecycle.setStateLocked(backend, tunnel, state, { config ?: getTunnelConfigLocked(tunnel) }) {
                 setLastUsedTunnelLocked(tunnel)
-            saveStateLocked()
-            actualState
+            }
         }
     }
 
-    private suspend fun transitionLocked(
-        backend: Backend, tunnel: ObservableTunnel, state: Tunnel.State, config: Config,
-    ): Tunnel.State = operations.setStateLocked(backend, tunnel, state, { config }) { actualState ->
+    private fun recordAppliedConfig(backend: Backend, tunnel: ObservableTunnel, config: Config, actualState: Tunnel.State) {
         if (backend is GoBackend) {
             if (actualState == Tunnel.State.UP)
                 appliedGoConfig = tunnel to config
             else if (appliedGoConfig?.first === tunnel)
                 appliedGoConfig = null
         }
-        tunnel.onStateChanged(actualState)
+    }
+
+    /** Backend callbacks arrive outside the gate; cleanup persistence queues behind active intents. */
+    internal fun onBackendStateChange(tunnel: ObservableTunnel, state: Tunnel.State) {
+        applicationScope.launch {
+            try {
+                lifecycle.backendStateChanged(tunnel, state)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to persist backend state change for ${tunnel.name}", e)
+            }
+        }
     }
 
     /** Routes network hints against the state and config at the time this intent reaches the gate. */

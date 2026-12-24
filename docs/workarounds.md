@@ -16,3 +16,11 @@ it: the hidden `os.File` owns cleanup and could otherwise close a reused fd.
 Remove the pre-check once the pinned constructor specifies one ownership rule for
 every failure path and implements it, for example by consuming the fd and
 closing it on every error. Follow that contract in the caller's error path.
+
+## Revoked VPNs are not restored on boot
+
+Unlike upstream, the tunnel manager re-saves the running set after any
+backend-originated DOWN, including revocation, service destruction, and
+native device self-close. The write queues behind any active operation and
+takes a fresh snapshot. A revoked tunnel must be explicitly brought up again;
+an earlier saved UP must not restart it on boot.

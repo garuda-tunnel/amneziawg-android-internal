@@ -101,6 +101,7 @@ The previous design inferred liveness from `rx_bytes` growth and handshake timer
 
 - **Operations are serialized in `TunnelManager`**, the one place every user intent passes through: state changes, config saves, rename, delete, restore, network-change handling and the Always-on callback. A single coroutine mutex covers each operation from config selection through the backend call to persistence, for both backends. `VpnService.onDestroy` is backend-internal, runs on the main thread and does not take it.
 - **State commits:** `GoBackend` declares in-memory state queries. The manager reads them on Main immediately before committing a successful transition, refreshing after a failure (including rollback), or publishing a state snapshot or running-name list. These reads cannot overwrite a DOWN callback already delivered on Main with a stale IO result. Root-shell state queries stay on IO.
+- **Restore state:** backend DOWN callbacks update the observable and enqueue a fresh running-name snapshot through the same gate, after any write already in progress. A revoked or self-closed tunnel is not restored on boot. Rename saves the new running name and delete removes it. Object-based power requests are ignored if the exact object no longer belongs to the manager, even if its name has been reused.
 - **A config save is not a power command.** Inside the mutex, `setTunnelConfig` reads the backend's actual state of the tunnel. If the tunnel is UP, it re-applies UP with the new config; either way it then persists. The UI's earlier view of the state is never passed as a command, so a save during an in-flight UP is applied after it and never turns into a DOWN.
 - **Session ownership.** One session object owns:
   - the handle, tunnel, and config;
@@ -109,7 +110,7 @@ The previous design inferred liveness from `rx_bytes` growth and handshake timer
   - the candidate lists.
 
   Cleanup of a failed or stale startup touches only its own session. It never touches the status job or callbacks of a newer session. This matters against `onDestroy`, the one path outside the manager's mutex. An internal DOWN before a replacement UP does not stop the VPN service; this is kept from the superseded implementation.
-- The manager's ordering and the backend's session ownership live in JVM-testable units, with Android and native calls behind narrow seams, so their races are pinned by tests.
+- The manager runs commit, membership changes, callback reconciliation, and running-name persistence through a JVM-testable lifecycle unit. Android observables and the persistence sink are adapters; backend session ownership is tested independently of JNI.
 
 ## Architecture
 
@@ -169,6 +170,7 @@ ICMP probe criterion, per-peer probe target in `[Peer]`, three consecutive misse
   - a stale startup's cleanup does not stop a newer session's status job;
   - `onDestroy` during startup;
   - `onDestroy` after the Go state command returns UP or rolls back and throws, but before the manager commits or persists;
+  - backend DOWN while a running-name write is suspended, rename/delete persistence, and an object request queued behind deletion;
   - startup DNS timeout and a physically blocked lookup spanning session replacement;
   - network-change reset routing.
 - **On device** (manual, recorded in the PR):

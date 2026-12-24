@@ -6,6 +6,7 @@ package org.amnezia.awg.model
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -37,66 +38,64 @@ class TunnelOperationsTest {
     private val originalConfig = config("ListenPort = 51820")
     private val editedConfig = config("ListenPort = 51821")
 
-    /** Dropping the real backend's opt-in would bypass the Main-time recheck in the race tests. */
-    @Test
-    fun goBackendOptsIntoInMemoryStateReads() {
-        assertTrue(Backend.InMemoryState::class.java.isAssignableFrom(GoBackend::class.java))
-    }
-
     /** A DOWN callback between the IO result and Main commit must not be overwritten or saved as UP. */
     @Test
     fun serviceDestroyedAfterUpReturnsCommitsAndPersistsDown() = runBlocking {
-        var publishedState = DOWN
-        val tunnel = object : Tunnel {
-            override fun getName() = "test-tunnel"
-            override fun onStateChange(newState: State) {
-                publishedState = newState
-            }
-        }
+        // The real backend must enter the same branch exercised by the fake below.
+        assertTrue(Backend.InMemoryState::class.java.isAssignableFrom(GoBackend::class.java))
+        val tunnel = FakeTunnel()
         val backend = InMemoryBackend()
+        val persisted = mutableListOf<Set<String>>()
         lateinit var ioCommand: Runnable
         val operations = TunnelOperations(object : CoroutineDispatcher() {
             override fun dispatch(context: CoroutineContext, block: Runnable) {
                 ioCommand = block
             }
         })
+        val lifecycle = lifecycleFor(operations, mutableListOf(tunnel), persisted::add)
         var committed: State? = null
-        var persisted: State? = null
         val up = launch(start = CoroutineStart.UNDISPATCHED) {
             operations.serialize {
-                committed = operations.setStateLocked(backend, tunnel, UP, { originalConfig },
-                    commitState = tunnel::onStateChange)
-                persisted = publishedState
+                committed = lifecycle.setStateLocked(backend, tunnel, UP, { originalConfig })
             }
         }
 
         runIoCommand(ioCommand)
         assertEquals(UP, backend.getState(tunnel))
         assertEquals(null, committed)
-        backend.destroyService(tunnel)
-        withTimeout(WAIT_MILLIS) { up.join() }
+        backend.closeService()
+        launch(start = CoroutineStart.UNDISPATCHED) { lifecycle.backendStateChanged(tunnel, DOWN) }.let { down ->
+            withTimeout(WAIT_MILLIS) { up.join(); down.join() }
+        }
 
-        assertEquals(listOf(DOWN, DOWN, DOWN), listOf(publishedState, committed, persisted))
+        assertEquals(listOf(DOWN, DOWN), tunnel.published)
+        assertEquals(DOWN, committed)
+        assertTrue(persisted.isNotEmpty())
+        assertTrue(persisted.all { it.isEmpty() })
     }
 
     /** A failed replacement that rolled back to UP must re-read on Main before publishing or saving. */
     @Test
     fun serviceDestroyedAfterFailedReplacementCommitsAndPersistsDown() = runBlocking {
         val main = Thread.currentThread()
-        val published = mutableListOf<State>()
-        val persisted = mutableListOf<State>()
-        val tunnel = object : Tunnel {
-            override fun getName() = "test-tunnel"
-            override fun onStateChange(newState: State) {
-                published.add(newState)
-            }
-        }
+        val persisted = mutableListOf<Set<String>>()
+        val tunnel = FakeTunnel()
+        lateinit var lifecycle: TunnelLifecycle<FakeTunnel>
+        lateinit var deliverDown: () -> Unit
         val backend = object : InMemoryBackend(UP, ReplacementFailed()) {
             override fun getState(tunnel: Tunnel): State {
                 // When the read stays on Main, deliver the queued DOWN just before the snapshot.
                 if (Thread.currentThread() === main)
-                    destroyService(tunnel)
+                    deliverDown()
                 return super.getState(tunnel)
+            }
+        }
+        val down = CompletableDeferred<Unit>()
+        deliverDown = {
+            backend.closeService()
+            launch(start = CoroutineStart.UNDISPATCHED) {
+                lifecycle.backendStateChanged(tunnel, DOWN)
+                down.complete(Unit)
             }
         }
         var ioCommand: Runnable? = null
@@ -107,30 +106,114 @@ class TunnelOperationsTest {
                 } else {
                     // With the old second IO hop, DOWN arrives after the snapshot but before commit.
                     runIoCommand(block)
-                    backend.destroyService(tunnel)
+                    deliverDown()
                 }
             }
         })
+        lifecycle = lifecycleFor(operations, mutableListOf(tunnel), persisted::add) { _, _, _, _ ->
+            error("A failed replacement must not commit the requested config")
+        }
         val up = launch(start = CoroutineStart.UNDISPATCHED) {
             operations.serialize {
                 try {
-                    operations.setStateLocked(backend, tunnel, UP, { editedConfig },
-                        commitState = { error("A failed replacement must not commit the requested config") })
+                    lifecycle.setStateLocked(backend, tunnel, UP, { editedConfig })
                     error("Expected the replacement failure")
-                } catch (e: ReplacementFailed) {
-                    operations.refreshAfterFailureLocked(backend, tunnel, e, tunnel::onStateChange)
-                    persisted.add(published.last())
+                } catch (_: ReplacementFailed) {
+                    // Only the original replacement failure is expected.
                 }
             }
         }
         runIoCommand(checkNotNull(ioCommand))
         assertEquals(originalConfig, backend.restoredConfig)
         assertEquals(UP, backend.state)
-        withTimeout(WAIT_MILLIS) { up.join() }
+        withTimeout(WAIT_MILLIS) { up.join(); down.await() }
 
-        assertEquals(listOf(DOWN, DOWN), published)
-        assertEquals(listOf(DOWN), persisted)
+        assertEquals(listOf(DOWN, DOWN), tunnel.published)
+        assertTrue(persisted.isNotEmpty())
+        assertTrue(persisted.all { it.isEmpty() })
         assertEquals(listOf(main), backend.stateReadThreads)
+    }
+
+    /** A DOWN delivered during the first save needs a later gated write before the next restore. */
+    @Test
+    fun revocationDuringSuspendedPersistenceCorrectsSavedRunningNames() = runBlocking {
+        val tunnel = FakeTunnel()
+        val backend = InMemoryBackend()
+        val writes = mutableListOf<Set<String>>()
+        val saving = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val lifecycle = lifecycleFor(operations, mutableListOf(tunnel), { names ->
+            if (!saving.isCompleted) {
+                saving.complete(Unit)
+                release.await()
+            }
+            writes.add(names)
+        })
+        val up = launch { operations.serialize { lifecycle.setStateLocked(backend, tunnel, UP, { originalConfig }) } }
+        withTimeout(WAIT_MILLIS) { saving.await() }
+        backend.closeService()
+        val down = launch(start = CoroutineStart.UNDISPATCHED) { lifecycle.backendStateChanged(tunnel, DOWN) }
+        assertEquals(DOWN, tunnel.state)
+        release.complete(Unit)
+        withTimeout(WAIT_MILLIS) { up.join(); down.join() }
+
+        assertEquals(listOf(setOf(tunnel.name), emptySet()), writes)
+    }
+
+    /** The same UP object must be restored from its new name, never the retired name. */
+    @Test
+    fun renamingUpTunnelPersistsNewRunningName() = runBlocking {
+        val tunnel = FakeTunnel()
+        tunnel.onStateChange(UP)
+        var saved = setOf(tunnel.name)
+        val lifecycle = lifecycleFor(operations, mutableListOf(tunnel), { saved = it })
+
+        operations.serialize {
+            lifecycle.changeMembershipLocked(tunnel, keepMember = true) { tunnel.rename("renamed") }
+        }
+
+        assertEquals(setOf("renamed"), saved)
+    }
+
+    /** Deletion must remove a running name even when the next restore has not happened yet. */
+    @Test
+    fun deletingUpTunnelRemovesItsPersistedName() = runBlocking {
+        val tunnel = FakeTunnel()
+        tunnel.onStateChange(UP)
+        var saved = setOf(tunnel.name)
+        val lifecycle = lifecycleFor(operations, mutableListOf(tunnel), { saved = it })
+
+        operations.serialize { lifecycle.changeMembershipLocked(tunnel, keepMember = false) {} }
+
+        assertTrue(saved.isEmpty())
+    }
+
+    /** A queued object request cannot start a deleted tunnel or target a name-reusing replacement. */
+    @Test
+    fun queuedToggleDoesNotStartDeletedTunnelEvenIfNameIsReused() = runBlocking {
+        val old = FakeTunnel()
+        val replacement = FakeTunnel()
+        val members = mutableListOf(old)
+        val backend = InMemoryBackend()
+        val lifecycle = lifecycleFor(operations, members, {})
+        var result: State? = null
+        lateinit var toggle: Job
+
+        operations.serialize {
+            lifecycle.changeMembershipLocked(old, keepMember = false) {
+                toggle = launch(start = CoroutineStart.UNDISPATCHED) {
+                    operations.serialize {
+                        result = lifecycle.setStateLocked(backend, old, State.TOGGLE, { originalConfig })
+                    }
+                }
+                members.add(replacement)
+            }
+        }
+        withTimeout(WAIT_MILLIS) { toggle.join() }
+
+        assertEquals(listOf(replacement), members)
+        assertEquals(DOWN, result)
+        assertTrue(backend.commands.isEmpty())
     }
 
     /** Keep Go's bulk state read on Main without moving root-shell queries there. */
@@ -349,9 +432,8 @@ class TunnelOperationsTest {
             return state
         }
 
-        fun destroyService(tunnel: Tunnel) {
+        fun closeService() {
             state = DOWN
-            tunnel.onStateChange(DOWN)
         }
 
         override fun setState(tunnel: Tunnel, state: State, config: Config?): State {
@@ -389,8 +471,24 @@ class TunnelOperationsTest {
     }
 
     private class FakeTunnel : Tunnel {
-        override fun getName(): String = "test-tunnel"
-        override fun onStateChange(newState: State) = Unit
+        private var label = "test-tunnel"
+        var state = DOWN
+            private set
+        val published = mutableListOf<State>()
+        override fun getName(): String = label
+        fun rename(name: String) { label = name }
+        override fun onStateChange(newState: State) {
+            state = newState
+            published.add(newState)
+        }
+    }
+
+    private fun lifecycleFor(
+        operations: TunnelOperations, members: MutableCollection<FakeTunnel>, save: suspend (Set<String>) -> Unit,
+        applied: (Backend, FakeTunnel, Config, State) -> Unit = { _, _, _, _ -> },
+    ): TunnelLifecycle<FakeTunnel> {
+        return TunnelLifecycle(operations, members, { it.state }, { tunnel, state -> tunnel.onStateChange(state) },
+            save, applied)
     }
 
     private companion object {

@@ -50,7 +50,7 @@ class ObservableTunnel internal constructor(
         private set
 
     override fun onStateChange(newState: Tunnel.State) {
-        onStateChanged(newState)
+        manager.onBackendStateChange(this, newState)
     }
 
     fun onStateChanged(state: Tunnel.State): Tunnel.State {
