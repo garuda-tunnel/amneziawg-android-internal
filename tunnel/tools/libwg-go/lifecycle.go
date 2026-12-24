@@ -3,12 +3,56 @@
 package main
 
 import (
+	"errors"
+	"fmt"
 	"net"
 	"sync"
+	"time"
 
 	"github.com/amnezia-vpn/amneziawg-android/rotation"
 	"github.com/amnezia-vpn/amneziawg-go/v3/conn"
+	"github.com/amnezia-vpn/amneziawg-go/v3/device"
 )
+
+const shutdownWait = time.Second
+
+var errTunnelShutdownTimeout = fmt.Errorf("timed out after %v waiting for tunnel teardown", shutdownWait)
+
+// TunnelHandle owns the resources of one native tunnel.
+type TunnelHandle struct {
+	device  *device.Device
+	bind    *protectableBind
+	uapi    *uapiServer
+	control *rotation.Control
+	workers *sync.WaitGroup
+}
+
+// close shuts the UAPI listener, rotation and device down, then joins the
+// handle's workers. After shutdownWait it returns errTunnelShutdownTimeout and
+// leaves only work stuck inside amneziawg-go running.
+func (h TunnelHandle) close() error {
+	timer := time.NewTimer(shutdownWait)
+	defer timer.Stop()
+	done := make(chan error, 1)
+	go func() {
+		var err error
+		if h.uapi != nil {
+			err = h.uapi.Close()
+		}
+		if h.control != nil {
+			err = errors.Join(err, h.control.Stop())
+		}
+		h.device.Close()
+		h.workers.Wait()
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		return err
+	case <-timer.C:
+		return errTunnelShutdownTimeout
+	}
+}
 
 // uapiServer closes handed-off connections too; see ../../../docs/workarounds.md#accepted-uapi-connection-teardown.
 type uapiServer struct {
@@ -18,7 +62,7 @@ type uapiServer struct {
 	clients map[net.Conn]struct{}
 }
 
-func (s *uapiServer) serve(handleClient func(net.Conn)) {
+func (s *uapiServer) serve(workers *sync.WaitGroup, handleClient func(net.Conn)) {
 	for {
 		client, err := s.Accept()
 		if err != nil {
@@ -28,14 +72,17 @@ func (s *uapiServer) serve(handleClient func(net.Conn)) {
 		if s.closed {
 			s.mu.Unlock()
 			_ = client.Close()
-			return
+			// Drain to a terminal error: both pinned listener workers send one into a one-slot channel.
+			continue
 		}
 		if s.clients == nil {
 			s.clients = make(map[net.Conn]struct{})
 		}
 		s.clients[client] = struct{}{}
 		s.mu.Unlock()
+		workers.Add(1)
 		go func() {
+			defer workers.Done()
 			defer func() {
 				s.mu.Lock()
 				delete(s.clients, client)
@@ -66,18 +113,24 @@ func (s *uapiServer) Close() error {
 // protectableBind pins sockets through JNI protection; see ../../../docs/workarounds.md#android-socket-protection-lifetime.
 type protectableBind struct {
 	conn.Bind
-	mu sync.RWMutex
+	mu   sync.RWMutex
+	open bool
 }
 
 func (b *protectableBind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.Bind.Open(port)
+	fns, actualPort, err := b.Bind.Open(port)
+	if err == nil {
+		b.open = true
+	}
+	return fns, actualPort, err
 }
 
 func (b *protectableBind) Close() error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.open = false
 	return b.Bind.Close()
 }
 
@@ -85,7 +138,7 @@ func (b *protectableBind) withSocketFDs(protect func(int, int)) {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	sockets, ok := b.Bind.(conn.PeekLookAtSocketFd)
-	if !ok {
+	if !b.open || !ok {
 		protect(-1, -1)
 		return
 	}
@@ -95,19 +148,31 @@ func (b *protectableBind) withSocketFDs(protect func(int, int)) {
 }
 
 // Consume pinned UAPI's terminal errors even if device activation fails.
-func startDevice(uapi *uapiServer, handleClient func(net.Conn), up func() error) error {
+func (h TunnelHandle) startDevice(handleClient func(net.Conn), up func() error) error {
+	uapi := h.uapi
 	if uapi != nil {
-		go uapi.serve(handleClient)
+		h.workers.Add(1)
+		go func() {
+			defer h.workers.Done()
+			uapi.serve(h.workers, handleClient)
+		}()
 	}
 	return up()
 }
 
 // A TUN read error can shut the device down independently of awgTurnOff.
-func watchDeviceClose(closed <-chan struct{}, control *rotation.Control, retire func()) {
-	<-closed
-	if control != nil {
-		// The handle's normal cleanup also calls Stop and reports its stored result.
-		_ = control.Stop()
-	}
-	retire()
+func (h TunnelHandle) watchDeviceClose(detach func() bool, reportClose func(error)) {
+	h.workers.Add(1)
+	go func() {
+		defer h.workers.Done()
+		<-h.device.Wait()
+		if h.control != nil {
+			// Normal cleanup also calls Stop and reports its stored result.
+			_ = h.control.Stop()
+		}
+		if detach() {
+			// The closer joins this watcher, so it must run outside it.
+			go func() { reportClose(h.close()) }()
+		}
+	}()
 }

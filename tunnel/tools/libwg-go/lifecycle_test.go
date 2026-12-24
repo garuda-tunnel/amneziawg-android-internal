@@ -7,7 +7,10 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -15,6 +18,7 @@ import (
 	"github.com/amnezia-vpn/amneziawg-go/v3/conn"
 	"github.com/amnezia-vpn/amneziawg-go/v3/conn/bindtest"
 	"github.com/amnezia-vpn/amneziawg-go/v3/device"
+	"github.com/amnezia-vpn/amneziawg-go/v3/ipc"
 	"github.com/amnezia-vpn/amneziawg-go/v3/tun"
 	"github.com/amnezia-vpn/amneziawg-go/v3/tun/tuntest"
 	"golang.org/x/sys/unix"
@@ -32,6 +36,7 @@ func (f fatalReadTUN) Read(_ [][]byte, _ []int, _ int) (int, error) {
 
 // A failed read, not explicit shutdown, must stop rotation before retiring the handle.
 func TestDeviceSelfCloseStopsRotationBeforeRetiringHandle(t *testing.T) {
+	baseline := runtime.NumGoroutine()
 	fail := make(chan struct{})
 	wrapped, probe := rotation.WrapTUN(fatalReadTUN{tuntest.NewChannelTUN().TUN(), fail}, true, 1, time.Now)
 	dev := device.NewDevice(wrapped, bindtest.NewChannelBinds()[0], device.NewLogger(device.LogLevelSilent, ""))
@@ -49,10 +54,13 @@ func TestDeviceSelfCloseStopsRotationBeforeRetiringHandle(t *testing.T) {
 	}
 
 	stillLive := make(chan bool, 1)
-	go watchDeviceClose(dev.Wait(), control, func() {
+	closed := make(chan error, 1)
+	handle := TunnelHandle{device: dev, control: control, workers: new(sync.WaitGroup)}
+	handle.watchDeviceClose(func() bool {
 		_, live := control.Poll()
 		stillLive <- live
-	})
+		return true
+	}, func(err error) { closed <- err })
 	close(fail)
 	select {
 	case live := <-stillLive:
@@ -62,6 +70,15 @@ func TestDeviceSelfCloseStopsRotationBeforeRetiringHandle(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("terminal TUN error did not retire the handle")
 	}
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatalf("self-close did not join workers: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("self-close did not complete")
+	}
+	assertGoroutinesExit(t, baseline)
 }
 
 type waitingListener struct {
@@ -78,7 +95,8 @@ func (l waitingListener) Accept() (net.Conn, error) {
 func TestFailedDeviceStartupAlreadyHasUAPIAcceptConsumer(t *testing.T) {
 	l := waitingListener{called: make(chan struct{})}
 	upFailure := errors.New("could not bring up test device")
-	err := startDevice(&uapiServer{Listener: l}, func(net.Conn) {}, func() error {
+	handle := TunnelHandle{uapi: &uapiServer{Listener: l}, workers: new(sync.WaitGroup)}
+	err := handle.startDevice(func(net.Conn) {}, func() error {
 		select {
 		case <-l.called:
 			return upFailure
@@ -89,23 +107,25 @@ func TestFailedDeviceStartupAlreadyHasUAPIAcceptConsumer(t *testing.T) {
 	if !errors.Is(err, upFailure) {
 		t.Fatalf("startup returned %v, want original activation error after starting Accept", err)
 	}
+	handle.workers.Wait()
 }
 
 // Listener shutdown must release a handler blocked on an accepted idle client.
 func TestUAPICloseReleasesIdleHandler(t *testing.T) {
-	listener, err := net.Listen("unix", t.TempDir()+"/uapi")
-	if err != nil {
-		t.Fatal(err)
-	}
-	server := &uapiServer{Listener: listener}
-	defer server.Close()
+	baseline := runtime.NumGoroutine()
+	listener := pinnedUAPI(t)
+	handle := newUAPITestHandle(t, listener)
 	handling := make(chan struct{})
 	done := make(chan error, 1)
-	err = startDevice(server, func(client net.Conn) {
+	allowExit := make(chan struct{})
+	release := sync.OnceFunc(func() { close(allowExit) })
+	defer release()
+	err := handle.startDevice(func(client net.Conn) {
 		defer client.Close()
 		close(handling)
 		_, err := client.Read(make([]byte, 1))
 		done <- err
+		<-allowExit
 	}, func() error { return nil })
 	if err != nil {
 		t.Fatal(err)
@@ -120,9 +140,8 @@ func TestUAPICloseReleasesIdleHandler(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("idle client was not accepted")
 	}
-	if err := server.Close(); err != nil {
-		t.Fatal(err)
-	}
+	closed := make(chan error, 1)
+	go func() { closed <- handle.close() }()
 	select {
 	case err := <-done:
 		if !errors.Is(err, net.ErrClosed) {
@@ -131,16 +150,140 @@ func TestUAPICloseReleasesIdleHandler(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("closing the UAPI left an accepted handler blocked")
 	}
+	select {
+	case err := <-closed:
+		t.Fatalf("handle closed before the handler returned: %v", err)
+	case <-time.After(25 * time.Millisecond):
+	}
+	release()
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("handle did not close after the handler returned")
+	}
+	assertGoroutinesExit(t, baseline)
 }
 
 // Binds without descriptor access still report that there are no sockets to protect.
 func TestProtectWindowWithoutDescriptorAccess(t *testing.T) {
 	bind := &protectableBind{Bind: bindtest.NewChannelBinds()[0]}
+	if _, _, err := bind.Open(0); err != nil {
+		t.Fatal(err)
+	}
+	defer bind.Close()
 	v4, v6 := 0, 0
 	bind.withSocketFDs(func(a, b int) { v4, v6 = a, b })
 	if v4 != -1 || v6 != -1 {
 		t.Fatalf("got descriptors %d, %d; want neither", v4, v6)
 	}
+}
+
+// If terminal teardown closes the real bind first, Go must not peek nil UDP connections.
+func TestProtectAfterBindCloseReportsNoSockets(t *testing.T) {
+	bind := &protectableBind{Bind: conn.NewStdNetBind()}
+	if _, _, err := bind.Open(0); err != nil {
+		t.Fatal(err)
+	}
+	if err := bind.Close(); err != nil {
+		t.Fatal(err)
+	}
+	v4, v6 := 0, 0
+	bind.withSocketFDs(func(a, b int) { v4, v6 = a, b })
+	if v4 != -1 || v6 != -1 {
+		t.Fatalf("got descriptors %d, %d after Close; want neither", v4, v6)
+	}
+}
+
+// Hold a connection returned by pinned Accept until the server has marked itself closed.
+type handoffListener struct {
+	net.Listener
+	accepted chan struct{}
+	release  chan struct{}
+}
+
+func (l handoffListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err == nil {
+		close(l.accepted)
+		<-l.release
+	}
+	return c, err
+}
+
+func (l handoffListener) Close() error {
+	err := l.Listener.Close()
+	close(l.release)
+	return err
+}
+
+func pinnedUAPI(t *testing.T) net.Listener {
+	t.Helper()
+	name := filepath.Join(t.TempDir(), "u")
+	socket, err := net.ListenUnix("unix", &net.UnixAddr{Name: name + ".sock", Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer socket.Close()
+	socket.SetUnlinkOnClose(false)
+	file, err := socket.File()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	// The host gate uses -X to set ipc.socketDirectory to empty for absolute test paths.
+	listener, err := ipc.UAPIListen(name, file)
+	if err != nil {
+		t.Fatalf("pinned UAPIListen (requires the host gate's socketDirectory linker flag): %v", err)
+	}
+	return listener
+}
+
+func assertGoroutinesExit(t *testing.T, baseline int) {
+	t.Helper()
+	for deadline := time.Now().Add(time.Second); runtime.NumGoroutine() > baseline; {
+		if time.Now().After(deadline) {
+			t.Fatalf("goroutines after close: %d, baseline: %d", runtime.NumGoroutine(), baseline)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func newUAPITestHandle(t *testing.T, listener net.Listener) TunnelHandle {
+	t.Helper()
+	dev := device.NewDevice(tuntest.NewChannelTUN().TUN(), bindtest.NewChannelBinds()[0],
+		device.NewLogger(device.LogLevelSilent, ""))
+	handle := TunnelHandle{device: dev, uapi: &uapiServer{Listener: listener}, workers: new(sync.WaitGroup)}
+	t.Cleanup(dev.Close)
+	t.Cleanup(func() { _ = handle.uapi.Close() })
+	handle.watchDeviceClose(func() bool { return false }, func(error) { t.Error("external close did not own teardown") })
+	return handle
+}
+
+// Abandoning the pinned listener after a late handoff would strand its second error producer.
+func TestHandleCloseJoinsUAPIHandoff(t *testing.T) {
+	baseline := runtime.NumGoroutine()
+	listener := handoffListener{pinnedUAPI(t), make(chan struct{}), make(chan struct{})}
+	handle := newUAPITestHandle(t, listener)
+	if err := handle.startDevice(func(net.Conn) { t.Error("started a handler after Close") }, func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	client, err := net.Dial("unix", listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	select {
+	case <-listener.accepted:
+	case <-time.After(time.Second):
+		t.Fatal("pinned listener did not hand off the client")
+	}
+	if err := handle.close(); err != nil {
+		t.Fatal(err)
+	}
+	assertGoroutinesExit(t, baseline)
 }
 
 // A protection window exposes live bind sockets and excludes both lifecycle writers.

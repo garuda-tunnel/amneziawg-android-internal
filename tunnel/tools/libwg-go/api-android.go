@@ -25,6 +25,7 @@ import (
 	"runtime/debug"
 	"strings"
 	"sync"
+	"time"
 	"unsafe"
 
 	"github.com/amnezia-vpn/amneziawg-go/v3/conn"
@@ -54,27 +55,8 @@ func (l AndroidLogger) Printf(format string, args ...interface{}) {
 	C.__android_log_write(l.level, l.tag, cstring(fmt.Sprintf(format, args...)))
 }
 
-// TunnelHandle owns the resources of one native tunnel.
-type TunnelHandle struct {
-	device  *device.Device
-	bind    *protectableBind
-	uapi    *uapiServer
-	control *rotation.Control
-}
-
-func (h TunnelHandle) close() error {
-	defer h.device.Close()
-	var err error
-	if h.uapi != nil {
-		err = h.uapi.Close()
-	}
-	if h.control != nil {
-		err = errors.Join(err, h.control.Stop())
-	}
-	return err
-}
-
 var tunnelHandles map[int32]TunnelHandle
+var closingHandles = make(map[int32]chan struct{})
 var tunnelHandlesMutex sync.RWMutex
 var nextTunnelHandle int64
 
@@ -153,7 +135,7 @@ func awgTurnOn(interfaceName string, tunFd int32, settings string, rotating bool
 	logger.Verbosef("Attaching to interface %v", name)
 	bind := &protectableBind{Bind: conn.NewStdNetBind()}
 	dev := device.NewDevice(tunDevice, bind, logger)
-	handle := TunnelHandle{device: dev, bind: bind}
+	handle := TunnelHandle{device: dev, bind: bind, workers: new(sync.WaitGroup)}
 	if probeTUN != nil {
 		rotationTag := cstring("AmneziaWG/GoBackend")
 		info := AndroidLogger{level: C.ANDROID_LOG_INFO, tag: rotationTag}
@@ -168,9 +150,7 @@ func awgTurnOn(interfaceName string, tunFd int32, settings string, rotating bool
 	published := false
 	defer func() {
 		if !published {
-			if err := handle.close(); err != nil {
-				logger.Errorf("Failed startup cleanup: %v", err)
-			}
+			reportTunnelClose(id, handle.close())
 		}
 	}()
 
@@ -196,7 +176,7 @@ func awgTurnOn(interfaceName string, tunFd int32, settings string, rotating bool
 		}
 	}
 
-	if err := startDevice(handle.uapi, dev.IpcHandle, dev.Up); err != nil {
+	if err := handle.startDevice(dev.IpcHandle, dev.Up); err != nil {
 		logger.Errorf("Unable to bring up device: %v", err)
 		return -1
 	}
@@ -204,10 +184,38 @@ func awgTurnOn(interfaceName string, tunFd int32, settings string, rotating bool
 
 	tunnelHandlesMutex.Lock()
 	tunnelHandles[id] = handle
+	handle.watchDeviceClose(func() bool {
+		_, _, ok := detachTunnelHandle(id)
+		return ok
+	}, func(err error) { finishTunnelClose(id, err) })
 	tunnelHandlesMutex.Unlock()
 	published = true
-	go watchDeviceClose(dev.Wait(), handle.control, func() { awgTurnOff(id) })
 	return id
+}
+
+func detachTunnelHandle(id int32) (TunnelHandle, <-chan struct{}, bool) {
+	tunnelHandlesMutex.Lock()
+	defer tunnelHandlesMutex.Unlock()
+	handle, ok := tunnelHandles[id]
+	if ok {
+		delete(tunnelHandles, id)
+		closingHandles[id] = make(chan struct{})
+	}
+	return handle, closingHandles[id], ok
+}
+
+func finishTunnelClose(id int32, err error) {
+	reportTunnelClose(id, err)
+	tunnelHandlesMutex.Lock()
+	defer tunnelHandlesMutex.Unlock()
+	close(closingHandles[id])
+	delete(closingHandles, id)
+}
+
+func reportTunnelClose(id int32, err error) {
+	if err != nil {
+		AndroidLogger{level: C.ANDROID_LOG_WARN, tag: cstring("AmneziaWG/GoBackend")}.Printf("tunnel %d shutdown: %v", id, err)
+	}
 }
 
 // awgTurnOff removes the handle before closing resources so teardown does
@@ -215,15 +223,18 @@ func awgTurnOn(interfaceName string, tunFd int32, settings string, rotating bool
 //
 //export awgTurnOff
 func awgTurnOff(tunnelHandle int32) {
-	tunnelHandlesMutex.Lock()
-	handle, ok := tunnelHandles[tunnelHandle]
-	delete(tunnelHandles, tunnelHandle)
-	tunnelHandlesMutex.Unlock()
-	if !ok {
-		return
-	}
-	if err := handle.close(); err != nil {
-		AndroidLogger{level: C.ANDROID_LOG_WARN, tag: cstring("AmneziaWG/GoBackend")}.Printf("tunnel %d shutdown: %v", tunnelHandle, err)
+	handle, closed, ownsClose := detachTunnelHandle(tunnelHandle)
+	if ownsClose {
+		finishTunnelClose(tunnelHandle, handle.close())
+	} else if closed != nil {
+		// A self-close may have detached the handle but still be joining its workers.
+		timer := time.NewTimer(shutdownWait)
+		defer timer.Stop()
+		select {
+		case <-closed:
+		case <-timer.C:
+			reportTunnelClose(tunnelHandle, errTunnelShutdownTimeout)
+		}
 	}
 }
 

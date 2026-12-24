@@ -63,6 +63,6 @@ jobs:
     - name: Test and vet
       run: |
         go test -race -v ./rotation/...
-        go test -race -v lifecycle.go lifecycle_test.go
+        go test -race -v -ldflags='-X github.com/amnezia-vpn/amneziawg-go/v3/ipc.socketDirectory=' lifecycle.go lifecycle_test.go
         go vet ./rotation/...
         go vet lifecycle.go lifecycle_test.go

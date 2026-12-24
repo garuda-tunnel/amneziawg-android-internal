@@ -48,12 +48,17 @@ off without Android destroying a newly registered, not-yet-bound session.
 `protectableBind` covers the Android startup JNI protection callback. Pinned
 amneziawg-go's `PeekLookAtSocketFd` returns a bare fd after `RawConn.Control`
 returns. The wrapper excludes bind `Open` and `Close` through the callback.
-Remove it when the dependency provides a protection hook or holds the sockets
+The getters also dereference UDP connections that `StdNetBind.Close` sets to
+nil, so the wrapper tracks whether the bind is open and reports no descriptors
+otherwise. Remove it when the dependency provides a protection hook or holds the sockets
 live through the caller's full protection callback.
 
 ## Accepted UAPI connection teardown
 
 `uapiServer` owns connections handed off by the Android native tunnel listener.
 In the pin, listener `Close` does not close handed-off connections, so an idle
-handler can stay blocked. Remove the wrapper when the dependency closes accepted
+handler can stay blocked. The pinned listener's inotify and accept workers each
+send one terminal error into a one-slot channel, so after `Close` the server
+closes any late handoff and keeps calling `Accept` until it gets an error.
+Remove the wrapper when the dependency closes accepted
 connections on handle teardown or otherwise unblocks all their handlers.
