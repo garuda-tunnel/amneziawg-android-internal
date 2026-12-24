@@ -254,7 +254,8 @@ final class GoBackendSession {
             }
         }
 
-        private void closeAfterNativeExit(final GoBackendSession session) {
+        /** After retiring the captured session, give the idle service a fresh stop deadline. */
+        void closeAndRequestServiceStop(final GoBackendSession session) {
             if (!retire(session))
                 return;
             try {
@@ -444,7 +445,7 @@ final class GoBackendSession {
             return;
         final String requests = owner.nativeCalls.pollRotationRequests(handle);
         if (requests == null) {
-            owner.closeAfterNativeExit(this);
+            owner.closeAndRequestServiceStop(this);
             return;
         }
         if (requests.isEmpty())

@@ -34,8 +34,11 @@ Explicit DOWN and native self-close defer the idle stop for **2 seconds**:
 enough for the next queued rename, rollback, or UP to register before DNS and
 builder work, and the same bound already used to await service creation.
 A registration cancels the pending stop; the timer still checks idleness
-under the service monitor. If destruction wins anyway, startup makes one
-fresh attempt and repeats the VPN authorization check.
+under the service monitor. Failed startup re-arms the stop if it still
+owns the session. There is no automatic startup retry: calling `prepare()`
+again could reclaim the VPN slot after the user disconnected or switched VPNs.
+An UP about 2 seconds after DOWN can still race the deferred stop and fail
+visibly if Android destroys the captured service before startup publishes UP.
 
 Revisit the grace period only if service startup and teardown can be handed
 off without Android destroying a newly registered, not-yet-bound session.

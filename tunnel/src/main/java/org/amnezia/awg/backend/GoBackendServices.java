@@ -27,28 +27,6 @@ final class GoBackendServices<T> {
         return pending;
     }
 
-    @FunctionalInterface
-    interface Startup<T> {
-        void start(Pending<T> service) throws Exception;
-    }
-
-    static final class DestroyedGeneration extends IllegalStateException {
-        private static final long serialVersionUID = 1L;
-
-        DestroyedGeneration() {
-            super("VPN service stopped during startup");
-        }
-    }
-
-    /** Reruns the whole startup once, and only on a destroyed captured generation. */
-    void start(final Startup<T> startup) throws Exception {
-        try {
-            startup.start(pending());
-        } catch (final DestroyedGeneration retired) {
-            startup.start(pending());
-        }
-    }
-
     /** One published service or a future service waiting for onCreate. */
     static final class Pending<T> {
         private final LinkedBlockingQueue<T> completion = new LinkedBlockingQueue<>(1);
@@ -90,14 +68,7 @@ final class GoBackendServices<T> {
         void checkAlive() {
             synchronized (service) {
                 if (destroyed)
-                    throw new DestroyedGeneration();
-            }
-        }
-
-        void requireAccepted(final boolean accepted, final String rejection) {
-            if (!accepted) {
-                checkAlive();
-                throw new IllegalStateException(rejection);
+                    throw new IllegalStateException("VPN service stopped during startup");
             }
         }
 
@@ -131,7 +102,7 @@ final class GoBackendServices<T> {
             }
         }
 
-        /** Retires this generation and prepares a fresh future before a rejected startup can retry. */
+        /** Retires this generation without clearing the future of a newer service. */
         void destroy() {
             final Runnable finish;
             synchronized (service) {

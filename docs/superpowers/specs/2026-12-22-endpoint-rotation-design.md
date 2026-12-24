@@ -78,7 +78,7 @@ The previous design inferred liveness from `rx_bytes` growth and handshake timer
 ### Session lifetime (Go)
 
 - The per-peer goroutines and the TUN wrapper belong to the tunnel handle. `awgTurnOff` stops them, waiting a bounded time, before `device.Close`. No goroutine outlives its handle. The existing handle-table lock and non-reused handles stay.
-- A terminal TUN error can close the device before `awgTurnOff`. The handle watches the device's close signal and stops rotation before retiring; a terminal poll retires the matching Java session and delivers DOWN. Both this path and explicit DOWN defer the idle `stopSelf()` request for 2 s. A new registration cancels that request, and the timer rechecks idleness under the same monitor as registration. If Android destroys the captured service before publication, startup retries once against the fresh generation and checks VPN authorization again. Ordinary live handles also answer the poll.
+- A terminal TUN error can close the device before `awgTurnOff`. The handle watches the device's close signal and stops rotation before retiring; a terminal poll retires the matching Java session and delivers DOWN. Both this path and explicit DOWN defer the idle `stopSelf()` request for 2 s. A new registration cancels that request, and the timer rechecks idleness under the same monitor as registration. A failed startup re-arms the idle stop if it still owns the session. If Android destroys the captured service before publication, startup fails visibly and does not retry on a fresh service. An UP about 2 s after DOWN can still race the deferred stop and fail visibly. Ordinary live handles also answer the poll.
 - The Android native build uses the pinned Go 1.25 toolchain with the Linux runtime's monotonic reads patched to `CLOCK_BOOTTIME`, so Go timers can account for suspend. Automatic toolchain switching is disabled, and the Android CI build prints the version used for `libwg-go`.
 
 ### Java side
@@ -184,7 +184,8 @@ ICMP probe criterion, per-peer probe target in `[Peer]`, three consecutive misse
   - a config save during UP keeps the tunnel up;
   - renaming an UP Go tunnel leaves it UP under its new name;
   - back-to-back `SET_TUNNEL_DOWN` and `SET_TUNNEL_UP` intents leave the Go tunnel UP;
-  - after a native self-close, immediately bringing the same Go tunnel UP succeeds.
+  - after a native self-close, immediately bringing the same Go tunnel UP succeeds;
+  - during a Go UP, and again during the UP portion of renaming an UP Go tunnel, disconnect under Settings → VPN → Disconnect or connect another VPN app after Go has begun startup but before it publishes UP. The Go tunnel stays DOWN and any other VPN keeps the slot.
 
 ## Left to the builder
 
