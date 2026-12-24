@@ -260,12 +260,12 @@ final class GoBackendSession {
             try {
                 session.finishClose();
             } finally {
-                callbackExecutor.execute(() -> stopServiceIfIdle(session));
+                requestServiceStop(session);
             }
         }
 
-        /** Stop the captured service only while no pending or published session owns it. */
-        void stopServiceIfIdle(final GoBackendSession session) {
+        /** Request a deferred stop of the captured service, vetoed by any replacement. */
+        void requestServiceStop(final GoBackendSession session) {
             serviceStopper.accept(session.serviceToken, () -> {
                 synchronized (lock) {
                     return active == null || active.serviceToken != session.serviceToken;
@@ -273,16 +273,16 @@ final class GoBackendSession {
             });
         }
 
-        /** Retires only the pending or published generation registered by this service instance. */
-        void destroyService(final Object serviceToken) {
+        /** Detaches this service's session so its resources can be closed outside the service monitor. */
+        @Nullable Runnable retireService(final Object serviceToken) {
             final GoBackendSession session;
             synchronized (lock) {
                 if (active == null || active.serviceToken != serviceToken)
-                    return;
+                    return null;
                 session = active;
                 active = null;
             }
-            session.finishClose();
+            return session::finishClose;
         }
 
         private void deliverDown(final GoBackendSession session) {

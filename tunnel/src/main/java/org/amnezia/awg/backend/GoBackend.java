@@ -41,6 +41,8 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executor;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeoutException;
 import java.util.function.BooleanSupplier;
@@ -72,7 +74,7 @@ public final class GoBackend implements Backend.InMemoryState {
                     final StatusCallback callback = statusCallback;
                     if (callback != null)
                         callback.onStatusChanged(tunnel, connected);
-                }, (service, idle) -> ((VpnService) service).stopIfIdle(idle),
+                }, (service, idle) -> ((VpnService) service).scheduleStopIfIdle(scheduler, main::post, idle),
                 (message, cause) -> Log.w(TAG, message, cause));
     }
 
@@ -249,17 +251,21 @@ public final class GoBackend implements Backend.InMemoryState {
             }
         } else if (wasUp) {
             sessions.close(original);
-            sessions.stopServiceIfIdle(original);
+            sessions.requestServiceStop(original);
         }
         return getState(tunnel);
     }
 
     private void start(final Tunnel tunnel, final Config config) throws Exception {
+        SERVICES.start(serviceFuture -> startOnce(tunnel, config, serviceFuture));
+    }
+
+    private void startOnce(final Tunnel tunnel, final Config config,
+                           final GoBackendServices.Pending<VpnService> serviceFuture) throws Exception {
         Log.i(TAG, "Bringing tunnel " + tunnel.getName() + " UP");
         if (VpnService.prepare(context) != null)
             throw new BackendException(Reason.VPN_NOT_AUTHORIZED);
 
-        final GoBackendServices.Pending<VpnService> serviceFuture = SERVICES.pending();
         if (serviceFuture.peek() == null) {
             Log.d(TAG, "Requesting to start VpnService");
             context.startService(new Intent(context, VpnService.class));
@@ -297,10 +303,14 @@ public final class GoBackend implements Backend.InMemoryState {
                 final Inet4Address source = config.getInterface().getAddresses().stream()
                         .map(InetNetwork::getAddress).filter(Inet4Address.class::isInstance)
                         .map(Inet4Address.class::cast).findFirst().orElseThrow();
-                session.enableRotation(source, plans);
+                try {
+                    session.enableRotation(source, plans);
+                } catch (final IllegalStateException failure) {
+                    service.checkAlive();
+                    throw failure;
+                }
             }
-            if (!sessions.publish(session))
-                throw new IllegalStateException("VPN session stopped during startup");
+            service.requireAccepted(sessions.publish(session), "VPN session stopped during startup");
         } catch (final Exception | Error failure) {
             try {
                 sessions.close(session);
@@ -347,8 +357,10 @@ public final class GoBackend implements Backend.InMemoryState {
         service.setUnderlyingNetworks(null);
         builder.setBlocking(true);
         try (final ParcelFileDescriptor tun = builder.establish()) {
-            if (tun == null)
+            if (tun == null) {
+                service.checkAlive();
                 throw new BackendException(Reason.TUN_CREATION_ERROR);
+            }
             Log.d(TAG, "Go backend " + awgVersion());
             final int handle = awgTurnOn(tunnel.getName(), tun.detachFd(), uapi, rotating);
             if (handle < 0)
@@ -365,8 +377,7 @@ public final class GoBackend implements Backend.InMemoryState {
                 }
                 throw failure;
             }
-            if (!sessions.attachHandle(session, handle))
-                throw new IllegalStateException("VPN session stopped during activation");
+            service.requireAccepted(sessions.attachHandle(session, handle), "VPN session stopped during activation");
         }
     }
 
@@ -405,8 +416,13 @@ public final class GoBackend implements Backend.InMemoryState {
             generation.checkAlive();
         }
 
-        private void stopIfIdle(final BooleanSupplier idle) {
-            generation.stopIfIdle(idle, this::stopSelf);
+        private void requireAccepted(final boolean accepted, final String rejection) {
+            generation.requireAccepted(accepted, rejection);
+        }
+
+        private void scheduleStopIfIdle(final ScheduledExecutorService scheduler, final Executor callbacks,
+                                        final BooleanSupplier idle) {
+            generation.scheduleStopIfIdle(scheduler, callbacks, idle, this::stopSelf);
         }
 
         private GoBackendSession register(final GoBackend backend, final Tunnel tunnel, final Config config) {

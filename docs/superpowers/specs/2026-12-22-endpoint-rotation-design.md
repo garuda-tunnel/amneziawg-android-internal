@@ -78,7 +78,7 @@ The previous design inferred liveness from `rx_bytes` growth and handshake timer
 ### Session lifetime (Go)
 
 - The per-peer goroutines and the TUN wrapper belong to the tunnel handle. `awgTurnOff` stops them, waiting a bounded time, before `device.Close`. No goroutine outlives its handle. The existing handle-table lock and non-reused handles stay.
-- A terminal TUN error can close the device before `awgTurnOff`. The handle watches the device's close signal and stops rotation before retiring; a terminal poll retires the matching Java session and delivers DOWN. Both this path and explicit DOWN request `stopSelf()` only if the service is idle, under the same monitor used for registration. Another UP can reuse that instance until Android delivers `onDestroy`. Ordinary live handles also answer the poll.
+- A terminal TUN error can close the device before `awgTurnOff`. The handle watches the device's close signal and stops rotation before retiring; a terminal poll retires the matching Java session and delivers DOWN. Both this path and explicit DOWN defer the idle `stopSelf()` request for 2 s. A new registration cancels that request, and the timer rechecks idleness under the same monitor as registration. If Android destroys the captured service before publication, startup retries once against the fresh generation and checks VPN authorization again. Ordinary live handles also answer the poll.
 - The Android native build uses the pinned Go 1.25 toolchain with the Linux runtime's monotonic reads patched to `CLOCK_BOOTTIME`, so Go timers can account for suspend. Automatic toolchain switching is disabled, and the Android CI build prints the version used for `libwg-go`.
 
 ### Java side

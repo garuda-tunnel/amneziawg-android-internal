@@ -32,6 +32,8 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 
 import static org.junit.Assert.assertEquals;
@@ -58,7 +60,7 @@ public class GoBackendSessionTest {
         final Object oldService = new Object();
         final GoBackendSession oldSession = f.begin(oldService, new TestTunnel(), OLD_HANDLE);
         assertNull(f.owner.current());
-        f.owner.destroyService(oldService);
+        f.generation(oldService).destroy();
 
         final TestTunnel newTunnel = new TestTunnel();
         f.publish(new Object(), newTunnel, NEW_HANDLE);
@@ -76,8 +78,8 @@ public class GoBackendSessionTest {
         final Fixture f = new Fixture();
         final Object service = new Object();
         final TestTunnel tunnel = new TestTunnel();
-        final GoBackendSession destroyedSession = f.owner.begin(service, tunnel, f.config);
-        f.owner.destroyService(service);
+        final GoBackendSession destroyedSession = f.generation(service).register(f.owner, tunnel, f.config);
+        f.generation(service).destroy();
 
         assertFalse(f.owner.attachHandle(destroyedSession, OLD_HANDLE));
         assertFalse(f.owner.publish(destroyedSession));
@@ -97,8 +99,8 @@ public class GoBackendSessionTest {
         final GoBackendSession session = f.publish(service, tunnel, OLD_HANDLE);
         f.deliver();
 
-        f.owner.destroyService(service);
-        f.owner.destroyService(service);
+        f.generation(service).destroy();
+        f.generation(service).destroy();
         f.owner.close(session);
         f.deliver();
 
@@ -139,7 +141,7 @@ public class GoBackendSessionTest {
         final TestTunnel bTunnel = new TestTunnel();
         final GoBackendSession bSession = f.publish(new Object(), bTunnel, NEW_HANDLE);
 
-        f.owner.destroyService(serviceA);
+        f.generation(serviceA).destroy();
         f.scheduler.advance(0);
         f.deliver();
 
@@ -228,6 +230,9 @@ public class GoBackendSessionTest {
             assertNull(f.owner.current());
             assertEquals(List.of(Tunnel.State.UP, Tunnel.State.DOWN), tunnel.states);
             assertEquals(List.of(OLD_HANDLE), f.nativeCalls.handlesClosed);
+            assertTrue(f.stoppedServices.isEmpty());
+            f.scheduler.advance(2000);
+            f.deliver();
             assertEquals(List.of(service), f.stoppedServices);
         }
     }
@@ -249,7 +254,8 @@ public class GoBackendSessionTest {
             if (published)
                 assertTrue(f.owner.publish(replacement));
             f.deliver();
-
+            f.scheduler.advance(2000);
+            f.deliver();
             assertTrue(f.stoppedServices.isEmpty());
             if (!published)
                 assertTrue(f.owner.publish(replacement));
@@ -257,19 +263,19 @@ public class GoBackendSessionTest {
         }
     }
 
-    /** An explicit DOWN requests stop but can be followed by UP before Android destroys the service. */
+    /** Explicit DOWN followed by UP must not request a platform stop on the reused service. */
     @Test
     public void explicitDownAllowsImmediateUpOnSameService() throws Exception {
-        assertImmediateUpAfterStop(false);
+        assertUpCancelsIdleStop(false);
     }
 
-    /** A delivered native self-close stop request leaves the service reusable until destruction. */
+    /** The native close path shares the same grace before any platform stop request. */
     @Test
     public void selfCloseAllowsImmediateUpOnSameService() throws Exception {
-        assertImmediateUpAfterStop(true);
+        assertUpCancelsIdleStop(true);
     }
 
-    private static void assertImmediateUpAfterStop(final boolean nativeExit) throws Exception {
+    private static void assertUpCancelsIdleStop(final boolean nativeExit) throws Exception {
         final Fixture f = new Fixture();
         final Object service = new Object();
         final TestTunnel tunnel = new TestTunnel();
@@ -285,24 +291,166 @@ public class GoBackendSessionTest {
             f.deliver();
         } else {
             f.owner.close(original);
-            f.owner.stopServiceIfIdle(original);
+            f.owner.requestServiceStop(original);
         }
 
-        assertEquals(List.of(service), f.stoppedServices);
+        f.scheduler.advance(1999);
+        f.deliver();
+        assertTrue(f.stoppedServices.isEmpty());
         assertSame(first, f.services.pending());
         assertSame(service, first.get());
         final GoBackendSession replacement = f.publish(service, tunnel, NEW_HANDLE);
+        f.scheduler.advance(1);
+        f.deliver();
         assertSame(replacement, f.owner.current());
+        assertTrue(f.stoppedServices.isEmpty());
+    }
 
-        final var generation = f.generations.get(service);
-        generation.destroy();
+    /** A service without a replacement receives a single stop exactly at the grace deadline. */
+    @Test
+    public void downWithoutUpStopsServiceAfterGracePeriod() throws Exception {
+        final Fixture f = new Fixture();
+        final Object service = new Object();
+        final GoBackendSession session = f.publish(service, new TestTunnel(), OLD_HANDLE);
+        f.owner.close(session);
+        f.owner.requestServiceStop(session);
+
+        f.scheduler.advance(1999);
+        f.deliver();
+        assertTrue(f.stoppedServices.isEmpty());
+        f.scheduler.advance(1);
+        f.deliver();
+        assertEquals(List.of(service), f.stoppedServices);
+        f.scheduler.advance(2000);
+        f.deliver();
+        assertEquals(List.of(service), f.stoppedServices);
+    }
+
+    /** The previous session's deadline cannot stop a service during a later idle period. */
+    @Test
+    public void replacementDownGetsItsOwnGracePeriod() throws Exception {
+        final Fixture f = new Fixture();
+        final Object service = new Object();
+        final TestTunnel tunnel = new TestTunnel();
+        final GoBackendSession first = f.publish(service, tunnel, OLD_HANDLE);
+        f.owner.close(first);
+        f.owner.requestServiceStop(first);
+        f.scheduler.advance(1000);
+
+        final GoBackendSession second = f.publish(service, tunnel, NEW_HANDLE);
+        f.owner.close(second);
+        f.owner.requestServiceStop(second);
+        f.scheduler.advance(1000);
+        f.deliver();
+        assertTrue(f.stoppedServices.isEmpty());
+
+        f.scheduler.advance(1000);
+        f.deliver();
+        assertEquals(List.of(service), f.stoppedServices);
+    }
+
+    /** The Main callback must recheck idleness while holding the service monitor, not trust the timer. */
+    @Test
+    public void firedIdleTimerRechecksIdlenessOnMain() throws Exception {
+        final Fixture f = new Fixture();
+        final Object service = new Object();
+        final AtomicBoolean idle = new AtomicBoolean(true);
+        f.generation(service).scheduleStopIfIdle(f.scheduler, f.callbacks::add, () -> {
+            assertTrue(Thread.holdsLock(service));
+            return idle.get();
+        }, () -> f.stoppedServices.add(service));
+        f.scheduler.advance(2000);
+        idle.set(false);
+        f.deliver();
+
+        assertTrue(f.stoppedServices.isEmpty());
+    }
+
+    /** A lifecycle rejection during activation retries against a fresh service generation. */
+    @Test
+    public void destroyBeforePublishRetriesOnFreshService() throws Exception {
+        assertRetryAfterDestruction(false);
+    }
+
+    /** Two destroyed generations must fail without requesting or registering a third. */
+    @Test
+    public void secondDestroyBeforePublishDoesNotLoop() throws Exception {
+        assertRetryAfterDestruction(true);
+    }
+
+    private static void assertRetryAfterDestruction(final boolean destroyAgain) throws Exception {
+        final Fixture f = new Fixture();
+        final Object first = new Object();
+        final Object second = new Object();
+        final var retired = f.generation(first);
+        final TestTunnel tunnel = new TestTunnel();
+        final List<Object> attempts = new ArrayList<>();
+        final GoBackendServices.Startup<Object> attempt = pending -> {
+            if (pending.peek() == null)
+                f.generation(second);
+            final Object service = pending.get();
+            attempts.add(service);
+            final var generation = f.generations.get(service);
+            final GoBackendSession session = generation.register(f.owner, tunnel, f.config);
+            if (service == first) {
+                f.scheduler.schedule(generation::destroy, 1, TimeUnit.MILLISECONDS);
+                f.scheduler.advance(1);
+            }
+            final int handle = service == first ? OLD_HANDLE : NEW_HANDLE;
+            generation.requireAccepted(f.owner.attachHandle(session, handle), "activation not adopted");
+            if (destroyAgain) {
+                f.scheduler.schedule(generation::destroy, 1, TimeUnit.MILLISECONDS);
+                f.scheduler.advance(1);
+            }
+            generation.requireAccepted(f.owner.publish(session), "session was not published");
+        };
+
+        if (destroyAgain) {
+            assertThrows(GoBackendServices.DestroyedGeneration.class, () -> f.services.start(attempt));
+            assertNull(f.owner.current());
+            assertEquals(List.of(OLD_HANDLE, NEW_HANDLE), f.nativeCalls.handlesClosed);
+        } else {
+            f.services.start(attempt);
+            assertEquals(NEW_HANDLE, f.owner.current().handle());
+            assertEquals(List.of(OLD_HANDLE), f.nativeCalls.handlesClosed);
+            retired.destroy();
+            assertSame(second, f.services.pending().get());
+        }
+        assertEquals(List.of(first, second), attempts);
+        assertThrows(GoBackendServices.DestroyedGeneration.class, () -> retired.register(f.owner, tunnel, f.config));
+    }
+
+    /** A permission rejection is not a service-destruction signal and is never retried. */
+    @Test
+    public void authorizationFailureIsNotRetried() throws Exception {
+        final Fixture f = new Fixture();
+        final AtomicInteger attempts = new AtomicInteger();
+        final BackendException revoked = new BackendException(BackendException.Reason.VPN_NOT_AUTHORIZED);
+        final BackendException failure = assertThrows(BackendException.class, () -> f.services.start(pending -> {
+            attempts.incrementAndGet();
+            throw revoked;
+        }));
+        assertSame(revoked, failure);
+        assertEquals(1, attempts.get());
+    }
+
+    /** A retry that discovers VPN authorization was revoked must not proceed or loop. */
+    @Test
+    public void freshAttemptStillRejectsRevokedAuthorization() throws Exception {
+        final Fixture f = new Fixture();
+        final var generation = f.generation(new Object());
+        final AtomicInteger attempts = new AtomicInteger();
+        final BackendException revoked = new BackendException(BackendException.Reason.VPN_NOT_AUTHORIZED);
+        final BackendException failure = assertThrows(BackendException.class, () -> f.services.start(pending -> {
+            if (attempts.incrementAndGet() == 1) {
+                generation.destroy();
+                generation.checkAlive();
+            }
+            throw revoked;
+        }));
+        assertSame(revoked, failure);
+        assertEquals(2, attempts.get());
         assertNull(f.owner.current());
-        assertNull(f.services.pending().peek());
-        assertThrows(IllegalStateException.class, () -> generation.register(f.owner, tunnel, f.config));
-        final Object newService = new Object();
-        f.publish(newService, tunnel, NEW_HANDLE + 1);
-        generation.destroy();
-        assertSame(newService, f.services.pending().get());
     }
 
     /** A DNS call that ignores interruption cannot block another peer or deliver into a replacement. */
@@ -669,7 +817,7 @@ public class GoBackendSessionTest {
                     ((TestTunnel) tunnel).connected = connected;
                     if (connected)
                         deliveredConnectedCallbacks.add(tunnel);
-                }, (service, idle) -> generations.get(service).stopIfIdle(idle, () -> {
+                }, (service, idle) -> generations.get(service).scheduleStopIfIdle(scheduler, callbacks::add, idle, () -> {
                     assertTrue(Thread.holdsLock(service));
                     stoppedServices.add(service);
                 }), (message, cause) -> {
@@ -680,13 +828,16 @@ public class GoBackendSessionTest {
 
         private Fixture() throws Exception { }
 
-        private GoBackendSession begin(final Object service, final TestTunnel tunnel, final int handle) {
-            final var generation = generations.computeIfAbsent(service, token -> {
+        private GoBackendServices<Object>.Generation generation(final Object service) {
+            return generations.computeIfAbsent(service, token -> {
                 final var created = services.new Generation(token);
                 created.create();
                 return created;
             });
-            final GoBackendSession session = generation.register(owner, tunnel, config);
+        }
+
+        private GoBackendSession begin(final Object service, final TestTunnel tunnel, final int handle) {
+            final GoBackendSession session = generation(service).register(owner, tunnel, config);
             assertTrue(owner.attachHandle(session, handle));
             return session;
         }

@@ -24,3 +24,18 @@ backend-originated DOWN, including revocation, service destruction, and
 native device self-close. The write queues behind any active operation and
 takes a fresh snapshot. A revoked tunnel must be explicitly brought up again;
 an earlier saved UP must not restart it on boot.
+
+## Android VPN service handoff
+
+Closing the TUN can remove Android's VPN binding. An immediate `stopSelf()`
+also clears the started state, allowing Android to destroy the service while
+the next UP is registered but has not yet called `establish()`.
+Explicit DOWN and native self-close defer the idle stop for **2 seconds**:
+enough for the next queued rename, rollback, or UP to register before DNS and
+builder work, and the same bound already used to await service creation.
+A registration cancels the pending stop; the timer still checks idleness
+under the service monitor. If destruction wins anyway, startup makes one
+fresh attempt and repeats the VPN authorization check.
+
+Revisit the grace period only if service startup and teardown can be handed
+off without Android destroying a newly registered, not-yet-bound session.
