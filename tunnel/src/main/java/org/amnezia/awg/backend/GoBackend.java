@@ -47,13 +47,14 @@ import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeoutException;
 import java.util.function.BooleanSupplier;
 
+import androidx.annotation.Keep;
 import androidx.annotation.Nullable;
 
 import static org.amnezia.awg.GoBackend.*;
 
 /** Backend that uses the amneziawg-go userspace implementation to provide AmneziaWG tunnels. */
 @NonNullForAll
-public final class GoBackend implements Backend.InMemoryState {
+public final class GoBackend implements Backend.LiveConfig {
     private static final int DNS_RESOLUTION_RETRIES = 10;
     private static final String TAG = "AmneziaWG/GoBackend";
     private static final GoBackendServices<VpnService> SERVICES = new GoBackendServices<>();
@@ -233,30 +234,37 @@ public final class GoBackend implements Backend.InMemoryState {
         if (state == State.UP) {
             if (config == null)
                 throw new BackendException(Reason.TUNNEL_MISSING_CONFIG);
-            if (wasUp && original.config() == config)
-                return State.UP;
+            if (original != null)
+                return replaceLiveSession(original, tunnel, config);
             if (VpnService.prepare(context) != null)
                 throw new BackendException(Reason.VPN_NOT_AUTHORIZED);
-            final VpnService service = getOrStartService();
-            if (original != null)
-                sessions.close(original);
-            try {
-                startOnce(service, tunnel, config);
-            } catch (final Exception failure) {
-                if (original != null && sessions.current() == null) {
-                    try {
-                        // Do not re-prepare: rollback must not reclaim a VPN the user revoked.
-                        startOnce(service, original.tunnel(), original.config());
-                    } catch (final Exception rollback) {
-                        failure.addSuppressed(rollback);
-                    }
-                }
-                throw failure;
-            }
+            startOnce(getOrStartService(), tunnel, config);
         } else if (wasUp) {
             sessions.closeAndRequestServiceStop(original);
         }
         return getState(tunnel);
+    }
+
+    @Override
+    public State updateConfigIfUp(final Tunnel tunnel, final Config config) throws Exception {
+        final GoBackendSession original = sessions.current();
+        return original != null && original.tunnel() == tunnel ? replaceLiveSession(original, tunnel, config) : State.DOWN;
+    }
+
+    private State replaceLiveSession(final GoBackendSession original, final Tunnel tunnel, final Config config) throws Exception {
+        try {
+            return sessions.replaceCurrent(original, tunnel, config, this::startRegistered);
+        } catch (final Exception failure) {
+            if (sessions.current() == null) {
+                try {
+                    // Rollback cannot reclaim the VPN slot or start a new service.
+                    startOnce((VpnService) original.serviceToken(), original.tunnel(), original.config());
+                } catch (final Exception rollback) {
+                    failure.addSuppressed(rollback);
+                }
+            }
+            throw failure;
+        }
     }
 
     private VpnService getOrStartService() throws Exception {
@@ -275,43 +283,39 @@ public final class GoBackend implements Backend.InMemoryState {
     }
 
     private void startOnce(final VpnService service, final Tunnel tunnel, final Config config) throws Exception {
-        Log.i(TAG, "Bringing tunnel " + tunnel.getName() + " UP");
-        final GoBackendSession session = service.register(this, tunnel, config);
-        try {
-            final boolean rotating = config.hasEndpointRotationProbe();
-            final Map<Key, PeerPlan> plans = new HashMap<>();
-            final Map<Key, Inet4Address> selected = new HashMap<>();
-            final DnsBudget budget = new DnsBudget(SystemClock::elapsedRealtime, Thread::sleep,
-                    warning -> Log.w(TAG, warning));
-            for (final Peer peer : config.getPeers()) {
-                final Inet4Address target = peer.getEndpointRotationProbe().orElse(null);
-                if (target == null)
-                    continue;
-                final InetEndpoint endpoint = peer.getEndpoint().orElseThrow();
-                final List<Inet4Address> candidates = resolveInitialCandidates(budget, peer.getPublicKey(), endpoint);
-                plans.put(peer.getPublicKey(), new PeerPlan(endpoint, target, candidates));
-                selected.put(peer.getPublicKey(), candidates.get(0));
-            }
-            final Map<Peer, InetEndpoint> resolved = resolveOrdinaryEndpoints(budget, config, plans);
-            final String uapi = config.toAwgUserspaceStringWithResolvedEndpoints(selected, resolved);
-            service.checkAlive();
-            activate(service, session, uapi, rotating);
-            if (rotating) {
-                final Inet4Address source = config.getInterface().getAddresses().stream()
-                        .map(InetNetwork::getAddress).filter(Inet4Address.class::isInstance)
-                        .map(Inet4Address.class::cast).findFirst().orElseThrow();
-                session.enableRotation(source, plans);
-            }
-            if (!sessions.publish(session))
-                throw new IllegalStateException("VPN session stopped during startup");
-        } catch (final Exception | Error failure) {
-            try {
-                sessions.closeAndRequestServiceStop(session);
-            } catch (final RuntimeException | Error cleanup) {
-                failure.addSuppressed(cleanup);
-            }
-            throw failure;
+        sessions.completeStartup(service.register(this, tunnel, config), this::startRegistered);
+    }
+
+    private void startRegistered(final GoBackendSession session) throws Exception {
+        final VpnService service = (VpnService) session.serviceToken();
+        final Config config = session.config();
+        Log.i(TAG, "Bringing tunnel " + session.tunnel().getName() + " UP");
+        final boolean rotating = config.hasEndpointRotationProbe();
+        final Map<Key, PeerPlan> plans = new HashMap<>();
+        final Map<Key, Inet4Address> selected = new HashMap<>();
+        final DnsBudget budget = new DnsBudget(SystemClock::elapsedRealtime, Thread::sleep,
+                warning -> Log.w(TAG, warning));
+        for (final Peer peer : config.getPeers()) {
+            final Inet4Address target = peer.getEndpointRotationProbe().orElse(null);
+            if (target == null)
+                continue;
+            final InetEndpoint endpoint = peer.getEndpoint().orElseThrow();
+            final List<Inet4Address> candidates = resolveInitialCandidates(budget, peer.getPublicKey(), endpoint);
+            plans.put(peer.getPublicKey(), new PeerPlan(endpoint, target, candidates));
+            selected.put(peer.getPublicKey(), candidates.get(0));
         }
+        final Map<Peer, InetEndpoint> resolved = resolveOrdinaryEndpoints(budget, config, plans);
+        final String uapi = config.toAwgUserspaceStringWithResolvedEndpoints(selected, resolved);
+        service.checkAlive();
+        activate(service, session, uapi, rotating);
+        if (rotating) {
+            final Inet4Address source = config.getInterface().getAddresses().stream()
+                    .map(InetNetwork::getAddress).filter(Inet4Address.class::isInstance)
+                    .map(Inet4Address.class::cast).findFirst().orElseThrow();
+            session.enableRotation(source, plans);
+        }
+        if (!sessions.publish(session))
+            throw new IllegalStateException("VPN session stopped during startup");
     }
 
     private void activate(final VpnService service, final GoBackendSession session, final String uapi,
@@ -356,10 +360,9 @@ public final class GoBackend implements Backend.InMemoryState {
             final int handle = awgTurnOn(tunnel.getName(), tun.detachFd(), uapi, rotating);
             if (handle < 0)
                 throw new BackendException(Reason.GO_ACTIVATION_ERROR_CODE, handle);
-            // Until protection completes, startup owns the handle so onDestroy cannot close
-            // and recycle either socket descriptor between reading and protecting it.
+            // Startup still owns handle cleanup; native protection pins its transport sockets.
             try {
-                protectSockets(service, handle);
+                awgProtectSockets(handle, service);
             } catch (final RuntimeException | Error failure) {
                 try {
                     awgTurnOff(handle);
@@ -371,11 +374,6 @@ public final class GoBackend implements Backend.InMemoryState {
             if (!sessions.attachHandle(session, handle))
                 throw new IllegalStateException("VPN session stopped during activation");
         }
-    }
-
-    private static void protectSockets(final VpnService service, final int handle) {
-        GoBackendStartup.protectSockets(awgGetSocketV4(handle), awgGetSocketV6(handle),
-                service::protect, warning -> Log.w(TAG, warning));
     }
 
     /** Callback invoked for system-initiated Always-on VPN starts. */
@@ -406,6 +404,11 @@ public final class GoBackend implements Backend.InMemoryState {
 
         private void checkAlive() {
             generation.checkAlive();
+        }
+
+        @Keep
+        private void protectSockets(final int v4, final int v6) {
+            GoBackendStartup.protectSockets(v4, v6, this::protect, warning -> Log.w(TAG, warning));
         }
 
         private void scheduleStopIfIdle(final ScheduledExecutorService scheduler, final Executor callbacks,

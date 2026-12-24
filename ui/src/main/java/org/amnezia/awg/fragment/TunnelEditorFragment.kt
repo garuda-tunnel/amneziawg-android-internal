@@ -114,47 +114,49 @@ class TunnelEditorFragment : BaseFragment(), MenuProvider {
 
     override fun onMenuItemSelected(menuItem: MenuItem): Boolean {
         if (menuItem.itemId == R.id.menu_action_save) {
-            binding ?: return false
+            val binding = binding ?: return false
+            val editedTunnel = tunnel
             val newConfig = try {
-                binding!!.config!!.resolve()
+                binding.config!!.resolve()
             } catch (e: Throwable) {
                 val error = ErrorMessages[e]
-                val tunnelName = if (tunnel == null) binding!!.name else tunnel!!.name
+                val tunnelName = editedTunnel?.name ?: binding.name
                 val message = getString(R.string.config_save_error, tunnelName, error)
                 Log.e(TAG, message, e)
-                Snackbar.make(binding!!.mainContainer, error, Snackbar.LENGTH_LONG).show()
+                Snackbar.make(binding.mainContainer, error, Snackbar.LENGTH_LONG).show()
                 return false
             }
+            val enteredName = binding.name.orEmpty()
             val activity = requireActivity()
             activity.lifecycleScope.launch {
                 when {
-                    tunnel == null -> {
-                        Log.d(TAG, "Attempting to create new tunnel " + binding!!.name)
+                    editedTunnel == null -> {
+                        Log.d(TAG, "Attempting to create new tunnel $enteredName")
                         val manager = Application.getTunnelManager()
                         try {
-                            onTunnelCreated(manager.create(binding!!.name!!, newConfig), null)
+                            onTunnelCreated(manager.create(enteredName, newConfig), null)
                         } catch (e: Throwable) {
                             onTunnelCreated(null, e)
                         }
                     }
 
-                    tunnel!!.name != binding!!.name -> {
-                        Log.d(TAG, "Attempting to rename tunnel to " + binding!!.name)
+                    editedTunnel.name != enteredName -> {
+                        Log.d(TAG, "Attempting to rename tunnel to $enteredName")
                         try {
-                            tunnel!!.setNameAsync(binding!!.name!!)
-                            onTunnelRenamed(tunnel!!, newConfig, null)
+                            editedTunnel.setNameAsync(enteredName)
+                            onTunnelRenamed(editedTunnel, newConfig, null)
                         } catch (e: Throwable) {
-                            onTunnelRenamed(tunnel!!, newConfig, e)
+                            onTunnelRenamed(editedTunnel, newConfig, e)
                         }
                     }
 
                     else -> {
-                        Log.d(TAG, "Attempting to save config of " + tunnel!!.name)
+                        Log.d(TAG, "Attempting to save config of " + editedTunnel.name)
                         try {
-                            tunnel!!.setConfigAsync(newConfig)
-                            onConfigSaved(tunnel!!, null)
+                            editedTunnel.setConfigAsync(newConfig)
+                            onConfigSaved(editedTunnel, null)
                         } catch (e: Throwable) {
-                            onConfigSaved(tunnel!!, e)
+                            onConfigSaved(editedTunnel, e)
                         }
                     }
                 }
@@ -252,7 +254,7 @@ class TunnelEditorFragment : BaseFragment(), MenuProvider {
             val message = ctx.getString(R.string.tunnel_rename_success, renamedTunnel.name)
             Log.d(TAG, message)
             // Now save the rest of configuration changes.
-            Log.d(TAG, "Attempting to save config of renamed tunnel " + tunnel!!.name)
+            Log.d(TAG, "Attempting to save config of renamed tunnel " + renamedTunnel.name)
             try {
                 renamedTunnel.setConfigAsync(newConfig)
                 onConfigSaved(renamedTunnel, null)

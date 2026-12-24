@@ -4,22 +4,95 @@ package main
 
 import (
 	"net"
+	"sync"
 
 	"github.com/amnezia-vpn/amneziawg-android/rotation"
+	"github.com/amnezia-vpn/amneziawg-go/v3/conn"
 )
 
-// Consume pinned UAPI's terminal errors even if device activation fails.
-func startDevice(uapi net.Listener, handleClient func(net.Conn), up func() error) error {
-	if uapi != nil {
+type uapiServer struct {
+	net.Listener
+	mu      sync.Mutex
+	closed  bool
+	clients map[net.Conn]struct{}
+}
+
+func (s *uapiServer) serve(handleClient func(net.Conn)) {
+	for {
+		client, err := s.Accept()
+		if err != nil {
+			return
+		}
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			_ = client.Close()
+			return
+		}
+		if s.clients == nil {
+			s.clients = make(map[net.Conn]struct{})
+		}
+		s.clients[client] = struct{}{}
+		s.mu.Unlock()
 		go func() {
-			for {
-				client, err := uapi.Accept()
-				if err != nil {
-					return
-				}
-				go handleClient(client)
-			}
+			defer func() {
+				s.mu.Lock()
+				delete(s.clients, client)
+				s.mu.Unlock()
+			}()
+			handleClient(client)
 		}()
+	}
+}
+
+func (s *uapiServer) Close() error {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil
+	}
+	s.closed = true
+	clients := s.clients
+	s.clients = nil
+	s.mu.Unlock()
+	for client := range clients {
+		// A returning handler may already have closed its socket.
+		_ = client.Close()
+	}
+	return s.Listener.Close()
+}
+
+// The pinned device owns Open and Close; JNI may inspect sockets only inside the read lock.
+type protectableBind struct {
+	conn.Bind
+	mu sync.RWMutex
+}
+
+func (b *protectableBind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.Bind.Open(port)
+}
+
+func (b *protectableBind) Close() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.Bind.Close()
+}
+
+func (b *protectableBind) withSocketFDs(protect func(int, int)) {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	sockets := b.Bind.(conn.PeekLookAtSocketFd)
+	v4, _ := sockets.PeekLookAtSocketFd4()
+	v6, _ := sockets.PeekLookAtSocketFd6()
+	protect(v4, v6)
+}
+
+// Consume pinned UAPI's terminal errors even if device activation fails.
+func startDevice(uapi *uapiServer, handleClient func(net.Conn), up func() error) error {
+	if uapi != nil {
+		go uapi.serve(handleClient)
 	}
 	return up()
 }

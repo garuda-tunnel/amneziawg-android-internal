@@ -181,6 +181,44 @@ final class GoBackendSession {
             }
         }
 
+        @FunctionalInterface
+        interface Startup {
+            void start(GoBackendSession session) throws Exception;
+        }
+
+        /** Reserve the replacement under the same lock that retires the published session. */
+        Tunnel.State replaceCurrent(final GoBackendSession original, final Tunnel tunnel, final Config config,
+                                    final Startup startup) throws Exception {
+            final GoBackendSession replacement;
+            synchronized (lock) {
+                if (active != original || !original.published)
+                    return Tunnel.State.DOWN;
+                if (original.tunnel == tunnel && original.config == config)
+                    return Tunnel.State.UP;
+                replacement = new GoBackendSession(this, original.serviceToken, tunnel, config);
+                active = replacement;
+            }
+            completeStartup(replacement, session -> {
+                original.finishClose();
+                startup.start(session);
+            });
+            return isCurrent(replacement) ? Tunnel.State.UP : Tunnel.State.DOWN;
+        }
+
+        /** Retires a failed startup and leaves teardown scoped to the registered service. */
+        void completeStartup(final GoBackendSession session, final Startup startup) throws Exception {
+            try {
+                startup.start(session);
+            } catch (final Exception | Error failure) {
+                try {
+                    closeAndRequestServiceStop(session);
+                } catch (final RuntimeException | Error cleanup) {
+                    failure.addSuppressed(cleanup);
+                }
+                throw failure;
+            }
+        }
+
         /** Adopts one newly returned handle, or closes it if the startup no longer owns the slot. */
         boolean attachHandle(final GoBackendSession session, final int handle) {
             if (handle < 0)
@@ -345,6 +383,10 @@ final class GoBackendSession {
     /** Returns the tunnel captured at startup. */
     Tunnel tunnel() {
         return tunnel;
+    }
+
+    Object serviceToken() {
+        return serviceToken;
     }
 
     /** Returns the configuration captured at startup. */

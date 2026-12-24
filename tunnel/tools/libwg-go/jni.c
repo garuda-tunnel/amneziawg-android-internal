@@ -90,14 +90,20 @@ JNIEXPORT jint JNICALL Java_org_amnezia_awg_GoBackend_awgResetRotation(JNIEnv *e
 	return awgResetRotation(handle);
 }
 
-JNIEXPORT jint JNICALL Java_org_amnezia_awg_GoBackend_awgGetSocketV4(JNIEnv *env, jclass c, jint handle)
+void protectVpnSockets(JNIEnv *env, jobject service, jmethodID method, jint v4, jint v6)
 {
-	return awgGetSocketV4(handle);
+	(*env)->CallVoidMethod(env, service, method, v4, v6);
 }
 
-JNIEXPORT jint JNICALL Java_org_amnezia_awg_GoBackend_awgGetSocketV6(JNIEnv *env, jclass c, jint handle)
+JNIEXPORT void JNICALL Java_org_amnezia_awg_GoBackend_awgProtectSockets(JNIEnv *env, jclass c, jint handle, jobject service)
 {
-	return awgGetSocketV6(handle);
+	jclass cls = (*env)->GetObjectClass(env, service);
+	if (!cls)
+		return;
+	jmethodID method = (*env)->GetMethodID(env, cls, "protectSockets", "(II)V");
+	(*env)->DeleteLocalRef(env, cls);
+	if (method)
+		awgProtectSockets(handle, env, service, method);
 }
 
 JNIEXPORT jstring JNICALL Java_org_amnezia_awg_GoBackend_awgGetConfig(JNIEnv *env, jclass c, jint handle)

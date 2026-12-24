@@ -64,8 +64,11 @@ internal class TunnelOperations(private val backendDispatcher: CoroutineDispatch
         persist: suspend (Config) -> Config,
     ): Config {
         withContext(backendDispatcher) {
-            if (backend.getState(tunnel) == Tunnel.State.UP)
-                backend.setState(tunnel, Tunnel.State.UP, config)
+            when {
+                backend is Backend.LiveConfig -> backend.updateConfigIfUp(tunnel, config)
+                backend.getState(tunnel) == Tunnel.State.UP -> backend.setState(tunnel, Tunnel.State.UP, config)
+                else -> Unit
+            }
         }
         return persist(config)
     }

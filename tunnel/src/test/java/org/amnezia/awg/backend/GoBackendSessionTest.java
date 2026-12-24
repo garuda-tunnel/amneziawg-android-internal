@@ -42,6 +42,7 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
 
 /** Drives the real session owner with fake JNI, manual queues and a virtual scheduler. */
 public class GoBackendSessionTest {
@@ -88,6 +89,63 @@ public class GoBackendSessionTest {
         assertEquals(List.of(OLD_HANDLE), f.nativeCalls.handlesClosed);
         assertNull(f.owner.current());
         assertEquals(List.of(), tunnel.states);
+    }
+
+    /** Destroy between reading UP and applying an edit must not start another session. */
+    @Test
+    public void destroyedServiceCannotBeRestartedByLiveConfigEdit() throws Exception {
+        assertRetiredEditDoesNotStart(false);
+    }
+
+    /** A terminal native poll between reading UP and applying an edit is equally final. */
+    @Test
+    public void terminalNativePollCannotBeOverriddenByLiveConfigEdit() throws Exception {
+        assertRetiredEditDoesNotStart(true);
+    }
+
+    private static void assertRetiredEditDoesNotStart(final boolean terminalPoll) throws Exception {
+        final Fixture f = new Fixture();
+        final Object service = new Object();
+        final TestTunnel tunnel = new TestTunnel();
+        f.publish(service, tunnel, OLD_HANDLE);
+        f.deliver();
+        final GoBackendSession observedUp = f.owner.current();
+        assertNotNull(observedUp);
+        if (terminalPoll) {
+            f.nativeCalls.closed = true;
+            f.scheduler.advance(0);
+        } else {
+            f.generation(service).destroy();
+        }
+        f.deliver();
+
+        final var state = f.owner.replaceCurrent(observedUp, tunnel, f.editedConfig, pending ->
+                fail("Retired session reached startup"));
+
+        assertEquals(Tunnel.State.DOWN, state);
+        assertNull(f.owner.current());
+        assertEquals(List.of(Tunnel.State.UP, Tunnel.State.DOWN), tunnel.states);
+    }
+
+    /** An edit of a live session starts a pending replacement on the same service. */
+    @Test
+    public void liveConfigEditPublishesReplacementOnCurrentService() throws Exception {
+        final Fixture f = new Fixture();
+        final Object service = new Object();
+        final TestTunnel tunnel = new TestTunnel();
+        final GoBackendSession original = f.publish(service, tunnel, OLD_HANDLE);
+        final Config edited = f.editedConfig;
+
+        final var state = f.owner.replaceCurrent(original, tunnel, edited, pending -> {
+            assertSame(service, pending.serviceToken());
+            assertSame(edited, pending.config());
+            assertTrue(f.owner.attachHandle(pending, NEW_HANDLE));
+            assertTrue(f.owner.publish(pending));
+        });
+
+        assertEquals(Tunnel.State.UP, state);
+        assertEquals(NEW_HANDLE, f.owner.current().handle());
+        assertEquals(List.of(OLD_HANDLE), f.nativeCalls.handlesClosed);
     }
 
     /** Service destruction closes a published handle and delivers DOWN exactly once. */
@@ -765,6 +823,8 @@ public class GoBackendSessionTest {
         private final FakeNative nativeCalls = new FakeNative(scheduler);
         private final Config config = Config.parse(new BufferedReader(
                 new StringReader("[Interface]\nPrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n")));
+        private final Config editedConfig = Config.parse(new BufferedReader(new StringReader(
+                "[Interface]\nPrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\nListenPort = 51821\n")));
         private final Key peerA = Key.fromHex("01".repeat(32));
         private final Key peerB = Key.fromHex("02".repeat(32));
         private final GoBackendSession.PeerPlan planA = new GoBackendSession.PeerPlan(

@@ -150,13 +150,39 @@ class TunnelManagerTest {
     /** A deleted object cannot overwrite the config of a different profile with the same name. */
     @Test
     fun deletedObjectCannotSaveANameReusingProfile() = runBlocking {
-        assertStaleRequestIgnored(this) { manager, deleted -> manager.setTunnelConfig(deleted, replacementConfig) }
+        assertStaleRequestIgnored(this, rejectsEdit = true) { _, deleted ->
+            deleted.setConfigAsync(replacementConfig)
+        }
     }
 
     /** A deleted object cannot rename a different profile with the same name. */
     @Test
     fun deletedObjectCannotRenameANameReusingProfile() = runBlocking {
-        assertStaleRequestIgnored(this) { manager, deleted -> manager.setTunnelName(deleted, "ghost") }
+        assertStaleRequestIgnored(this, rejectsEdit = true) { _, deleted -> deleted.setNameAsync("ghost") }
+    }
+
+    /** The editor's second save must fail if the just-renamed object was removed. */
+    @Test
+    fun deletedRenamedObjectCannotSaveANameReusingProfile() = runBlocking {
+        assertStaleRequestIgnored(this, rejectsEdit = true, renameFirst = true) { _, deleted ->
+            deleted.setConfigAsync(replacementConfig)
+        }
+    }
+
+    /** A save while UP applies through the conditional capability, not an explicit UP. */
+    @Test
+    fun managerSavesThroughConditionalLiveConfig() = runBlocking {
+        val fixture = Fixture(this)
+        val tunnel = fixture.manager.create("vpn", config)
+        fixture.manager.setTunnelState(tunnel, UP)
+        fixture.backend.commands.clear()
+
+        assertSame(replacementConfig, fixture.manager.setTunnelConfig(tunnel, replacementConfig))
+
+        assertTrue(fixture.backend.commands.isEmpty())
+        assertEquals(listOf(replacementConfig), fixture.backend.conditionalUpdates)
+        assertSame(replacementConfig, fixture.backend.appliedConfig)
+        assertSame(replacementConfig, fixture.store.load("vpn"))
     }
 
     /** A deleted object cannot remove the file of a different profile with the same name. */
@@ -167,21 +193,27 @@ class TunnelManagerTest {
 
     /** Old object requests must leave a new profile using the same file name untouched. */
     private suspend fun assertStaleRequestIgnored(
-        scope: CoroutineScope, request: suspend (TunnelManager, ObservableTunnel) -> Unit,
+        scope: CoroutineScope, rejectsEdit: Boolean = false, renameFirst: Boolean = false,
+        request: suspend (TunnelManager, ObservableTunnel) -> Unit,
     ) {
         val fixture = Fixture(scope)
         val deleted = fixture.manager.create("vpn", config)
+        val name = if (renameFirst) deleted.setNameAsync("renamed") else deleted.name
         fixture.manager.delete(deleted)
-        val current = fixture.manager.create("vpn", replacementConfig)
+        val current = fixture.manager.create(name, replacementConfig)
 
-        request(fixture.manager, deleted)
+        val failure = runCatching { request(fixture.manager, deleted) }.exceptionOrNull()
+        if (rejectsEdit)
+            assertTrue(failure is StaleTunnelException)
+        else
+            assertEquals(null, failure)
 
         assertFalse(fixture.store.saves)
-        assertEquals("vpn", deleted.name)
-        assertEquals(setOf("vpn"), fixture.store.enumerate())
-        assertSame(replacementConfig, fixture.store.load("vpn"))
+        assertEquals(name, deleted.name)
+        assertEquals(setOf(name), fixture.store.enumerate())
+        assertSame(replacementConfig, fixture.store.load(name))
         assertEquals(UP, fixture.manager.setTunnelState(current, UP))
-        assertEquals(setOf("vpn"), fixture.saved)
+        assertEquals(setOf(name), fixture.saved)
     }
 
     private class Fixture(scope: CoroutineScope, onSave: suspend (Set<String>) -> Unit = {}) {
@@ -195,12 +227,19 @@ class TunnelManagerTest {
             { names -> onSave(names); saved = names }, { lastUsedWrites.add(it) }, emitLog = {})
     }
 
-    private class FakeBackend : Backend.InMemoryState {
+    private class FakeBackend : Backend.LiveConfig {
         @Volatile
         var state = DOWN
         var appliedConfig: Config? = null
             private set
         val commands = mutableListOf<State>()
+        val conditionalUpdates = mutableListOf<Config>()
+        override fun updateConfigIfUp(tunnel: Tunnel, config: Config): State {
+            conditionalUpdates.add(config)
+            if (state == UP)
+                appliedConfig = config
+            return state
+        }
         override fun getState(tunnel: Tunnel) = state
         override fun setState(tunnel: Tunnel, state: State, config: Config?): State {
             commands.add(state)

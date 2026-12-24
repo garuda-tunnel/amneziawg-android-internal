@@ -7,6 +7,8 @@ package main
 
 // #cgo LDFLAGS: -llog
 // #include <android/log.h>
+// #include <jni.h>
+// void protectVpnSockets(JNIEnv *env, jobject service, jmethodID method, jint v4, jint v6);
 import "C"
 
 import (
@@ -16,7 +18,6 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"net"
 	"net/netip"
 	"os"
 	"os/signal"
@@ -56,7 +57,8 @@ func (l AndroidLogger) Printf(format string, args ...interface{}) {
 // TunnelHandle owns the resources of one native tunnel.
 type TunnelHandle struct {
 	device  *device.Device
-	uapi    net.Listener
+	bind    *protectableBind
+	uapi    *uapiServer
 	control *rotation.Control
 }
 
@@ -149,8 +151,9 @@ func awgTurnOn(interfaceName string, tunFd int32, settings string, rotating bool
 	clock := rotation.SystemClock{}
 	tunDevice, probeTUN := rotation.WrapTUN(rawTUN, rotating, binary.BigEndian.Uint16(identifier[:]), clock.Now)
 	logger.Verbosef("Attaching to interface %v", name)
-	dev := device.NewDevice(tunDevice, conn.NewStdNetBind(), logger)
-	handle := TunnelHandle{device: dev}
+	bind := &protectableBind{Bind: conn.NewStdNetBind()}
+	dev := device.NewDevice(tunDevice, bind, logger)
+	handle := TunnelHandle{device: dev, bind: bind}
 	if probeTUN != nil {
 		rotationTag := cstring("AmneziaWG/GoBackend")
 		info := AndroidLogger{level: C.ANDROID_LOG_INFO, tag: rotationTag}
@@ -189,7 +192,7 @@ func awgTurnOn(interfaceName string, tunFd int32, settings string, rotating bool
 		if err != nil {
 			logger.Errorf("UAPIListen: %v", err)
 		} else {
-			handle.uapi = uapi
+			handle.uapi = &uapiServer{Listener: uapi}
 		}
 	}
 
@@ -303,42 +306,23 @@ func awgResetRotation(tunnelHandle int32) int32 {
 	return 0
 }
 
-//export awgGetSocketV4
-func awgGetSocketV4(tunnelHandle int32) int32 {
+// awgProtectSockets keeps the bind open across the synchronous Java callback.
+//
+//export awgProtectSockets
+func awgProtectSockets(tunnelHandle int32, env *C.JNIEnv, service C.jobject, method C.jmethodID) {
 	tunnelHandlesMutex.RLock()
-	defer tunnelHandlesMutex.RUnlock()
 	handle, ok := tunnelHandles[tunnelHandle]
-	if !ok {
-		return -1
+	tunnelHandlesMutex.RUnlock()
+	// The environment and local reference are valid only on the calling JNI thread.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	if ok {
+		handle.bind.withSocketFDs(func(v4, v6 int) {
+			C.protectVpnSockets(env, service, method, C.jint(v4), C.jint(v6))
+		})
+	} else {
+		C.protectVpnSockets(env, service, method, -1, -1)
 	}
-	bind, _ := handle.device.Bind().(conn.PeekLookAtSocketFd)
-	if bind == nil {
-		return -1
-	}
-	fd, err := bind.PeekLookAtSocketFd4()
-	if err != nil {
-		return -1
-	}
-	return int32(fd)
-}
-
-//export awgGetSocketV6
-func awgGetSocketV6(tunnelHandle int32) int32 {
-	tunnelHandlesMutex.RLock()
-	defer tunnelHandlesMutex.RUnlock()
-	handle, ok := tunnelHandles[tunnelHandle]
-	if !ok {
-		return -1
-	}
-	bind, _ := handle.device.Bind().(conn.PeekLookAtSocketFd)
-	if bind == nil {
-		return -1
-	}
-	fd, err := bind.PeekLookAtSocketFd6()
-	if err != nil {
-		return -1
-	}
-	return int32(fd)
 }
 
 //export awgGetConfig

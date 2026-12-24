@@ -39,6 +39,9 @@ import org.amnezia.awg.util.ErrorMessages
 import org.amnezia.awg.util.UserKnobs
 import org.amnezia.awg.util.applicationScope
 
+/** The edited object was removed, regardless of whether its name has been reused. */
+internal class StaleTunnelException : IllegalStateException()
+
 /**
  * Maintains and mediates changes to the set of available AmneziaWG tunnels,
  */
@@ -226,7 +229,7 @@ class TunnelManager internal constructor(
 
     suspend fun setTunnelConfig(tunnel: ObservableTunnel, config: Config): Config = serializeOnMain {
         if (!lifecycle.containsLocked(tunnel))
-            return@serializeOnMain tunnel.cachedConfig ?: config
+            throw StaleTunnelException()
         val current = appliedGoConfig
         val cached = tunnel.cachedConfig
         if (cached != null && cached == config &&
@@ -235,7 +238,9 @@ class TunnelManager internal constructor(
         val backend = backendProvider()
         withContext(NonCancellable) {
             val saved = operations.saveLocked(backend, tunnel, config) { applied ->
-                if (current?.first === tunnel)
+                if (backend is Backend.LiveConfig)
+                    recordAppliedConfig(backend, tunnel, applied, backend.getState(tunnel))
+                else if (current?.first === tunnel)
                     appliedGoConfig = tunnel to applied
                 withContext(Dispatchers.IO) { configStore.save(tunnel.name, applied) }
             }
@@ -245,7 +250,7 @@ class TunnelManager internal constructor(
 
     suspend fun setTunnelName(tunnel: ObservableTunnel, name: String): String = serializeOnMain {
         if (!lifecycle.containsLocked(tunnel))
-            return@serializeOnMain tunnel.name
+            throw StaleTunnelException()
         if (name == tunnel.name) return@serializeOnMain tunnel.name
         if (Tunnel.isNameInvalid(name))
             throw IllegalArgumentException(context.getString(R.string.tunnel_error_invalid_name))

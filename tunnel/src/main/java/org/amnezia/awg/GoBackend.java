@@ -6,9 +6,8 @@ public class GoBackend {
     @Nullable
     public static native String awgGetConfig(int handle);
 
-    public static native int awgGetSocketV4(int handle);
-
-    public static native int awgGetSocketV6(int handle);
+    /** Runs the service's protection callback while the native bind keeps its sockets open. */
+    public static native void awgProtectSockets(int handle, org.amnezia.awg.backend.GoBackend.VpnService service);
 
     public static native void awgTurnOff(int handle);
 

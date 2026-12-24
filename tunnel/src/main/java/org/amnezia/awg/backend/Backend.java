@@ -21,6 +21,12 @@ public interface Backend {
     /** State and running-name queries are in-memory reads, safe on the state callback thread. */
     interface InMemoryState extends Backend { }
 
+    /** Can apply a config without starting a tunnel that has since stopped. */
+    interface LiveConfig extends InMemoryState {
+        /** Replaces only a live session of this tunnel; returns DOWN if it is no longer live. */
+        Tunnel.State updateConfigIfUp(Tunnel tunnel, Config config) throws Exception;
+    }
+
     /**
      * Enumerate names of currently-running tunnels.
      *

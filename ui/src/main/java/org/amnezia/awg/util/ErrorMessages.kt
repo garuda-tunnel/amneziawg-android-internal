@@ -18,6 +18,7 @@ import org.amnezia.awg.config.InetNetwork
 import org.amnezia.awg.config.ParseException
 import org.amnezia.awg.crypto.Key
 import org.amnezia.awg.crypto.KeyFormatException
+import org.amnezia.awg.model.StaleTunnelException
 import java.net.InetAddress
 
 object ErrorMessages {
@@ -84,6 +85,10 @@ object ErrorMessages {
 
             rootCause is BackendException -> {
                 resources.getString(BE_REASON_MAP.getValue(rootCause.reason), *rootCause.format)
+            }
+
+            rootCause is StaleTunnelException -> {
+                resources.getString(R.string.tunnel_error_removed)
             }
 
             rootCause is RootShellException -> {
