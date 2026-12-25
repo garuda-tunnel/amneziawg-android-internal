@@ -20,7 +20,9 @@ type ApplyEndpoint func(publicKeyHex string, endpoint netip.AddrPort) error
 
 // HandshakeTime reports when the device last completed a handshake with the
 // peer. A zero time.Time means no handshake yet. Calls for different peers may
-// run concurrently.
+// run concurrently. Returned times must use the session Clock's time base, the
+// same requirement ProbeReply timestamps have, since the worker compares them
+// with the trial start.
 type HandshakeTime func(publicKeyHex string) (time.Time, error)
 
 // PeerConfig describes one rotating peer. The first candidate must already be
@@ -176,7 +178,7 @@ func (s *Session) Reset() {
 }
 
 // Stop signals every worker before joining any of them. It is idempotent.
-// An in-flight synchronous endpoint update may delay the join.
+// An in-flight endpoint update or handshake read may delay the join.
 func (s *Session) Stop() {
 	s.stopOnce.Do(func() { close(s.stop) })
 	s.workers.Wait()

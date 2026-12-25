@@ -283,7 +283,7 @@ func (p *testPair) start(t *testing.T, probe ProbeFunc) *Session {
 		p.path.selected = addr
 		p.path.mu.Unlock()
 		return nil
-	}, func(key string) (time.Time, error) { return LastHandshake(p.client.dev, key) }, Log{})
+	}, noHandshake, Log{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -457,12 +457,20 @@ func TestLastHandshakeReadsTheDevice(t *testing.T) {
 	}
 	start := time.Now()
 	ping(t, p.client, p.responder)
-	got, err := LastHandshake(dev, key)
-	if err != nil || got.IsZero() || got.Before(start) {
-		t.Fatalf("after a handshake LastHandshake = (%v, %v), want a time at or after %v", got, err, start)
+	latest, err := LastHandshake(dev, key)
+	if err != nil || latest.IsZero() || latest.Before(start) {
+		t.Fatalf("after a handshake LastHandshake = (%v, %v), want a time at or after %v", latest, err, start)
+	}
+	// The device prints keys in lowercase; the match must canonicalise, so
+	// an uppercase spelling of the same key finds the peer as well.
+	if got, err := LastHandshake(dev, strings.ToUpper(key)); err != nil || !got.Equal(latest) {
+		t.Fatalf("uppercase key LastHandshake = (%v, %v), want (%v, nil)", got, err, latest)
 	}
 	if _, err := LastHandshake(dev, strings.Repeat("0", 64)); !errors.Is(err, ErrUnknownPeer) {
 		t.Fatalf("unknown key returned %v, want ErrUnknownPeer", err)
+	}
+	if _, err := LastHandshake(dev, "not-a-key"); err == nil {
+		t.Fatal("a non-hex key was accepted")
 	}
 }
 

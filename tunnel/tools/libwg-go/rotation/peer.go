@@ -82,12 +82,12 @@ const (
 type switchReason uint8
 
 const (
-	// reasonNoHandshake: the peer completed no handshake since the trial
-	// began. The zero value: any handshake time that is not after the trial
-	// start, including none at all, reads as this.
+	// reasonNoHandshake: the peer completed no handshake on this address
+	// since its trial began. The zero value: any handshake time that is not
+	// after the trial start, including none at all, reads as this.
 	reasonNoHandshake switchReason = iota
-	// reasonHandshakeMissed: a handshake completed since the trial began, so
-	// the path carried WireGuard and only the probes were lost.
+	// reasonHandshakeMissed: a handshake completed on this address since its
+	// trial began, so the path carried WireGuard.
 	reasonHandshakeMissed
 	// reasonUpdateFailed: the endpoint update failed, so it was never probed.
 	reasonUpdateFailed
@@ -194,8 +194,8 @@ func (p *rotationPeer) scan(candidates []netip.AddrPort, start, count int) scanE
 // The first trial probe has a 10s deadline followed by 5s confirmations.
 // A success returns to the healthy schedule; a miss starts confirmation without an idle gap.
 // It returns scanFailed after three consecutive misses and records why in
-// failureReason, from one read of the handshake time: a handshake after the
-// trial began means the path carried WireGuard and only the probes were lost.
+// failureReason, from one read of the handshake time: a handshake completed on
+// this address since its trial began means the path carried WireGuard.
 func (p *rotationPeer) probeAddress() scanEnd {
 	s := p.session
 	trialStart := s.clock.Now()

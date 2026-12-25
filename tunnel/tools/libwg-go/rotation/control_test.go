@@ -109,8 +109,7 @@ func TestControlPollClaimsAndSubmitAcknowledgesOnlyLiveToken(t *testing.T) {
 		newControl := func() *Control {
 			return NewControl(clock, func(netip.Addr, netip.Addr) (<-chan ProbeReply, func(), error) {
 				return nil, nil, nil
-			}, func() error { return nil }, func(string, netip.AddrPort) error { return nil },
-				func(string) (time.Time, error) { return time.Time{}, nil }, Log{})
+			}, func() error { return nil }, func(string, netip.AddrPort) error { return nil }, noHandshake, Log{})
 		}
 		c := newControl()
 		defer c.Stop()
@@ -179,8 +178,7 @@ func TestControlStopQuiescesBeforeClosingPump(t *testing.T) {
 				t.Error("pump stopped before peer retired its probe")
 			}
 			return pumpError
-		}, func(string, netip.AddrPort) error { return nil },
-			func(string) (time.Time, error) { return time.Time{}, nil }, Log{})
+		}, func(string, netip.AddrPort) error { return nil }, noHandshake, Log{})
 		defer c.Stop()
 		defer unblock()
 		if err := c.Start(controlSpec); err != nil {

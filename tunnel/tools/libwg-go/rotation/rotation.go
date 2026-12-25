@@ -25,6 +25,7 @@
 package rotation
 
 import (
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"strconv"
@@ -71,22 +72,28 @@ func SetEndpoint(dev *device.Device, publicKeyHex string, endpoint string) error
 // LastHandshake is the production HandshakeTime: it reads the device's UAPI
 // state once and returns when the peer last completed a handshake. Both UAPI
 // values 0 mean no handshake yet and give the zero time, not the Unix epoch.
-// An unknown peer returns ErrUnknownPeer. The layout it parses is pinned in
-// the package comment.
+// The key is accepted in either hex case and matched in the device's own
+// lowercase spelling; an unknown peer returns ErrUnknownPeer. The layout it
+// parses is pinned in the package comment.
 func LastHandshake(dev *device.Device, publicKeyHex string) (time.Time, error) {
+	var key device.NoisePublicKey
+	if err := key.FromHex(publicKeyHex); err != nil {
+		return time.Time{}, fmt.Errorf("public key %q: %w", publicKeyHex, err)
+	}
+	canonical := hex.EncodeToString(key[:])
 	config, err := dev.IpcGet()
 	if err != nil {
-		return time.Time{}, fmt.Errorf("reading device state for peer %s: %w", publicKeyHex, err)
+		return time.Time{}, fmt.Errorf("reading device state for peer %s: %w", canonical, err)
 	}
 	var sec, nsec int64
 	found := false
 	for line := range strings.SplitSeq(config, "\n") {
-		key, isKey := strings.CutPrefix(line, "public_key=")
+		gotKey, isKey := strings.CutPrefix(line, "public_key=")
 		if isKey {
 			if found {
 				break
 			}
-			found = key == publicKeyHex
+			found = gotKey == canonical
 			continue
 		}
 		if !found {
@@ -98,11 +105,11 @@ func LastHandshake(dev *device.Device, publicKeyHex string) (time.Time, error) {
 			nsec, err = strconv.ParseInt(value, 10, 64)
 		}
 		if err != nil {
-			return time.Time{}, fmt.Errorf("peer %s handshake time: %w", publicKeyHex, err)
+			return time.Time{}, fmt.Errorf("peer %s handshake time: %w", canonical, err)
 		}
 	}
 	if !found {
-		return time.Time{}, fmt.Errorf("%w: %s", ErrUnknownPeer, publicKeyHex)
+		return time.Time{}, fmt.Errorf("%w: %s", ErrUnknownPeer, canonical)
 	}
 	if sec == 0 && nsec == 0 {
 		return time.Time{}, nil
