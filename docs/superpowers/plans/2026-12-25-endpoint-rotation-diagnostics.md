@@ -92,7 +92,7 @@ Expected: no status lines, line 6 is `\n` only, `rc=1` (no `ex` line).
 mkdir -p .superpowers/sdd
 cp -r ../amneziawg-android-internal/.superpowers/sdd/2026-12-19-endpoint-rotation ../amneziawg-android-internal/.superpowers/sdd/2026-12-22-endpoint-rotation-icmp .superpowers/sdd/
 ```
-In both copied scripts, add `GoBackendLastGood` and `GoBackendLog` to the backend file lists: the `for f in …` list in `jvm-test.sh`, and the `"$B"/{…}.java` brace list in `pr-ui-test.sh`. The `[ -f ]` guard in `jvm-test.sh` tolerates files that do not exist yet. In `pr-ui-test.sh`, add them only once Task 7 or 8 creates them. Then run both scripts. Expected: `OK (105 tests)` and `OK (27 tests)` (the HEAD baseline). `git status --short` stays empty, because `.superpowers/` is excluded.
+In both copied scripts, add `GoBackendLastGood` and `GoBackendLog` to the backend file lists: the `for f in …` list in `jvm-test.sh`, and the `"$B"/{…}.java` brace list in `pr-ui-test.sh`. The `[ -f ]` guard in `jvm-test.sh` tolerates files that do not exist yet. In `pr-ui-test.sh`, add them only once Task 7 or 8 creates them. Then run both scripts. Expected: `OK (107 tests)` and `OK (27 tests)` (the HEAD baseline). `git status --short` stays empty, because `.superpowers/` is excluded.
 
 - [ ] **Step 3: Edit the base spec**
 

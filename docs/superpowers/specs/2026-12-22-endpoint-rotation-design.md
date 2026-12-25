@@ -138,7 +138,7 @@ Removed from the superseded implementation: `EndpointRotationPolicy`, `EndpointR
 
 ## Decided in discussion
 
-ICMP probe criterion, per-peer probe target in `[Peer]`, three consecutive misses, no keepalive requirement. In-place behaviour on network change for rotating tunnels: reset misses on a network change (the offline pause was later dropped, see the calls below), the event is only a hint, and non-rotating tunnels are unchanged. Detection of about 90 s is acceptable, to be tuned later. The details screen shows the active endpoint and the candidates, with no probe status. Approach A. Amended on 2026-12-25: the details screen shows per-candidate status markers.
+ICMP probe criterion, per-peer probe target in `[Peer]`, three consecutive misses, no keepalive requirement. In-place behaviour on network change for rotating tunnels: reset misses on a network change (the offline pause was later dropped, see the calls below), the event is only a hint, and non-rotating tunnels are unchanged. Detection of about 90 s is acceptable, to be tuned later. The details screen shows the active endpoint and the candidates, with no per-probe status. Approach A. Amended on 2026-12-25: the details screen shows per-candidate status markers.
 
 ## Design author's calls (open to challenge)
 
