@@ -53,9 +53,17 @@ type rotationPeer struct {
 	failedRounds     int
 	failureReason    switchReason
 	warnedProbeStart bool
-	requestMu        sync.Mutex
-	candidates       []netip.AddrPort
-	pending          *peerResolution
+	// The worker owns the fields above and its committed candidate list: a
+	// list is immutable once committed, so the worker reads it without the
+	// lock. requestMu guards the fields below against CandidateStatus and
+	// PollProbePasses, which never wait on peer I/O: it is held only to copy
+	// or write them, never across apply, a probe or a handshake read.
+	requestMu   sync.Mutex
+	candidates  []netip.AddrPort
+	pending     *peerResolution
+	marks       map[netip.AddrPort]CandidateState
+	lastPassed  netip.AddrPort
+	passPending bool
 }
 
 // roundStart says which endpoint a candidate round probes first.
@@ -135,6 +143,7 @@ func (p *rotationPeer) nextScan(start roundStart) ([]netip.AddrPort, roundStart)
 // backoff starts the next one at the first candidate.
 func (p *rotationPeer) round(candidates []netip.AddrPort, start roundStart) roundStart {
 	s := p.session
+	p.clearMarks()
 	first, count := 0, len(candidates)
 	if start == retryApplied {
 		if p.probeAddress() == scanInterrupted {
@@ -166,6 +175,38 @@ func (p *rotationPeer) ready() bool {
 	return !p.session.stopped() && len(p.reset) == 0
 }
 
+// clearMarks forgets the previous round's verdicts. round calls it first,
+// before any apply or probe, so an update failure in the new round gets its
+// own DEAD. It never runs on list arrival: a resolution during backoff must
+// leave the failed round's verdicts visible.
+func (p *rotationPeer) clearMarks() {
+	p.requestMu.Lock()
+	clear(p.marks)
+	p.requestMu.Unlock()
+}
+
+// mark records a verdict-bearing state for address: Trying, Active or Dead.
+// Only a new round forgets marks; none is ever written back to Untried.
+func (p *rotationPeer) mark(address netip.AddrPort, state CandidateState) {
+	p.requestMu.Lock()
+	if p.marks == nil {
+		p.marks = make(map[netip.AddrPort]CandidateState)
+	}
+	p.marks[address] = state
+	p.requestMu.Unlock()
+}
+
+// passed records a replied probe on address and raises the pass flag when the
+// address changed since the peer's last pass.
+func (p *rotationPeer) passed(address netip.AddrPort) {
+	p.requestMu.Lock()
+	if address != p.lastPassed {
+		p.lastPassed = address
+		p.passPending = true
+	}
+	p.requestMu.Unlock()
+}
+
 func (p *rotationPeer) scan(candidates []netip.AddrPort, start, count int) scanEnd {
 	s := p.session
 	for step := range count {
@@ -179,6 +220,7 @@ func (p *rotationPeer) scan(candidates []netip.AddrPort, start, count int) scanE
 					s.log.Warnf(logPrefix+"update to %v failed: %v", p.name, candidate, err)
 				}
 				p.failureReason = reasonUpdateFailed
+				p.mark(candidate, Dead)
 				continue
 			}
 			if s.log.Infof != nil {
@@ -195,12 +237,15 @@ func (p *rotationPeer) scan(candidates []netip.AddrPort, start, count int) scanE
 }
 
 // The first trial probe has a 10s deadline followed by 5s confirmations.
-// A success returns to the healthy schedule; a miss starts confirmation without an idle gap.
-// It returns scanFailed after three consecutive misses and records why in
-// failureReason, from one read of the handshake time: a handshake completed on
-// this address since its trial began means the path carried WireGuard.
+// A success returns to the healthy schedule; a miss starts confirmation
+// without an idle gap. It returns scanFailed after three consecutive misses
+// and records why in failureReason, from one read of the handshake time: a
+// handshake completed on this address since its trial began means the path
+// carried WireGuard. The address is Trying for the trial and Dead at the verdict.
 func (p *rotationPeer) probeAddress() scanEnd {
 	s := p.session
+	applied := p.applied
+	p.mark(applied, Trying)
 	trialStart := s.clock.Now()
 	timeout := trialTimeout
 	for misses := 0; misses < maxMisses; {
@@ -215,15 +260,19 @@ func (p *rotationPeer) probeAddress() scanEnd {
 		timeout = probeTimeout
 		if outcome == probeMissed {
 			misses++
+			p.mark(applied, Trying)
 			continue
 		}
 		misses = 0
 		p.backoff = 0
 		p.failedRounds = 0
+		p.mark(applied, Active)
+		p.passed(applied)
 		if !p.waitUntil(sent.Add(healthyInterval)) {
 			return scanInterrupted
 		}
 	}
+	p.mark(applied, Dead)
 	p.failureReason = reasonNoHandshake
 	if t, err := s.handshake(p.key); err != nil {
 		p.failureReason = reasonUnreadable
