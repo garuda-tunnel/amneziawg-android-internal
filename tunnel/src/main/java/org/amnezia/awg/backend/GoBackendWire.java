@@ -63,13 +63,13 @@ final class GoBackendWire {
         plans.forEach((key, plan) -> spec.append(key.toHex()).append('\t')
                 .append(plan.target().getHostAddress()).append('\t')
                 .append(plan.endpoint().isResolved() ? '0' : '1').append('\t')
-                .append(String.join(",", endpoints(plan.endpoint(), plan.initialCandidates()))).append('\n'));
+                .append(String.join(",", plan.endpoints())).append('\n'));
         return result(jni.startRotation(handle, spec.toString()));
     }
 
     /**
-     * Claims pending requests. Returns null once the handle is not live; malformed rows are
-     * reported and skipped.
+     * Claims pending requests. Returns null once the handle is not live; each malformed row is
+     * reported with its text and skipped.
      */
     @Nullable List<Request> pollRequests(final int handle) {
         final String rows = jni.pollRotationRequests(handle);
@@ -80,13 +80,15 @@ final class GoBackendWire {
             return requests;
         for (final String row : rows.split("\n")) {
             final int separator = row.indexOf('\t');
-            if (separator < 0)
+            if (separator < 0) {
+                warn.log("Ignoring malformed native rotation request: " + row, null);
                 continue;
+            }
             try {
                 requests.add(new Request(Key.fromHex(row.substring(0, separator)),
                         Long.parseLong(row.substring(separator + 1))));
             } catch (final KeyFormatException | NumberFormatException malformed) {
-                warn.log("Ignoring malformed native rotation request", malformed);
+                warn.log("Ignoring malformed native rotation request: " + row, malformed);
             }
         }
         return requests;

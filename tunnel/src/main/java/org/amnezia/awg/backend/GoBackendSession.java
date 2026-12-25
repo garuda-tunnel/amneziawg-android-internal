@@ -39,11 +39,28 @@ final class GoBackendSession {
     static final long DNS_TIMEOUT_MILLIS = 5000;
     private static final long POLL_MILLIS = 1000;
 
-    /** Initial, already resolved rotation settings for a single peer. */
+    /**
+     * Initial, already resolved rotation settings for a single peer. The ordered candidates are
+     * the one startup record: the UAPI starts on {@link #applied}, and the display and native
+     * start spec use {@link #endpoints}, so native rotation's assumption that its first candidate
+     * is applied holds.
+     */
     record PeerPlan(InetEndpoint endpoint, Inet4Address target, List<Inet4Address> initialCandidates) {
-        /** Captures the initial candidate order independently of the caller. */
+        /** Captures the initial candidate order independently of the caller; it must be nonempty. */
         PeerPlan {
+            if (initialCandidates.isEmpty())
+                throw new IllegalArgumentException("A rotating peer needs at least one candidate");
             initialCandidates = Collections.unmodifiableList(new ArrayList<>(initialCandidates));
+        }
+
+        /** Returns the address the startup UAPI applies: the first candidate. */
+        Inet4Address applied() {
+            return initialCandidates.get(0);
+        }
+
+        /** Returns the candidates as numeric endpoints in the same order. */
+        List<String> endpoints() {
+            return GoBackendWire.endpoints(endpoint, initialCandidates);
         }
     }
 
@@ -343,7 +360,7 @@ final class GoBackendSession {
 
         private RotatingPeer(final PeerPlan plan) {
             endpoint = plan.endpoint();
-            candidates = GoBackendWire.endpoints(endpoint, plan.initialCandidates());
+            candidates = plan.endpoints();
         }
     }
 

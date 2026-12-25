@@ -212,25 +212,74 @@ public class GoBackendSessionTest {
         assertEquals(List.of(OLD_HANDLE), f.nativeCalls.handlesClosed);
     }
 
-    /** An edit of a live session starts a pending replacement on the same service. */
+    /**
+     * A save of a live tunnel goes through {@code updateConfigIfUp}: the edited config runs on the
+     * same service without a fresh prepare or start, becomes the active config, and the old
+     * handle is closed. A save that left the old config running would persist a file the live
+     * tunnel does not use.
+     */
     @Test
-    public void liveConfigEditPublishesReplacementOnCurrentService() throws Exception {
+    public void liveSaveReplacesSessionWithEditedConfigOnCurrentService() throws Exception {
         final Fixture f = new Fixture();
         final Object service = new Object();
         final TestTunnel tunnel = new TestTunnel();
-        final GoBackendSession original = f.publish(service, tunnel, OLD_HANDLE);
-        final Config edited = f.editedConfig;
-
-        final var state = f.owner.replaceCurrent(original, tunnel, edited, pending -> {
-            assertSame(service, pending.serviceToken());
-            assertSame(edited, pending.config());
-            assertTrue(f.owner.attachHandle(pending, NEW_HANDLE));
-            assertTrue(f.owner.publish(pending));
+        f.publish(service, tunnel, OLD_HANDLE);
+        final List<String> calls = new ArrayList<>();
+        final GoBackend backend = f.backend(calls, (started, config) -> {
+            assertSame(service, started);
+            assertSame(f.editedConfig, config);
+            return NEW_HANDLE;
         });
 
-        assertEquals(Tunnel.State.UP, state);
+        assertEquals(Tunnel.State.UP, backend.updateConfigIfUp(tunnel, f.editedConfig));
+
+        assertSame(f.editedConfig, backend.getActiveConfig(tunnel));
+        assertEquals(List.of(), calls);
         assertEquals(NEW_HANDLE, f.owner.current().handle());
         assertEquals(List.of(OLD_HANDLE), f.nativeCalls.handlesClosed);
+    }
+
+    /**
+     * Startup applies the first native candidate in the UAPI, and the display shows the native
+     * list. Native rotation assumes its first candidate is the applied address; a UAPI on another
+     * address (or none) would make it probe and report the wrong one.
+     */
+    @Test
+    public void startupUapiAppliesTheFirstNativeCandidate() throws Exception {
+        final Fixture f = new Fixture();
+        final TestTunnel tunnel = new TestTunnel();
+        final GoBackend backend = f.backend(new ArrayList<>(), (service, config) -> NEW_HANDLE);
+
+        assertEquals(Tunnel.State.UP, backend.setState(tunnel, Tunnel.State.UP, f.rotatingConfig));
+
+        assertEquals(List.of(true), f.activatedRotating);
+        final String[] row = f.nativeCalls.spec.split("\n")[1].split("\t");
+        assertEquals(f.peerA.toHex(), row[0]);
+        final List<String> nativeCandidates = List.of(row[3].split(","));
+        assertEquals(nativeCandidates, f.owner.current().candidates().get(f.peerA));
+        assertEquals(List.of("endpoint=" + nativeCandidates.get(0)), f.activatedUapis.get(0).lines()
+                .filter(line -> line.startsWith("endpoint=")).toList());
+    }
+
+    /**
+     * Startup DNS spends its budget on the platform clock: once that clock passes the budget,
+     * startup fails with a DNS error before any lookup or activation.
+     */
+    @Test
+    public void startupDnsBudgetRunsOnThePlatformClock() throws Exception {
+        final Fixture f = new Fixture();
+        f.clockStep = 30_000;
+        final TestTunnel tunnel = new TestTunnel();
+        final GoBackend backend = f.backend(new ArrayList<>(), (service, config) -> {
+            throw new AssertionError("Activated after the DNS budget ran out");
+        });
+
+        final BackendException failure = assertThrows(BackendException.class,
+                () -> backend.setState(tunnel, Tunnel.State.UP, f.hostnameRotatingConfig));
+
+        assertEquals(BackendException.Reason.DNS_RESOLUTION_FAILURE, failure.getReason());
+        assertTrue("no lookup was submitted", f.work.isEmpty());
+        assertEquals(Tunnel.State.DOWN, backend.getState(tunnel));
     }
 
     /** A replacement retired after publishing reports DOWN, not a lost original, and closes both handles. */
@@ -979,6 +1028,12 @@ public class GoBackendSessionTest {
                 "[Interface]\nPrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\nListenPort = 51821\n")));
         private final Key peerA = Key.fromHex("01".repeat(32));
         private final Key peerB = Key.fromHex("02".repeat(32));
+        private final Config rotatingConfig = rotatingConfig("192.0.2.1:51820");
+        private final Config hostnameRotatingConfig = rotatingConfig("vpn.example.com:51820");
+        private final List<String> activatedUapis = new ArrayList<>();
+        private final List<Boolean> activatedRotating = new ArrayList<>();
+        private long now;
+        private long clockStep;
         private final GoBackendSession.PeerPlan planA = new GoBackendSession.PeerPlan(
                 InetEndpoint.parse("a.example.com:51820"), ip(10, 0, 0, 2), List.of(ip(192, 0, 2, 1)));
         private final GoBackendSession.PeerPlan planB = new GoBackendSession.PeerPlan(
@@ -1005,6 +1060,13 @@ public class GoBackendSessionTest {
 
         private Fixture() throws Exception { }
 
+        private Config rotatingConfig(final String endpoint) throws Exception {
+            return Config.parse(new BufferedReader(new StringReader("[Interface]\n"
+                    + "PrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\nAddress = 10.0.0.1/32\n"
+                    + "[Peer]\nPublicKey = " + peerA.toBase64() + "\nAllowedIPs = 10.0.0.2/32\n"
+                    + "Endpoint = " + endpoint + "\nEndpointRotationProbe = 10.0.0.2\n")));
+        }
+
         /** Explicit DOWN through the real backend, which retires the session and requests the idle stop. */
         private void down(final GoBackendSession session) {
             try {
@@ -1026,8 +1088,11 @@ public class GoBackendSessionTest {
                 @Override public void checkAlive(final Object service) { generation(service).checkAlive(); }
                 @Override public int activate(final Object service, final Tunnel tunnel, final Config config,
                                               final String uapi, final boolean rotating) throws Exception {
+                    activatedUapis.add(uapi);
+                    activatedRotating.add(rotating);
                     return activation.activate(service, config);
                 }
+                @Override public long elapsedRealtime() { return now += clockStep; }
             });
         }
 
@@ -1080,6 +1145,7 @@ public class GoBackendSessionTest {
         private final Map<Key, Long> requests = new HashMap<>();
         private int result;
         private Runnable onReset = () -> { };
+        private String spec = "";
         private Supplier<String> readConfig = () -> "last_handshake_time_sec=123\n";
         private Runnable onPoll = () -> { };
         private boolean closed;
@@ -1094,7 +1160,7 @@ public class GoBackendSessionTest {
 
         @Override public void turnOff(final int handle) { handlesClosed.add(handle); }
         @Override public String getConfig(final int handle) { return readConfig.get(); }
-        @Override public int startRotation(final int handle, final String spec) { return result; }
+        @Override public int startRotation(final int handle, final String spec) { this.spec = spec; return result; }
 
         @Override
         public String pollRotationRequests(final int handle) {

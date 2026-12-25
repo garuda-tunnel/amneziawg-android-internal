@@ -135,10 +135,7 @@ class TunnelDetailFragment : BaseFragment(), MenuProvider {
             // Active endpoint for every peer while UP, with a placeholder until one is applied.
             showRow(peer.activeEndpointLabel, peer.activeEndpointText,
                 peerStats?.let { it.appliedEndpoint ?: getString(R.string.not_available) })
-            // Candidates only for a peer opted into rotation: the session's latest list, in engine order.
-            showRow(peer.endpointCandidatesLabel, peer.endpointCandidatesText,
-                peerStats?.endpointCandidates
-                    ?.takeIf { item.endpointRotationProbe.isPresent && it.isNotEmpty() }?.joinToString(", "))
+            showRow(peer.endpointCandidatesLabel, peer.endpointCandidatesText, endpointCandidatesText(peerStats))
         }
     }
 

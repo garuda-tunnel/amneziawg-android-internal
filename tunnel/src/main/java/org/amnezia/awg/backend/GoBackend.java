@@ -88,6 +88,9 @@ public final class GoBackend implements Backend.LiveConfig {
          * @return the native handle, which the caller owns
          */
         int activate(Object service, Tunnel tunnel, Config config, String uapi, boolean rotating) throws Exception;
+
+        /** Returns monotonic milliseconds since boot; startup DNS budgets and statistics ages use it. */
+        long elapsedRealtime();
     }
 
     /** Composes the backend from its session owner and the Android and JNI boundary it drives. */
@@ -143,10 +146,10 @@ public final class GoBackend implements Backend.LiveConfig {
     public Statistics getStatistics(final Tunnel tunnel) {
         final GoBackendSession session = currentSession(tunnel);
         if (session == null)
-            return new Statistics(SystemClock::elapsedRealtime, () -> false);
+            return new Statistics(platform::elapsedRealtime, () -> false);
         final String uapi = awgGetConfig(session.handle());
         return GoBackendStatistics.parse(uapi == null ? "" : uapi, session.candidates(),
-                SystemClock::elapsedRealtime, () -> sessions.isCurrent(session));
+                platform::elapsedRealtime, () -> sessions.isCurrent(session));
     }
 
     /**
@@ -243,7 +246,7 @@ public final class GoBackend implements Backend.LiveConfig {
      */
     private List<Inet4Address> resolveOnUnderlyingNetwork(final Context context, final InetEndpoint endpoint,
                                                          final BooleanSupplier cancelled) {
-        final long deadline = SystemClock.elapsedRealtime() + GoBackendSession.DNS_TIMEOUT_MILLIS;
+        final long deadline = platform.elapsedRealtime() + GoBackendSession.DNS_TIMEOUT_MILLIS;
         final ConnectivityManager connectivity = context.getSystemService(ConnectivityManager.class);
         final List<InetEndpoint.Resolver> validated = new ArrayList<>();
         final List<InetEndpoint.Resolver> unvalidated = new ArrayList<>();
@@ -258,7 +261,7 @@ public final class GoBackend implements Backend.LiveConfig {
             }
         }
         validated.addAll(unvalidated);
-        return GoBackendDns.resolve(endpoint, validated, deadline, SystemClock::elapsedRealtime, scheduler, cancelled);
+        return GoBackendDns.resolve(endpoint, validated, deadline, platform::elapsedRealtime, scheduler, cancelled);
     }
 
     /** Returns the amneziawg-go library version. */
@@ -330,8 +333,7 @@ public final class GoBackend implements Backend.LiveConfig {
         Log.i(TAG, "Bringing tunnel " + session.tunnel().getName() + " UP");
         final boolean rotating = config.hasEndpointRotationProbe();
         final Map<Key, PeerPlan> plans = new HashMap<>();
-        final Map<Key, Inet4Address> selected = new HashMap<>();
-        final DnsBudget budget = new DnsBudget(SystemClock::elapsedRealtime, Thread::sleep,
+        final DnsBudget budget = new DnsBudget(platform::elapsedRealtime, Thread::sleep,
                 warning -> Log.w(TAG, warning));
         for (final Peer peer : config.getPeers()) {
             final Inet4Address target = peer.getEndpointRotationProbe().orElse(null);
@@ -340,10 +342,11 @@ public final class GoBackend implements Backend.LiveConfig {
             final InetEndpoint endpoint = peer.getEndpoint().orElseThrow();
             final List<Inet4Address> candidates = resolveInitialCandidates(budget, peer.getPublicKey(), endpoint);
             plans.put(peer.getPublicKey(), new PeerPlan(endpoint, target, candidates));
-            selected.put(peer.getPublicKey(), candidates.get(0));
         }
         final Map<Peer, InetEndpoint> resolved = resolveOrdinaryEndpoints(budget, config, plans);
-        final String uapi = config.toAwgUserspaceStringWithResolvedEndpoints(selected, resolved);
+        final Map<Key, Inet4Address> applied = new HashMap<>();
+        plans.forEach((key, plan) -> applied.put(key, plan.applied()));
+        final String uapi = config.toAwgUserspaceStringWithResolvedEndpoints(applied, resolved);
         platform.checkAlive(service);
         final int handle = platform.activate(service, session.tunnel(), config, uapi, rotating);
         if (!sessions.attachHandle(session, handle))
@@ -452,6 +455,11 @@ public final class GoBackend implements Backend.LiveConfig {
                 }
                 return handle;
             }
+        }
+
+        @Override
+        public long elapsedRealtime() {
+            return SystemClock.elapsedRealtime();
         }
     }
 

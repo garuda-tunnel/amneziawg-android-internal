@@ -20,8 +20,6 @@ android {
             path("tools/CMakeLists.txt")
         }
     }
-    // JVM tests run production code that logs; android.jar stubs return defaults instead of throwing.
-    testOptions.unitTests.isReturnDefaultValues = true
     testOptions.unitTests.all {
         it.testLogging { events(TestLogEvent.PASSED, TestLogEvent.SKIPPED, TestLogEvent.FAILED) }
     }

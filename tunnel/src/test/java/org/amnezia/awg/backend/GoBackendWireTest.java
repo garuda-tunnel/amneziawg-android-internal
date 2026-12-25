@@ -22,6 +22,7 @@ import androidx.annotation.Nullable;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
+import static org.junit.Assert.assertTrue;
 
 /**
  * Pins the Java side of the libwg-go rotation wire format against a recording JNI fake. The Go
@@ -50,19 +51,25 @@ public class GoBackendWireTest {
                 + peerB.toHex() + "\t10.0.0.3\t0\t192.0.2.9:51821\n", jni.spec);
     }
 
-    /** Request rows decode to typed requests; a malformed row is reported and skipped, not fatal. */
+    /**
+     * Request rows decode to typed requests; every malformed row is reported and skipped, not fatal.
+     * Only which rows are reported is pinned, not the wording or the number of warnings.
+     */
     @Test
-    public void pollDecodesRowsAndSkipsMalformedOnes() {
+    public void pollDecodesRowsAndReportsEveryMalformedOne() {
         final RecordingNative jni = new RecordingNative();
         final List<String> warnings = new ArrayList<>();
-        jni.rows = peerA.toHex() + "\t3\nnot-a-key\t4\n" + peerB.toHex() + "\tnan\nno-separator\n"
-                + peerB.toHex() + "\t5\n";
+        final List<String> valid = List.of(peerA.toHex() + "\t3", peerB.toHex() + "\t5");
+        final List<String> malformed = List.of("not-a-key\t4", peerB.toHex() + "\tnan", "no-separator");
+        jni.rows = valid.get(0) + '\n' + String.join("\n", malformed) + '\n' + valid.get(1) + '\n';
 
         final List<Request> requests = new GoBackendWire(jni, (message, cause) -> warnings.add(message)).pollRequests(7);
 
         assertEquals(List.of(new Request(peerA, 3), new Request(peerB, 5)), requests);
-        assertEquals(List.of("Ignoring malformed native rotation request",
-                "Ignoring malformed native rotation request"), warnings);
+        for (final String row : malformed)
+            assertTrue(row, warnings.stream().anyMatch(warning -> warning.contains(row)));
+        for (final String row : valid)
+            assertTrue(row, warnings.stream().noneMatch(warning -> warning.contains(row)));
     }
 
     /** An idle live handle claims nothing; a retired one reports that rotation is no longer live. */

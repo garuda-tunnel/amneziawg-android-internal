@@ -76,3 +76,15 @@ closes accepted connections on handle teardown or otherwise unblocks all their
 handlers. Remove the error drain when listener `Close` stops its workers without
 a consumer, and the `os.ErrClosed` filter when it cancels before closing the
 inotify descriptor.
+
+## `android.util.Log` test double in JVM unit tests
+
+`tunnel` and `ui` each have a test-source
+[`android/util/Log.java`](../tunnel/src/test/java/android/util/Log.java) that
+discards messages. Production code on JVM-tested paths logs directly, and the
+mockable `android.jar` throws on every unmocked call. The AGP unit-test
+classpath puts test classes before that jar, so the double replaces only `Log`;
+every other Android call still throws, unlike
+`testOptions.unitTests.isReturnDefaultValues`, which would return defaults for
+all of them. Scope: unit tests only; production never sees the class. Remove
+both copies once JVM-tested code logs through an injected logger.
