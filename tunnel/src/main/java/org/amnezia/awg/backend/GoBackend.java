@@ -65,8 +65,10 @@ public final class GoBackend implements Backend.LiveConfig {
     @Nullable private volatile StatusCallback statusCallback;
 
     /**
-     * The Android VPN service, JNI activation calls, monotonic clock and startup resolver behind
-     * the backend's session policy. Service tokens are {@link VpnService} instances in production.
+     * The Android VPN service, JNI activation calls, monotonic clock and a rotating peer's startup
+     * resolver behind the backend's session policy. Service tokens are {@link VpnService}
+     * instances in production. Ordinary peers resolve through {@link InetEndpoint#getResolved()},
+     * which JVM tests do not stub.
      */
     interface Platform {
         /** Returns whether the app already holds VPN consent. */
@@ -95,7 +97,11 @@ public final class GoBackend implements Backend.LiveConfig {
          */
         long elapsedRealtime();
 
-        /** Resolves {@code host} to all of its addresses for startup, on the default network. */
+        /**
+         * Resolves {@code host} to all of its addresses for a rotating peer's startup lookup, on
+         * the default network. Ordinary peers do not use it: they resolve through
+         * {@link InetEndpoint#getResolved()}.
+         */
         InetAddress[] getAllByName(String host) throws UnknownHostException;
     }
 

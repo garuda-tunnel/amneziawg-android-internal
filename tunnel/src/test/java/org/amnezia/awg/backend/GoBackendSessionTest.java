@@ -286,7 +286,12 @@ public class GoBackendSessionTest {
         }
     }
 
-    /** A plan's applied address is its first formatted endpoint, and a plan needs a candidate. */
+    /**
+     * A plan's applied address is its first formatted endpoint. The UAPI and the native
+     * rotation must agree on the applied address: native rotation assumes its first
+     * candidate is applied, so a UAPI on another address would make it probe and report
+     * the wrong one.
+     */
     @Test
     public void peerPlanAppliesItsFirstEndpoint() throws Exception {
         final GoBackendSession.PeerPlan plan = new GoBackendSession.PeerPlan(InetEndpoint.parse("vpn.example.com:51820"),
@@ -294,8 +299,34 @@ public class GoBackendSessionTest {
 
         assertEquals(List.of("192.0.2.3:51820", "192.0.2.1:51820", "192.0.2.2:51820"), plan.endpoints());
         assertEquals(plan.endpoints().get(0), plan.applied().getHostAddress() + ":51820");
+    }
+
+    /** A plan without a candidate has no address to apply or offer to native rotation. */
+    @Test
+    public void peerPlanRejectsAnEmptyCandidateList() throws Exception {
         assertThrows(IllegalArgumentException.class, () -> new GoBackendSession.PeerPlan(
                 InetEndpoint.parse("vpn.example.com:51820"), ip(10, 0, 0, 2), List.of()));
+    }
+
+    /**
+     * A literal rotating endpoint has nothing to look up: startup takes no DNS admission,
+     * which would spend the startup budget and could be refused, and the UAPI and native
+     * rotation start on the literal address. JVM tests do not stub {@code InetEndpoint}
+     * resolution, so this runs only with a literal.
+     */
+    @Test
+    public void literalRotatingEndpointStartsWithoutDnsAdmission() throws Exception {
+        final Fixture f = new Fixture();
+        f.work.onExecute = () -> { throw new AssertionError("literal endpoint used DNS admission"); };
+        final GoBackend backend = f.backend(new ArrayList<>(), (service, config) -> NEW_HANDLE);
+
+        assertEquals(Tunnel.State.UP,
+                backend.setState(new TestTunnel(), Tunnel.State.UP, f.rotatingConfig("192.0.2.1:51820")));
+
+        assertEquals(List.of(true), f.activatedRotating);
+        assertEquals(List.of("endpoint=192.0.2.1:51820"), f.activatedUapis.get(0).lines()
+                .filter(line -> line.startsWith("endpoint=")).toList());
+        assertEquals(List.of(OLD_A), f.owner.current().candidates().get(f.peerA));
     }
 
     /**

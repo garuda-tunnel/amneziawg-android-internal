@@ -87,9 +87,9 @@ classpath puts test classes before that jar, so the double replaces only `Log`.
 Other unmocked methods still throw, unlike with
 `testOptions.unitTests.isReturnDefaultValues`, which makes them return defaults.
 The mockable jar does not make everything throw: it empties static
-initializers, so static fields read as JVM defaults, and it keeps constructors,
-which return normally. On tested paths this means `Build.VERSION.SDK_INT` reads
-0, so `InetAddresses` (config, probe and endpoint parsing) takes its pre-Q
-fallback and its API 29+ branch runs only on devices. Scope: unit tests only;
-production never sees the class. Remove both copies once JVM-tested code logs
-through an injected logger.
+initializers (except in enum classes), so static fields read as JVM defaults,
+and it keeps constructors, which return normally. On tested paths this means
+`Build.VERSION.SDK_INT` reads 0, so `InetAddresses` (config, probe and
+endpoint parsing) takes its pre-Q fallback and its API 29+ branch runs only on
+devices. Scope: unit tests only; production never sees the class. Remove both
+copies once JVM-tested code logs through an injected logger.
