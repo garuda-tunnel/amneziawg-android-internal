@@ -1,0 +1,89 @@
+# Endpoint rotation: diagnostics, candidate status and last-good endpoint
+
+Status: draft for owner approval. Amends `2026-12-22-endpoint-rotation-design.md` (the base spec). Lands as a separate PR stacked on `feat/endpoint-rotation`; it is retargeted to `master` after PR #1 is squash-merged.
+
+## Why
+
+An owner report ("vrt keeps hammering and never connects") took an emulator session to diagnose. The client behaved as designed; the three `vrt` addresses were unreachable from the test network. Neither the log nor the UI could say so:
+
+- every switch logs `probe failure`, whether the address never answered a handshake or answered it and lost ICMP;
+- rotation logs use the backend tag, a handle number and a 64-hex key, while the device log of the same peer uses the tunnel tag and `peer(Oh/z…51WQ)`, so the two cannot be correlated;
+- a successful re-resolution is silent, and a failed round does not say which round it was or how long the backoff is;
+- the details screen shows "Connecting…" and an unannotated candidate list for minutes.
+
+Separately, every start shuffles the candidates, so a host with one good address out of three needs up to 40 s to connect even when the previous connection already found it.
+
+## Goals
+
+1. **Switch reason.** The INFO switch line distinguishes three reasons:
+   - no handshake completed on that address since it was applied, or since its current trial began when the applied address is retried;
+   - a handshake completed but probes missed;
+   - endpoint update failure.
+
+   A handshake from before the trial does not count.
+2. **One identity in logs.** Rotation lines, including the Java re-resolution lines, use the tunnel's own log tag (`AmneziaWG/<name>`) and the peer format amneziawg-go uses (`peer(Oh/z…51WQ)`).
+3. **Round and DNS lines.** A failed round logs its number within the current failure streak and the backoff before the next resolution. Each re-resolution logs its outcome: the address list it delivered, or "kept previous list" with the cause (empty, timeout or skipped).
+4. **Candidate status in the details screen.** Each candidate of a rotating peer carries one marker:
+   - `(ACTIVE)`: the applied address, and its last probe was answered;
+   - `(TRYING)`: the applied address while it is in a trial or confirming after a miss;
+   - `(DEAD)`: failed in the current round;
+   - no marker: not tried in the current round.
+
+   DEAD markers clear when the first probe of the next round starts, not when a list arrives. During backoff after a failed round, every candidate shows DEAD. That is the "all candidates are dead, waiting" state the screen is meant to reveal. A new session starts with no markers except TRYING on the applied address; nothing carries over from a previous session.
+5. **Last-good endpoint.** The last address that passed a probe is remembered in a file in the app's private storage. At the next UP, if a fresh resolution for that peer still returns the address, it becomes the first candidate and the starting UAPI endpoint. The rest of the list stays shuffled. If the resolution does not return it, the record is deleted and startup proceeds as today.
+
+## Non-goals
+
+- Icons, notifications, per-address statistics or history, and probe timing settings.
+- Applying last-good during re-resolution inside a running session. It only orders the list at UP.
+- Changing any timing, the 3-miss rule or the trial window.
+- Last-good for a literal IPv4 `Endpoint`, which has one candidate.
+
+## Anti-goals
+
+- The last-good record must never make the client connect to an address that current DNS no longer returns.
+- Writing the record must not depend on the details screen being open.
+- No second copy of tunnel or session state in the manager. The previous review removed one.
+
+## Constraints
+
+- amneziawg-go stays unmodified. Handshake information comes from what it already exposes, such as `last_handshake_time_sec` in `IpcGet`.
+- The base spec's guarantees stay: session ownership, the stale-session rules ("a delayed result from an old tunnel session touches nothing newer"), bounded teardown, and no per-probe logging.
+- Only strings that the code produces are added. No new per-probe log lines.
+
+## Approaches considered (storage of last-good)
+
+1. **File in the app's private storage.** Chosen by the owner.
+2. **DataStore keyed by tunnel name and peer.** Rejected: rename and delete would need separate cleanup in the manager, which is a second record of tunnel identity.
+3. **Memory only.** Rejected: Android kills the process often, so "next connect" would often start cold.
+
+## Decided
+
+- **Base spec amendments:**
+  - remove "a probe status display" and "remembering good addresses across restarts" from Non-goals;
+  - update the Logging and Display bullets to match the goals above.
+- **Last-good key (author's call, flag for owner).** The record is keyed by peer public key plus the configured endpoint `host:port`, not by tunnel name. The GoBackend owns it in a dedicated directory under `context.filesDir`, with no manager involvement. Rename needs no handling, and two tunnels to the same server share what they learned, which is correct. A deleted tunnel leaves at most one tiny orphan file per peer and host. It is never used unless DNS still returns the address, so it is harmless.
+- **Last-good write.** A record is written when an address passes a probe and it differs from the stored one. A probe pass already implies a completed handshake, because the Echo travels inside the tunnel. Each write replaces the file atomically. A failed write logs one WARN per session and never affects the tunnel. A write still in flight when a session is replaced may be lost; the next pass rewrites it.
+- **Marker text** is in English, in the existing candidates row, from string resources.
+- The PR is a separate branch, `feat/endpoint-rotation-diagnostics`.
+
+## Left to the builder
+
+- How Go exposes per-candidate state and probe-pass events to Java. Candidates include the existing request poll, the status job and `awgGetConfig`. The constraint is that last-good persistence must not depend on the UI refresh.
+- How the switch reason detects "a handshake completed on this address": a handshake-time read at switch time, or a counter kept per trial.
+- Exact log wording, the file format and the directory name.
+
+## Testing
+
+- Go host tests:
+  - each switch reason;
+  - the round counter and backoff in the log;
+  - candidate state transitions (TRYING → ACTIVE, TRYING → DEAD, cleared on a new round);
+  - a probe-pass event emitted once per address pass, with no repeat while it stays healthy.
+- Java JVM tests:
+  - last-good is put first when DNS returns it;
+  - it is deleted when DNS does not return it;
+  - it is written on a probe pass and not rewritten unchanged;
+  - a write failure does not fail UP;
+  - an event from a retired session writes nothing.
+- Emulator e2e, extending the local Step 7 harness. The harness stays outside the repository, by the owner's decision. It runs on the stand host and the PR records only its results: a host with one good and two dead addresses connects on the first candidate at the second UP. With the good address removed from DNS, the next UP forgets it. The markers in a uiautomator dump match the rotation log.
