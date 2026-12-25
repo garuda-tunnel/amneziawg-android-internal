@@ -154,7 +154,6 @@ func (s *Session) SubmitResolution(request ResolveRequest, addresses []netip.Add
 	}
 	if len(candidates) != 0 {
 		p.candidates = candidates
-		r.updated = true
 	}
 	p.pending = nil
 	close(r.done)
@@ -204,7 +203,6 @@ type peerResolution struct {
 	deadline time.Time
 	done     chan struct{}
 	claimed  bool
-	updated  bool
 }
 
 // awaitResolution reports whether the request was answered or expired without
@@ -227,7 +225,7 @@ func (p *rotationPeer) awaitResolution() bool {
 
 	timer := s.clock.NewTimer(r.deadline.Sub(s.clock.Now()))
 	defer timer.Stop()
-	interrupted, expired := false, false
+	interrupted := false
 	select {
 	case <-s.stop:
 		interrupted = true
@@ -235,28 +233,20 @@ func (p *rotationPeer) awaitResolution() bool {
 		interrupted = true
 	case <-r.done:
 	case <-timer.C():
-		expired = true
 	}
 
 	p.requestMu.Lock()
-	if p.pending == r {
+	// SubmitResolution and Reset retire the token under this lock: one still pending was never answered.
+	unanswered := p.pending == r
+	if unanswered {
 		p.pending = nil
-	}
-	// An answer accepted just before the deadline can close done while the
-	// timer fires; select then picks either, but the request was answered.
-	if expired {
-		select {
-		case <-r.done:
-			expired = false
-		default:
-		}
 	}
 	p.requestMu.Unlock()
 	if interrupted || !p.ready() {
 		return false
 	}
 	// Java reports an empty answer; a request nobody answered is ours to report.
-	if expired && s.log.Warnf != nil {
+	if unanswered && s.log.Warnf != nil {
 		s.log.Warnf(logPrefix+"resolution request got no answer; kept previous list", p.name)
 	}
 	return true
