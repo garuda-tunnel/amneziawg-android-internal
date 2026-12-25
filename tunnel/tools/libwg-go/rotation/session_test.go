@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -71,6 +72,14 @@ func (tm *engineTimer) Stop() {
 
 var engineEpoch = time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
 
+// noHandshake is the HandshakeTime for tests whose verdict is never logged.
+var noHandshake = func(string) (time.Time, error) { return time.Time{}, nil }
+
+// noHandshakeProbe is a ProbeFunc for tests that never reach a probe.
+var noHandshakeProbe = func(netip.Addr, netip.Addr) (<-chan ProbeReply, func(), error) {
+	return nil, nil, nil
+}
+
 var (
 	engineSource = netip.MustParseAddr("198.51.100.1")
 	engineA      = netip.MustParseAddrPort("192.0.2.1:51820")
@@ -99,6 +108,11 @@ type engineHarness struct {
 	updates chan engineUpdate
 	infos   chan string
 	warns   chan string
+	// handshakes stores what the stub HandshakeTime answers per public key:
+	// a time.Time, an error, or nothing for "no handshake yet". Workers of
+	// different peers call the stub concurrently, so the count is atomic.
+	handshakes     sync.Map
+	handshakeReads atomic.Int32
 }
 
 func enginePeer(n int, candidates ...netip.AddrPort) PeerConfig {
@@ -150,6 +164,16 @@ func startEngineWithProbeError(t *testing.T, apply ApplyEndpoint, probeError err
 		}
 		applied.Store(targets[key], endpoint)
 		return nil
+	}, func(key string) (time.Time, error) {
+		h.handshakeReads.Add(1)
+		v, _ := h.handshakes.Load(key)
+		switch v := v.(type) {
+		case time.Time:
+			return v, nil
+		case error:
+			return time.Time{}, v
+		}
+		return time.Time{}, nil
 	}, Log{
 		Infof: func(format string, args ...any) { h.infos <- fmt.Sprintf(format, args...) },
 		Warnf: func(format string, args ...any) { h.warns <- fmt.Sprintf(format, args...) },
@@ -160,6 +184,11 @@ func startEngineWithProbeError(t *testing.T, apply ApplyEndpoint, probeError err
 	t.Cleanup(h.session.Stop)
 	synctest.Wait()
 	return h
+}
+
+// handshakeAt records a completed handshake for the peer at engineEpoch+offset.
+func (h *engineHarness) handshakeAt(p PeerConfig, offset time.Duration) {
+	h.handshakes.Store(p.PublicKeyHex, engineEpoch.Add(offset))
 }
 
 // at fires the fake timers at an exact timestamp and waits for all workers to park.
@@ -211,6 +240,9 @@ func (h *engineHarness) expectLog(level string, ch <-chan string, parts ...strin
 	h.t.Helper()
 	select {
 	case line := <-ch:
+		if len(parts) > 1 && parts[1] == " - Rotation: " && !strings.HasPrefix(line, parts[0]+parts[1]) {
+			h.t.Fatalf("%s log %q does not start with %q", level, line, parts[0]+parts[1])
+		}
 		for _, part := range parts {
 			if !strings.Contains(line, part) {
 				h.t.Fatalf("%s log %q missing %q", level, line, part)
@@ -290,7 +322,7 @@ func TestThreeMissesStartTrialAndRejectRetiredReply(t *testing.T) {
 		h.noProbeOrUpdate()
 		h.at(45 * time.Second)
 		h.update(p, engineB)
-		h.expectLog("INFO", h.infos, peerName(p.PublicKeyHex), " - Rotation: ", engineA.String(), engineB.String(), "probe failure")
+		h.expectLog("INFO", h.infos, peerName(p.PublicKeyHex), " - Rotation: ", engineA.String(), engineB.String(), "no handshake since the trial began")
 		first := h.takeProbe(p, engineB, 45*time.Second)
 		checkRetired(t, stale)
 		// Even the permissive fake cannot deliver this message to the new trial.
@@ -366,7 +398,7 @@ func TestTrialReplyUsesArrivalTime(t *testing.T) {
 							replies <- ProbeReply{At: engineEpoch.Add(tc.arrival)}
 						}
 					}), nil
-				}, func(_ string, _ netip.AddrPort) error { return nil }, Log{})
+				}, func(_ string, _ netip.AddrPort) error { return nil }, noHandshake, Log{})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -431,7 +463,7 @@ func TestProbeStartErrorWarnsOncePerAddress(t *testing.T) {
 			if endpoint == engineA {
 				h.at(start + 20*time.Second)
 				h.update(p, engineB)
-				h.expectLog("INFO", h.infos, peerName(p.PublicKeyHex), " - Rotation: ", engineA.String(), engineB.String(), "probe failure")
+				h.expectLog("INFO", h.infos, peerName(p.PublicKeyHex), " - Rotation: ", engineA.String(), engineB.String(), "no handshake since the trial began")
 			}
 		}
 	})
@@ -457,7 +489,7 @@ func TestApplyFailureDoesNotProbeFailedCandidate(t *testing.T) {
 		h.update(p, engineC)
 		h.takeProbe(p, engineC, 20*time.Second)
 		h.noProbeOrUpdate()
-		h.expectLog("INFO", h.infos, peerName(p.PublicKeyHex), " - Rotation: ", engineA.String(), engineC.String(), "update failure")
+		h.expectLog("INFO", h.infos, peerName(p.PublicKeyHex), " - Rotation: ", engineA.String(), engineC.String(), "endpoint update failed")
 		h.expectLog("WARN", h.warns, peerName(p.PublicKeyHex), " - Rotation: ", engineB.String(), "endpoint rejected")
 		h.noLogs()
 	})
@@ -723,7 +755,7 @@ func TestResolutionWithNoFreshCandidatesRestartsAtFirstAddress(t *testing.T) {
 				h.missThree(p, engineA, 0)
 				h.at(20 * time.Second)
 				h.update(p, engineB)
-				h.expectLog("INFO", h.infos, peerName(p.PublicKeyHex), " - Rotation: ", engineA.String(), engineB.String(), "probe failure")
+				h.expectLog("INFO", h.infos, peerName(p.PublicKeyHex), " - Rotation: ", engineA.String(), engineB.String(), "no handshake since the trial began")
 				h.missThree(p, engineB, 20*time.Second)
 				h.noLogs()
 				at := 40 * time.Second
@@ -746,7 +778,7 @@ func TestResolutionWithNoFreshCandidatesRestartsAtFirstAddress(t *testing.T) {
 				h.noProbeOrUpdate()
 				h.at(at + 5*time.Second)
 				h.update(p, engineA)
-				h.expectLog("INFO", h.infos, peerName(p.PublicKeyHex), " - Rotation: ", engineB.String(), engineA.String(), "probe failure")
+				h.expectLog("INFO", h.infos, peerName(p.PublicKeyHex), " - Rotation: ", engineB.String(), engineA.String(), "no handshake since the trial began")
 				h.takeProbe(p, engineA, at+5*time.Second)
 				h.noProbeOrUpdate()
 				h.noLogs()
@@ -911,4 +943,88 @@ func TestResetAfterFailedRoundRetriesAppliedEndpoint(t *testing.T) {
 			})
 		})
 	}
+}
+
+// TestStartRejectsMissingHandshakeReader prevents a nil reader from crashing
+// a worker goroutine at the first verdict instead of failing Start, like a nil
+// apply does.
+func TestStartRejectsMissingHandshakeReader(t *testing.T) {
+	p := enginePeer(1, engineA)
+	clock := &engineClock{now: engineEpoch, timers: make(map[*engineTimer]time.Time)}
+	noop := func(string, netip.AddrPort) error { return nil }
+	if _, err := Start(clock, engineSource, []PeerConfig{p}, noHandshakeProbe, noop, nil, Log{}); err == nil {
+		t.Fatal("Start accepted a nil handshake reader")
+	}
+	if _, err := Start(clock, engineSource, []PeerConfig{p}, noHandshakeProbe, nil, noHandshake, Log{}); err == nil {
+		t.Fatal("Start accepted a nil endpoint updater")
+	}
+}
+
+// TestVerdictReadsTheHandshakeTimeOncePerTrial pins the device read to the
+// verdict: reading it per probe would multiply IpcGet calls while the UI
+// already polls the same lock.
+func TestVerdictReadsTheHandshakeTimeOncePerTrial(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := enginePeer(1, engineA, engineB)
+		h := startEngine(t, nil, p)
+		h.handshakes.Store(p.PublicKeyHex, errors.New("ipc"))
+		h.missThree(p, engineA, 0)
+		h.at(20 * time.Second)
+		h.update(p, engineB)
+		h.expectLog("INFO", h.infos, peerName(p.PublicKeyHex), " - Rotation: ", "probes missed, handshake time unreadable")
+		if got := h.handshakeReads.Load(); got != 1 {
+			t.Fatalf("verdict read the handshake time %d times for one trial, want 1", got)
+		}
+	})
+}
+
+// TestSwitchReasonSeparatesNoHandshakeFromMissedProbes: an address that never
+// handshook must not be reported like one whose ICMP was lost.
+func TestSwitchReasonSeparatesNoHandshakeFromMissedProbes(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		reason string
+		store  func(h *engineHarness, p PeerConfig)
+	}{
+		{"none", "no handshake since the trial began", func(*engineHarness, PeerConfig) {}},
+		{"after trial start", "handshake completed but probes missed", func(h *engineHarness, p PeerConfig) {
+			h.handshakeAt(p, 3*time.Second)
+		}},
+		{"before trial start", "no handshake since the trial began", func(h *engineHarness, p PeerConfig) {
+			h.handshakeAt(p, -time.Second)
+		}},
+		{"unreadable", "probes missed, handshake time unreadable", func(h *engineHarness, p PeerConfig) {
+			h.handshakes.Store(p.PublicKeyHex, errors.New("ipc"))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				p := enginePeer(1, engineA, engineB)
+				h := startEngine(t, nil, p)
+				tc.store(h, p)
+				h.missThree(p, engineA, 0)
+				h.at(20 * time.Second)
+				h.update(p, engineB)
+				h.expectLog("INFO", h.infos, peerName(p.PublicKeyHex), " - Rotation: ", engineA.String(), engineB.String(), tc.reason)
+			})
+		})
+	}
+}
+
+// TestRetriedAppliedAddressCountsOnlyHandshakesSinceItsRetry: after a reset the
+// applied address gets a fresh trial; a handshake from the earlier trial must not count.
+func TestRetriedAppliedAddressCountsOnlyHandshakesSinceItsRetry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := enginePeer(1, engineA, engineB)
+		h := startEngine(t, nil, p)
+		h.takeProbe(p, engineA, 0)
+		h.handshakeAt(p, 2*time.Second)
+		h.at(4 * time.Second)
+		h.session.Reset()
+		synctest.Wait()
+		h.missThree(p, engineA, 4*time.Second)
+		h.at(24 * time.Second)
+		h.update(p, engineB)
+		h.expectLog("INFO", h.infos, peerName(p.PublicKeyHex), " - Rotation: ", engineA.String(), engineB.String(), "no handshake since the trial began")
+	})
 }

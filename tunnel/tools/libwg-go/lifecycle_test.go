@@ -45,7 +45,8 @@ func TestDeviceSelfCloseStopsRotationBeforeRetiringHandle(t *testing.T) {
 	wrapped, probe := rotation.WrapTUN(fatalReadTUN{tuntest.NewChannelTUN().TUN(), fail}, true, 1, time.Now)
 	dev := device.NewDevice(wrapped, bindtest.NewChannelBinds()[0], device.NewLogger(device.LogLevelSilent, ""))
 	control := rotation.NewControl(rotation.SystemClock{}, probe.Probe, probe.StopPump,
-		func(string, netip.AddrPort) error { return nil }, rotation.Log{})
+		func(string, netip.AddrPort) error { return nil }, func(string) (time.Time, error) { return time.Time{}, nil },
+		rotation.Log{})
 	defer control.Stop()
 	defer dev.Close()
 	spec := "192.0.2.1\n" + strings.Repeat("01", 32) + "\t192.0.2.2\t0\t198.51.100.1:51820\n"
