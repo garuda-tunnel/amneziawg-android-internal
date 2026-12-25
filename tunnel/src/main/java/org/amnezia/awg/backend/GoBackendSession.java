@@ -45,12 +45,28 @@ final class GoBackendSession {
      * start spec use {@link #endpoints}, so native rotation's assumption that its first candidate
      * is applied holds.
      */
-    record PeerPlan(InetEndpoint endpoint, Inet4Address target, List<Inet4Address> initialCandidates) {
-        /** Captures the initial candidate order independently of the caller; it must be nonempty. */
-        PeerPlan {
+    static final class PeerPlan {
+        private final InetEndpoint endpoint;
+        private final Inet4Address target;
+        private final List<Inet4Address> initialCandidates;
+        private final List<String> endpoints;
+
+        /** Captures the nonempty candidate order independently of the caller and formats it once. */
+        PeerPlan(final InetEndpoint endpoint, final Inet4Address target, final List<Inet4Address> initialCandidates) {
             if (initialCandidates.isEmpty())
                 throw new IllegalArgumentException("A rotating peer needs at least one candidate");
-            initialCandidates = Collections.unmodifiableList(new ArrayList<>(initialCandidates));
+            this.endpoint = endpoint;
+            this.target = target;
+            this.initialCandidates = Collections.unmodifiableList(new ArrayList<>(initialCandidates));
+            endpoints = GoBackendWire.endpoints(endpoint, this.initialCandidates);
+        }
+
+        InetEndpoint endpoint() {
+            return endpoint;
+        }
+
+        Inet4Address target() {
+            return target;
         }
 
         /** Returns the address the startup UAPI applies: the first candidate. */
@@ -60,7 +76,7 @@ final class GoBackendSession {
 
         /** Returns the candidates as numeric endpoints in the same order. */
         List<String> endpoints() {
-            return GoBackendWire.endpoints(endpoint, initialCandidates);
+            return endpoints;
         }
     }
 

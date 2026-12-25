@@ -240,25 +240,54 @@ public class GoBackendSessionTest {
     }
 
     /**
-     * Startup applies the first native candidate in the UAPI, and the display shows the native
-     * list. Native rotation assumes its first candidate is the applied address; a UAPI on another
-     * address (or none) would make it probe and report the wrong one.
+     * Startup resolves a rotating peer's host to several addresses, applies the first native
+     * candidate in the UAPI, and shows the native list. Native rotation assumes its first
+     * candidate is the applied address; a UAPI on another address (or none) would make it probe
+     * and report the wrong one.
      */
     @Test
     public void startupUapiAppliesTheFirstNativeCandidate() throws Exception {
         final Fixture f = new Fixture();
-        final TestTunnel tunnel = new TestTunnel();
-        final GoBackend backend = f.backend(new ArrayList<>(), (service, config) -> NEW_HANDLE);
+        final InetAddress[] answer = new InetAddress[GoBackendSession.MAX_CANDIDATES];
+        for (int i = 0; i < answer.length; ++i)
+            answer[i] = ip(192, 0, 2, i + 1);
+        f.startupDns = host -> {
+            assertEquals("vpn.example.com", host);
+            return answer.clone();
+        };
+        final ThreadPoolExecutor pool = GoBackendSession.Owner.newDnsExecutor();
+        final GoBackendSession.Owner owner = new GoBackendSession.Owner(f.nativeCalls, f.resolver,
+                f.scheduler, pool, f.callbacks::add, (tunnel, connected) -> { }, (service, idle) -> { },
+                (message, cause) -> f.warnings.add(message));
+        try {
+            final GoBackend backend = f.backend(owner, new ArrayList<>(), (service, config) -> NEW_HANDLE);
 
-        assertEquals(Tunnel.State.UP, backend.setState(tunnel, Tunnel.State.UP, f.rotatingConfig));
+            assertEquals(Tunnel.State.UP,
+                    backend.setState(new TestTunnel(), Tunnel.State.UP, f.hostnameRotatingConfig));
 
-        assertEquals(List.of(true), f.activatedRotating);
-        final String[] row = f.nativeCalls.spec.split("\n")[1].split("\t");
-        assertEquals(f.peerA.toHex(), row[0]);
-        final List<String> nativeCandidates = List.of(row[3].split(","));
-        assertEquals(nativeCandidates, f.owner.current().candidates().get(f.peerA));
-        assertEquals(List.of("endpoint=" + nativeCandidates.get(0)), f.activatedUapis.get(0).lines()
-                .filter(line -> line.startsWith("endpoint=")).toList());
+            assertEquals(List.of(true), f.activatedRotating);
+            final String[] row = f.nativeCalls.spec.split("\\n")[1].split("\\t");
+            assertEquals(f.peerA.toHex(), row[0]);
+            final List<String> nativeCandidates = List.of(row[3].split(","));
+            assertEquals(answer.length, new HashSet<>(nativeCandidates).size());
+            assertEquals(nativeCandidates, owner.current().candidates().get(f.peerA));
+            assertEquals(List.of("endpoint=" + nativeCandidates.get(0)), f.activatedUapis.get(0).lines()
+                    .filter(line -> line.startsWith("endpoint=")).toList());
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    /** A plan's applied address is its first formatted endpoint, and a plan needs a candidate. */
+    @Test
+    public void peerPlanAppliesItsFirstEndpoint() throws Exception {
+        final GoBackendSession.PeerPlan plan = new GoBackendSession.PeerPlan(InetEndpoint.parse("vpn.example.com:51820"),
+                ip(10, 0, 0, 2), List.of(ip(192, 0, 2, 3), ip(192, 0, 2, 1), ip(192, 0, 2, 2)));
+
+        assertEquals(List.of("192.0.2.3:51820", "192.0.2.1:51820", "192.0.2.2:51820"), plan.endpoints());
+        assertEquals(plan.endpoints().get(0), plan.applied().getHostAddress() + ":51820");
+        assertThrows(IllegalArgumentException.class, () -> new GoBackendSession.PeerPlan(
+                InetEndpoint.parse("vpn.example.com:51820"), ip(10, 0, 0, 2), List.of()));
     }
 
     /**
@@ -1028,12 +1057,14 @@ public class GoBackendSessionTest {
                 "[Interface]\nPrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\nListenPort = 51821\n")));
         private final Key peerA = Key.fromHex("01".repeat(32));
         private final Key peerB = Key.fromHex("02".repeat(32));
-        private final Config rotatingConfig = rotatingConfig("192.0.2.1:51820");
         private final Config hostnameRotatingConfig = rotatingConfig("vpn.example.com:51820");
         private final List<String> activatedUapis = new ArrayList<>();
         private final List<Boolean> activatedRotating = new ArrayList<>();
         private long now;
         private long clockStep;
+        private InetEndpoint.Resolver startupDns = host -> {
+            throw new java.net.UnknownHostException(host);
+        };
         private final GoBackendSession.PeerPlan planA = new GoBackendSession.PeerPlan(
                 InetEndpoint.parse("a.example.com:51820"), ip(10, 0, 0, 2), List.of(ip(192, 0, 2, 1)));
         private final GoBackendSession.PeerPlan planB = new GoBackendSession.PeerPlan(
@@ -1078,7 +1109,12 @@ public class GoBackendSessionTest {
 
         /** The real backend policy over fake service generations; {@code activation} replaces TUN and JNI setup. */
         private GoBackend backend(final List<String> calls, final Activation activation) {
-            return new GoBackend(owner, new GoBackend.Platform() {
+            return backend(owner, calls, activation);
+        }
+
+        private GoBackend backend(final GoBackendSession.Owner sessions, final List<String> calls,
+                                  final Activation activation) {
+            return new GoBackend(sessions, new GoBackend.Platform() {
                 @Override public boolean prepareVpn() { return calls.add("prepare"); }
                 @Override public Object startService() { calls.add("start"); return new Object(); }
                 @Override public GoBackendSession register(final Object service, final GoBackendSession.Owner sessions,
@@ -1093,6 +1129,9 @@ public class GoBackendSessionTest {
                     return activation.activate(service, config);
                 }
                 @Override public long elapsedRealtime() { return now += clockStep; }
+                @Override public InetAddress[] getAllByName(final String host) throws java.net.UnknownHostException {
+                    return startupDns.resolve(host);
+                }
             });
         }
 

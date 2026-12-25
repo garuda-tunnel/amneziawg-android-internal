@@ -65,8 +65,8 @@ public final class GoBackend implements Backend.LiveConfig {
     @Nullable private volatile StatusCallback statusCallback;
 
     /**
-     * The Android VPN service and JNI activation calls behind the backend's session policy.
-     * Service tokens are {@link VpnService} instances in production.
+     * The Android VPN service, JNI activation calls, monotonic clock and startup resolver behind
+     * the backend's session policy. Service tokens are {@link VpnService} instances in production.
      */
     interface Platform {
         /** Returns whether the app already holds VPN consent. */
@@ -89,8 +89,14 @@ public final class GoBackend implements Backend.LiveConfig {
          */
         int activate(Object service, Tunnel tunnel, Config config, String uapi, boolean rotating) throws Exception;
 
-        /** Returns monotonic milliseconds since boot; startup DNS budgets and statistics ages use it. */
+        /**
+         * Returns monotonic milliseconds since boot; the startup DNS budget, the re-resolution
+         * deadline and statistics ages use it.
+         */
         long elapsedRealtime();
+
+        /** Resolves {@code host} to all of its addresses for startup, on the default network. */
+        InetAddress[] getAllByName(String host) throws UnknownHostException;
     }
 
     /** Composes the backend from its session owner and the Android and JNI boundary it drives. */
@@ -190,9 +196,9 @@ public final class GoBackend implements Backend.LiveConfig {
         for (int attempt = 1; ; ++attempt) {
             try {
                 if (endpoint.isResolved())
-                    return GoBackendStartup.initialCandidates(endpoint, InetAddress::getAllByName);
+                    return GoBackendStartup.initialCandidates(endpoint, platform::getAllByName);
                 return budget.await(endpoint, key, () -> sessions.submitDns(key,
-                        () -> GoBackendStartup.initialCandidates(endpoint, InetAddress::getAllByName)));
+                        () -> GoBackendStartup.initialCandidates(endpoint, platform::getAllByName)));
             } catch (final ExecutionException e) {
                 if (e.getCause() instanceof BackendException failure)
                     throw failure;
@@ -460,6 +466,11 @@ public final class GoBackend implements Backend.LiveConfig {
         @Override
         public long elapsedRealtime() {
             return SystemClock.elapsedRealtime();
+        }
+
+        @Override
+        public InetAddress[] getAllByName(final String host) throws UnknownHostException {
+            return InetAddress.getAllByName(host);
         }
     }
 

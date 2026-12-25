@@ -81,10 +81,15 @@ inotify descriptor.
 
 `tunnel` and `ui` each have a test-source
 [`android/util/Log.java`](../tunnel/src/test/java/android/util/Log.java) that
-discards messages. Production code on JVM-tested paths logs directly, and the
-mockable `android.jar` throws on every unmocked call. The AGP unit-test
-classpath puts test classes before that jar, so the double replaces only `Log`;
-every other Android call still throws, unlike
-`testOptions.unitTests.isReturnDefaultValues`, which would return defaults for
-all of them. Scope: unit tests only; production never sees the class. Remove
-both copies once JVM-tested code logs through an injected logger.
+discards messages. Production code on JVM-tested paths logs directly, and in
+AGP's mockable `android.jar` every unmocked method throws. The unit-test
+classpath puts test classes before that jar, so the double replaces only `Log`.
+Other unmocked methods still throw, unlike with
+`testOptions.unitTests.isReturnDefaultValues`, which makes them return defaults.
+The mockable jar does not make everything throw: it empties static
+initializers, so static fields read as JVM defaults, and it keeps constructors,
+which return normally. On tested paths this means `Build.VERSION.SDK_INT` reads
+0, so `InetAddresses` (config, probe and endpoint parsing) takes its pre-Q
+fallback and its API 29+ branch runs only on devices. Scope: unit tests only;
+production never sees the class. Remove both copies once JVM-tested code logs
+through an injected logger.

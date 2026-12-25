@@ -5,11 +5,7 @@ package android.util;
 import java.io.PrintWriter;
 import java.io.StringWriter;
 
-/**
- * Test double for {@code android.util.Log} in JVM unit tests: it shadows the mockable android.jar
- * class, whose methods throw, so production code that logs can run. It discards every message.
- * Every other android.jar call still throws, so a test that reaches one fails.
- */
+/** Discarding test double for {@code android.util.Log}; see docs/workarounds.md#androidutillog-test-double-in-jvm-unit-tests. */
 public final class Log {
     private Log() { }
 
