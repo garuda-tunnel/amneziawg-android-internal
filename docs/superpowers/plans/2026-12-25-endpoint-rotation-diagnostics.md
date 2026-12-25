@@ -118,6 +118,11 @@ If the last-good record for the peer's key and configured `host:port` names an a
 
 Line 3: replace `Status: draft for owner approval.` with `Status: approved.`
 
+Then align the design with the rulings this plan made, so the two specs agree:
+- Goal 1: after the three reasons, add `If the handshake time cannot be read at the verdict, the line says so ("probes missed, handshake time unreadable") instead of guessing.`
+- Goal 3: change the cause list "(empty, timeout or skipped)" to "(empty, timeout, skipped or failed)".
+- Goal 4: change "During backoff after a failed round, every candidate shows DEAD." to "During backoff after a failed round, every candidate tried in that round shows DEAD; an address added by a fresh list and not yet tried shows no marker."
+
 - [ ] **Step 5: Verify and commit**
 
 Run: `git diff --stat && git diff --check`
@@ -147,7 +152,7 @@ In `rotation_test.go` (real amneziawg-go devices):
 // TestPeerNameMatchesDevicePeerString pins the log identity to the one the
 // device itself prints, so rotation and device lines of a peer correlate.
 func TestPeerNameMatchesDevicePeerString(t *testing.T) {
-	p := newTestPair(t) // use the file's existing pair constructor
+	p := genTestPair(t) // the file's existing pair constructor (rotation_test.go:169)
 	var key device.NoisePublicKey
 	if err := key.FromHex(p.responder.key); err != nil { t.Fatal(err) }
 	if got, want := peerName(p.responder.key), p.client.dev.LookupPeer(key).String(); got != want {
@@ -241,7 +246,7 @@ func TestLastHandshakeReadsTheDevice(t *testing.T) {
 	// unknown key ("00"*32): errors.Is(err, ErrUnknownPeer)
 }
 ```
-Update every other `Start`/`NewControl` call (`rotation_test.go:276`, `control_test.go:54,107,165`, `lifecycle_test.go:47`, `session_test.go:357`) to pass a stub that returns `(time.Time{}, nil)`.
+Update every other `Start`/`NewControl` call (`rotation_test.go:276`, `control_test.go:54,107,165`, `lifecycle_test.go:47`, `session_test.go:132` (in `startEngineWithProbeError`, the harness behind `startEngine`), `session_test.go:357`) to pass a stub that returns `(time.Time{}, nil)`.
 
 - [ ] **Step 2: Run the tests to verify they fail**
 
