@@ -453,3 +453,51 @@ func TestTUNCanceledWakeYieldsPendingRaw(t *testing.T) {
 		t.Fatalf("pending raw packet lost its turn: %d %v %x", n, err, bufs[0][0])
 	}
 }
+
+// sliceTUN records the batch slice it receives, to check pass-through.
+type sliceTUN struct {
+	*fakeTUN
+	got [][]byte
+}
+
+func (s *sliceTUN) Write(bufs [][]byte, offset int) (int, error) {
+	s.got = bufs
+	return len(bufs), nil
+}
+
+// TestTUNPassesBatchWithoutReplyUntouched keeps ordinary traffic off the probe
+// lock: a batch that cannot hold an outstanding reply reaches the device as
+// the caller's slice, even while a prober holds the lock. A reply-shaped
+// packet that matches no ticket is forwarded the same way.
+func TestTUNPassesBatchWithoutReplyUntouched(t *testing.T) {
+	raw := &sliceTUN{fakeTUN: newFakeTUN()}
+	_, p := WrapTUN(raw, true, 123, time.Now)
+	defer p.Close()
+	ordinary := [][]byte{{0x45, 0, 0, 20}, reply(testTarget, testSource, 124, 1)}
+	p.mu.Lock()
+	done := make(chan error, 1)
+	go func() {
+		_, err := p.Write(ordinary, 0)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		p.mu.Unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		p.mu.Unlock()
+		t.Fatal("a batch without a possible reply waited for the probe lock")
+	}
+	unmatched := append(ordinary, reply(testTarget, testSource, 123, 1))
+	for _, batch := range [][][]byte{ordinary, unmatched} {
+		raw.got = nil
+		if n, err := p.Write(batch, 0); n != len(batch) || err != nil {
+			t.Fatalf("write = %d, %v", n, err)
+		}
+		if len(raw.got) != len(batch) || &raw.got[0] != &batch[0] {
+			t.Fatalf("device got a rebuilt batch of %d packets; want the caller's %d", len(raw.got), len(batch))
+		}
+	}
+}

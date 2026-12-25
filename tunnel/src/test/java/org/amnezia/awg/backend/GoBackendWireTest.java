@@ -39,7 +39,7 @@ public class GoBackendWireTest {
         final RecordingNative jni = new RecordingNative();
         final Map<Key, GoBackendSession.PeerPlan> plans = new LinkedHashMap<>();
         plans.put(peerA, new GoBackendSession.PeerPlan(InetEndpoint.parse("vpn.example.com:51820"),
-                ip(10, 0, 0, 2), List.of(ip(192, 0, 2, 1), ip(192, 0, 2, 1), ip(192, 0, 2, 2))));
+                ip(10, 0, 0, 2), List.of(ip(192, 0, 2, 1), ip(192, 0, 2, 2))));
         plans.put(peerB, new GoBackendSession.PeerPlan(InetEndpoint.parse("192.0.2.9:51821"),
                 ip(10, 0, 0, 3), List.of(ip(192, 0, 2, 9))));
 
@@ -48,22 +48,6 @@ public class GoBackendWireTest {
         assertEquals("10.0.0.1\n"
                 + peerA.toHex() + "\t10.0.0.2\t1\t192.0.2.1:51820,192.0.2.2:51820\n"
                 + peerB.toHex() + "\t10.0.0.3\t0\t192.0.2.9:51821\n", jni.spec);
-    }
-
-    /** Candidates keep first-seen order and stop at the native cap of sixteen. */
-    @Test
-    public void endpointsAreDistinctOrderedAndCapped() throws Exception {
-        final List<Inet4Address> addresses = new ArrayList<>();
-        for (int i = 20; i > 0; --i)
-            addresses.add(ip(198, 51, 100, i));
-        addresses.add(0, ip(198, 51, 100, 1));
-
-        final List<String> endpoints = GoBackendWire.endpoints(InetEndpoint.parse("vpn.example.com:443"), addresses);
-
-        assertEquals(GoBackendSession.MAX_CANDIDATES, endpoints.size());
-        assertEquals("198.51.100.1:443", endpoints.get(0));
-        assertEquals("198.51.100.20:443", endpoints.get(1));
-        assertEquals("198.51.100.6:443", endpoints.get(15));
     }
 
     /** Request rows decode to typed requests; a malformed row is reported and skipped, not fatal. */
@@ -113,7 +97,6 @@ public class GoBackendWireTest {
         expected.forEach((code, result) -> {
             jni.result = code;
             assertEquals(result, wire.submit(7, new Request(peerA, 1), List.of()));
-            assertEquals(result, wire.reset(7));
         });
         jni.result = 3;
         assertThrows(IllegalStateException.class, () -> wire.submit(7, new Request(peerA, 1), List.of()));
@@ -137,7 +120,7 @@ public class GoBackendWireTest {
         @Override @Nullable public String getConfig(final int handle) { throw new AssertionError("not a wire call"); }
         @Override public int startRotation(final int handle, final String spec) { this.spec = spec; return result; }
         @Override @Nullable public String pollRotationRequests(final int handle) { return rows; }
-        @Override public int resetRotation(final int handle) { return result; }
+        @Override public void resetRotation(final int handle) { throw new AssertionError("not a wire call"); }
 
         @Override
         public int submitResolution(final int handle, final String key, final long token, final String endpoints) {

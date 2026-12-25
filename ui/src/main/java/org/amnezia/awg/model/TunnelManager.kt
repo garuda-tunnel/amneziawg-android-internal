@@ -90,31 +90,42 @@ class TunnelManager internal constructor(
     suspend fun delete(tunnel: ObservableTunnel): Unit = serializeOnMain {
         if (!lifecycle.containsLocked(tunnel))
             return@serializeOnMain
+        changeMembershipLocked(tunnel, keepMember = false) { backend, originalConfig ->
+            if (originalConfig != null)
+                lifecycle.transitionLocked(backend, tunnel, Tunnel.State.DOWN, originalConfig)
+            try {
+                withContext(Dispatchers.IO) { configStore.delete(tunnel.name) }
+            } catch (e: Exception) {
+                try {
+                    if (originalConfig != null)
+                        lifecycle.transitionLocked(backend, tunnel, Tunnel.State.UP, originalConfig)
+                } catch (rollback: Exception) {
+                    e.addSuppressed(rollback)
+                }
+                throw e
+            }
+        }
+    }
+
+    /**
+     * Runs a rename or delete while [tunnel] is out of the membership. Reads the config an UP
+     * tunnel runs (null if it is not UP) and clears the last-used tunnel, restoring it whenever
+     * the membership is restored. [change] owns its rollback after a store failure.
+     */
+    private suspend fun <R> changeMembershipLocked(
+        tunnel: ObservableTunnel, keepMember: Boolean, change: suspend (Backend, Config?) -> R,
+    ): R {
         val backend = backendProvider()
-        val originalState = withContext(Dispatchers.IO) { backend.getState(tunnel) }
-        val originalConfig = if (originalState == Tunnel.State.UP) selectConfigLocked(backend, tunnel) else null
+        val originalConfig = if (operations.readStateLocked(backend, tunnel) == Tunnel.State.UP)
+            selectConfigLocked(backend, tunnel) else null
         val wasLastUsed = tunnel == lastUsedTunnel
-        withContext(NonCancellable) {
+        return withContext(NonCancellable) {
             if (wasLastUsed)
                 setLastUsedTunnelLocked(null)
-            lifecycle.changeMembershipLocked(tunnel, keepMember = false, onRestoreMembership = {
+            lifecycle.changeMembershipLocked(tunnel, keepMember, onRestoreMembership = {
                 if (wasLastUsed)
                     setLastUsedTunnelLocked(tunnel)
-            }) {
-                if (originalConfig != null)
-                    lifecycle.transitionLocked(backend, tunnel, Tunnel.State.DOWN, originalConfig)
-                try {
-                    withContext(Dispatchers.IO) { configStore.delete(tunnel.name) }
-                } catch (e: Exception) {
-                    try {
-                        if (originalConfig != null)
-                            lifecycle.transitionLocked(backend, tunnel, Tunnel.State.UP, originalConfig)
-                    } catch (rollback: Exception) {
-                        e.addSuppressed(rollback)
-                    }
-                    throw e
-                }
-            }
+            }) { change(backend, originalConfig) }
         }
     }
 
@@ -248,29 +259,18 @@ class TunnelManager internal constructor(
         if (tunnelMap.containsKey(name)) {
             throw IllegalArgumentException(context.getString(R.string.tunnel_error_already_exists, name))
         }
-        val backend = backendProvider()
-        val originalState = withContext(Dispatchers.IO) { backend.getState(tunnel) }
-        val originalConfig = if (originalState == Tunnel.State.UP) selectConfigLocked(backend, tunnel) else null
-        val wasLastUsed = tunnel == lastUsedTunnel
-        withContext(NonCancellable) {
-            if (wasLastUsed)
-                setLastUsedTunnelLocked(null)
-            lifecycle.changeMembershipLocked(tunnel, keepMember = true, onRestoreMembership = {
-                if (wasLastUsed)
-                    setLastUsedTunnelLocked(tunnel)
-            }) {
-                try {
-                    if (originalConfig != null)
-                        lifecycle.transitionLocked(backend, tunnel, Tunnel.State.DOWN, originalConfig)
-                    withContext(Dispatchers.IO) { configStore.rename(tunnel.name, name) }
-                    tunnel.onNameChanged(name)
-                    if (originalConfig != null)
-                        lifecycle.transitionLocked(backend, tunnel, Tunnel.State.UP, originalConfig)
-                    name
-                } catch (e: Exception) {
-                    lifecycle.refreshAfterFailureLocked(backend, tunnel, e)
-                    throw e
-                }
+        changeMembershipLocked(tunnel, keepMember = true) { backend, originalConfig ->
+            try {
+                if (originalConfig != null)
+                    lifecycle.transitionLocked(backend, tunnel, Tunnel.State.DOWN, originalConfig)
+                withContext(Dispatchers.IO) { configStore.rename(tunnel.name, name) }
+                tunnel.onNameChanged(name)
+                if (originalConfig != null)
+                    lifecycle.transitionLocked(backend, tunnel, Tunnel.State.UP, originalConfig)
+                name
+            } catch (e: Exception) {
+                lifecycle.refreshAfterFailureLocked(backend, tunnel, e)
+                throw e
             }
         }
     }
@@ -377,10 +377,16 @@ class TunnelManager internal constructor(
         tunnel.onStateChanged(operations.readStateLocked(backendProvider(), tunnel))
     }
 
+    /**
+     * Returns the tunnel's cached statistics while fresh, or reads them from the backend once.
+     * Statistics whose session is no longer current are rejected and never cached.
+     */
     suspend fun getTunnelStatistics(tunnel: ObservableTunnel): Statistics = withContext(mainDispatcher) {
-        val statistics = withContext(Dispatchers.IO) { backendProvider().getStatistics(tunnel) }
-        check(statistics.isCurrent) { "Statistics source session is no longer current" }
-        tunnel.onStatisticsChanged(statistics)!!
+        tunnel.statistics?.takeUnless { it.isStale } ?: run {
+            val statistics = withContext(Dispatchers.IO) { backendProvider().getStatistics(tunnel) }
+            check(statistics.isCurrent) { "Statistics source session is no longer current" }
+            tunnel.onStatisticsChanged(statistics)!!
+        }
     }
 
     companion object {

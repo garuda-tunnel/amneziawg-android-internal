@@ -114,31 +114,14 @@ class ObservableTunnel internal constructor(
     }
 
 
+    /** The cached statistics while their session is current. A passive read: it never fetches. */
     @get:Bindable
     var statistics: Statistics? = null
-        get() {
-            val current = field?.takeIf { it.isCurrent }
-            if (state == Tunnel.State.UP && current?.isStale != false)
-            // Opportunistically fetch this if we don't have a cached one, and rely on data bindings to update it eventually
-                applicationScope.launch {
-                    try {
-                        manager.getTunnelStatistics(this@ObservableTunnel)
-                    } catch (e: Throwable) {
-                        Log.e(TAG, Log.getStackTraceString(e))
-                    }
-                }
-            return current
-        }
+        get() = field?.takeIf { it.isCurrent }
         private set
 
-    suspend fun getStatisticsAsync(): Statistics = withContext(Dispatchers.Main.immediate) {
-        statistics.let {
-            if (it == null || it.isStale)
-                manager.getTunnelStatistics(this@ObservableTunnel)
-            else
-                it
-        }
-    }
+    /** Returns fresh statistics of the current session; the manager owns the single fetch. */
+    suspend fun getStatisticsAsync(): Statistics = manager.getTunnelStatistics(this)
 
     fun onStatisticsChanged(statistics: Statistics?): Statistics? {
         this.statistics = statistics

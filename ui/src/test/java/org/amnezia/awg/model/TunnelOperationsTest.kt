@@ -132,60 +132,6 @@ class TunnelOperationsTest {
         assertEquals(listOf(main), backend.stateReadThreads)
     }
 
-    /** A DOWN delivered during the first save needs a later gated write before the next restore. */
-    @Test
-    fun revocationDuringSuspendedPersistenceCorrectsSavedRunningNames() = runBlocking {
-        val tunnel = FakeTunnel()
-        val backend = InMemoryBackend()
-        val writes = mutableListOf<Set<String>>()
-        val saving = CompletableDeferred<Unit>()
-        val release = CompletableDeferred<Unit>()
-        val lifecycle = lifecycleFor(operations, mutableListOf(tunnel), { names ->
-            if (!saving.isCompleted) {
-                saving.complete(Unit)
-                release.await()
-            }
-            writes.add(names)
-        })
-        val up = launch { operations.serialize { lifecycle.setStateLocked(backend, tunnel, UP, { originalConfig }) } }
-        withTimeout(WAIT_MILLIS) { saving.await() }
-        backend.closeService()
-        val down = launch(start = CoroutineStart.UNDISPATCHED) { lifecycle.backendStateChanged(tunnel, DOWN) }
-        assertEquals(DOWN, tunnel.state)
-        release.complete(Unit)
-        withTimeout(WAIT_MILLIS) { up.join(); down.join() }
-
-        assertEquals(listOf(setOf(tunnel.name), emptySet()), writes)
-    }
-
-    /** The same UP object must be restored from its new name, never the retired name. */
-    @Test
-    fun renamingUpTunnelPersistsNewRunningName() = runBlocking {
-        val tunnel = FakeTunnel()
-        tunnel.onStateChange(UP)
-        var saved = setOf(tunnel.name)
-        val lifecycle = lifecycleFor(operations, mutableListOf(tunnel), { saved = it })
-
-        operations.serialize {
-            lifecycle.changeMembershipLocked(tunnel, keepMember = true) { tunnel.rename("renamed") }
-        }
-
-        assertEquals(setOf("renamed"), saved)
-    }
-
-    /** Deletion must remove a running name even when the next restore has not happened yet. */
-    @Test
-    fun deletingUpTunnelRemovesItsPersistedName() = runBlocking {
-        val tunnel = FakeTunnel()
-        tunnel.onStateChange(UP)
-        var saved = setOf(tunnel.name)
-        val lifecycle = lifecycleFor(operations, mutableListOf(tunnel), { saved = it })
-
-        operations.serialize { lifecycle.changeMembershipLocked(tunnel, keepMember = false) {} }
-
-        assertTrue(saved.isEmpty())
-    }
-
     /** A queued object request cannot start a deleted tunnel or target a name-reusing replacement. */
     @Test
     fun queuedToggleDoesNotStartDeletedTunnelEvenIfNameIsReused() = runBlocking {
@@ -469,12 +415,10 @@ class TunnelOperationsTest {
     }
 
     private class FakeTunnel : Tunnel {
-        private var label = "test-tunnel"
         var state = DOWN
             private set
         val published = mutableListOf<State>()
-        override fun getName(): String = label
-        fun rename(name: String) { label = name }
+        override fun getName(): String = "test-tunnel"
         override fun onStateChange(newState: State) {
             state = newState
             published.add(newState)

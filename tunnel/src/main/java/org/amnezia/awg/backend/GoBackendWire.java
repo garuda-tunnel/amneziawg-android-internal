@@ -46,18 +46,14 @@ final class GoBackendWire {
     }
 
     /**
-     * Returns the distinct numeric {@code address:port} endpoints for {@code addresses}, in order
-     * and capped at {@link GoBackendSession#MAX_CANDIDATES}.
+     * Formats {@code addresses} as numeric {@code address:port} endpoints in the same order. The
+     * addresses come from {@link InetEndpoint#resolveAllIpv4} with the native cap, so they are
+     * already distinct and within {@link GoBackendSession#MAX_CANDIDATES}.
      */
     static List<String> endpoints(final InetEndpoint endpoint, final List<Inet4Address> addresses) {
-        final List<String> endpoints = new ArrayList<>();
-        for (final Inet4Address address : addresses) {
-            final String numeric = address.getHostAddress() + ':' + endpoint.getPort();
-            if (!endpoints.contains(numeric))
-                endpoints.add(numeric);
-            if (endpoints.size() == GoBackendSession.MAX_CANDIDATES)
-                break;
-        }
+        final List<String> endpoints = new ArrayList<>(addresses.size());
+        for (final Inet4Address address : addresses)
+            endpoints.add(address.getHostAddress() + ':' + endpoint.getPort());
         return Collections.unmodifiableList(endpoints);
     }
 
@@ -99,11 +95,6 @@ final class GoBackendWire {
     /** Answers a request; an empty {@code endpoints} list keeps the native candidates. */
     Result submit(final int handle, final Request request, final List<String> endpoints) {
         return result(jni.submitResolution(handle, request.key().toHex(), request.token(), String.join(",", endpoints)));
-    }
-
-    /** Retires pending tokens and restarts probing of the applied endpoints. */
-    Result reset(final int handle) {
-        return result(jni.resetRotation(handle));
     }
 
     private static Result result(final int code) {

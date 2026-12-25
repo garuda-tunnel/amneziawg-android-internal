@@ -61,8 +61,8 @@ func (p *rotationPeer) run() {
 	start := startAtFirst
 	p.failureReason = "probe failure"
 	for !p.session.stopped() {
-		candidates, roundStart := p.nextScan(start)
-		start = p.round(candidates, roundStart)
+		candidates, next := p.nextScan(start)
+		start = p.round(candidates, next)
 	}
 }
 

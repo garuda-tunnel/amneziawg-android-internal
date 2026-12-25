@@ -437,6 +437,46 @@ func TestStdNetBindSocketFieldsTrackOpenFamilies(t *testing.T) {
 	}
 }
 
+// With one family open and the other nil, protection must report the open
+// family's descriptor in its own slot and -1 in the other. A dual-stack host
+// opens both families, so the test closes one to reach the mixed state.
+func TestStdNetBindMixedFamiliesReportOnlyOpenSocket(t *testing.T) {
+	fields, err := stdNetBindLayout()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for closed := range fields {
+		open := 1 - closed
+		t.Run([]string{"ipv4 closed", "ipv6 closed"}[closed], func(t *testing.T) {
+			std := conn.NewStdNetBind()
+			bind := &protectableBind{Bind: std}
+			if _, _, err := bind.Open(0); err != nil {
+				t.Fatal(err)
+			}
+			defer bind.Close()
+			sockets := reflect.ValueOf(std).Elem()
+			field := func(family int) reflect.Value {
+				value := sockets.FieldByIndex(fields[family])
+				return reflect.NewAt(value.Type(), unsafe.Pointer(value.UnsafeAddr())).Elem()
+			}
+			if field(closed).IsNil() || field(open).IsNil() {
+				t.Skip("host cannot open both families")
+			}
+			if err := field(closed).Interface().(*net.UDPConn).Close(); err != nil {
+				t.Fatal(err)
+			}
+			field(closed).SetZero()
+			want := socketFD(t, field(open).Interface().(*net.UDPConn))
+			var protected [2]int
+			bind.withSocketFDs(func(v4, v6 int) { protected = [2]int{v4, v6} })
+			if protected[open] != want || protected[closed] != -1 {
+				t.Errorf("protection reported %v; want descriptor %d for family %d and -1 for family %d",
+					protected, want, open, closed)
+			}
+		})
+	}
+}
+
 func socketFD(t *testing.T, socket *net.UDPConn) int {
 	t.Helper()
 	raw, err := socket.SyscallConn()

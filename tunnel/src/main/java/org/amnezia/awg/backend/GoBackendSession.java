@@ -60,8 +60,8 @@ final class GoBackendSession {
         @Nullable String pollRotationRequests(int handle);
         /** Answers one request token with a comma-separated endpoint list. */
         int submitResolution(int handle, String publicKeyHex, long token, String endpoints);
-        /** Retires pending tokens and restarts probing of the applied endpoints. */
-        int resetRotation(int handle);
+        /** Retires pending tokens and restarts probing of the applied endpoints, if rotation is live. */
+        void resetRotation(int handle);
         /** Reads a UAPI snapshot, or null when the handle cannot provide one. */
         @Nullable String getConfig(int handle);
     }
@@ -282,12 +282,6 @@ final class GoBackendSession {
             }
         }
 
-        /** Retires only this generation; repeating cleanup is a no-op. */
-        void close(final GoBackendSession session) {
-            if (retire(session))
-                session.finishClose();
-        }
-
         private boolean retire(final GoBackendSession session) {
             synchronized (lock) {
                 if (active != session)
@@ -431,14 +425,16 @@ final class GoBackendSession {
         }
     }
 
-    /** Consumes the hint if this is a rotating current session when the call starts. */
-    boolean resetRotation() {
+    /**
+     * Passes a network-change hint to native rotation if this is a rotating current session when
+     * the call starts. A session that retires during the call has nothing left to reset.
+     */
+    void resetRotation() {
         synchronized (owner.lock) {
             if (owner.active != this || !published || peers.isEmpty())
-                return false;
+                return;
         }
-        owner.wire.reset(handle);
-        return true;
+        owner.nativeCalls.resetRotation(handle);
     }
 
     private void finishClose() {

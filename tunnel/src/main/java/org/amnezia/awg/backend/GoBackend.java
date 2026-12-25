@@ -166,12 +166,13 @@ public final class GoBackend implements Backend.LiveConfig {
     }
 
     /**
-     * Gives the exact current rotating session a network-change hint. A true result consumes the
-     * hint even if the handle disappears while it is being delivered; do not restart on that race.
+     * Gives this tunnel's current rotating session a network-change hint instead of a restart. A
+     * tunnel without such a session ignores it.
      */
-    public boolean resetEndpointRotation(final Tunnel tunnel) {
+    public void resetEndpointRotation(final Tunnel tunnel) {
         final GoBackendSession session = currentSession(tunnel);
-        return session != null && session.resetRotation();
+        if (session != null)
+            session.resetRotation();
     }
 
     @Nullable
@@ -467,7 +468,7 @@ public final class GoBackend implements Backend.LiveConfig {
         @Override public int submitResolution(final int handle, final String key, final long token, final String endpoints) {
             return awgSubmitRotationResolution(handle, key, token, endpoints);
         }
-        @Override public int resetRotation(final int handle) { return awgResetRotation(handle); }
+        @Override public void resetRotation(final int handle) { awgResetRotation(handle); }
         @Override @Nullable public String getConfig(final int handle) { return awgGetConfig(handle); }
     }
 

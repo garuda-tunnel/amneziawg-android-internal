@@ -85,9 +85,9 @@ JNIEXPORT jint JNICALL Java_org_amnezia_awg_GoBackend_awgSubmitRotationResolutio
 	return ret;
 }
 
-JNIEXPORT jint JNICALL Java_org_amnezia_awg_GoBackend_awgResetRotation(JNIEnv *env, jclass c, jint handle)
+JNIEXPORT void JNICALL Java_org_amnezia_awg_GoBackend_awgResetRotation(JNIEnv *env, jclass c, jint handle)
 {
-	return awgResetRotation(handle);
+	awgResetRotation(handle);
 }
 
 void protectVpnSockets(JNIEnv *env, jobject service, jmethodID method, jint v4, jint v6)

@@ -253,27 +253,46 @@ func (p *ProbeTUN) readProbe(buf []byte) (int, bool, error) {
 }
 
 // Write removes current emitted probe replies and forwards other packets in order.
+// A batch without such a reply reaches the device as the caller's slice.
 // It is safe to call concurrently with Probe, cancellation, and shutdown.
 func (p *ProbeTUN) Write(bufs [][]byte, offset int) (int, error) {
-	forwarded := make([][]byte, 0, len(bufs))
-	for _, buf := range bufs {
-		source, dest, id, serial, ok := parseEchoReply(buf[offset:])
-		p.mu.Lock()
-		ticket := p.tickets[source]
-		matched := ok && id == p.id && ticket != nil && ticket.sent && ticket.source == dest && ticket.serial == serial
-		if matched {
-			delete(p.tickets, source)
-			ticket.replies <- ProbeReply{At: p.now()}
-		}
-		p.mu.Unlock()
-		if !matched {
-			forwarded = append(forwarded, buf)
+	var kept [][]byte // nil until a reply is consumed
+	for i, buf := range bufs {
+		switch {
+		case p.consumeReply(buf[offset:]):
+			if kept == nil {
+				kept = append(make([][]byte, 0, len(bufs)), bufs[:i]...)
+			}
+		case kept != nil:
+			kept = append(kept, buf)
 		}
 	}
-	if len(forwarded) == 0 {
+	if kept == nil {
+		kept = bufs
+	}
+	if len(kept) == 0 {
 		return 0, nil
 	}
-	return p.Device.Write(forwarded, offset)
+	return p.Device.Write(kept, offset)
+}
+
+// consumeReply delivers packet if it answers an emitted probe that is still
+// outstanding. Only a parsed echo reply with this session's identifier takes
+// the probe lock.
+func (p *ProbeTUN) consumeReply(packet []byte) bool {
+	source, dest, id, serial, ok := parseEchoReply(packet)
+	if !ok || id != p.id {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	ticket := p.tickets[source]
+	if ticket == nil || !ticket.sent || ticket.source != dest || ticket.serial != serial {
+		return false
+	}
+	delete(p.tickets, source)
+	ticket.replies <- ProbeReply{At: p.now()}
+	return true
 }
 
 // StopPump quiesces the reader, closes the underlying TUN once and joins the pump.

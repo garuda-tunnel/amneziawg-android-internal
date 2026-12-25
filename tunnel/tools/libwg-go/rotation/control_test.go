@@ -146,9 +146,7 @@ func TestControlPollClaimsAndSubmitAcknowledgesOnlyLiveToken(t *testing.T) {
 		if accepted, err := replacement.Submit(controlKey, id, ""); accepted || err != nil {
 			t.Fatalf("old control token = (%t, %v), want (false, nil)", accepted, err)
 		}
-		if !replacement.Reset() {
-			t.Fatal("live reset failed")
-		}
+		replacement.Reset()
 		if accepted, err := replacement.Submit(controlKey, newID, ""); accepted || err != nil {
 			t.Fatalf("pre-reset token = (%t, %v), want (false, nil)", accepted, err)
 		}
@@ -198,9 +196,7 @@ func TestControlStopQuiescesBeforeClosingPump(t *testing.T) {
 		if rows, live := c.Poll(); rows != "" || live {
 			t.Errorf("poll during stop = (%q, %t), want empty and inactive", rows, live)
 		}
-		if c.Reset() {
-			t.Error("reset accepted during stop")
-		}
+		c.Reset() // must neither block nor reach the stopping session
 		select {
 		case err := <-results:
 			t.Fatalf("Stop returned before peer cancellation: %v", err)

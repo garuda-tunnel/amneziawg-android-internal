@@ -16,10 +16,13 @@ import org.amnezia.awg.backend.Tunnel
 import org.amnezia.awg.backend.Tunnel.State
 import org.amnezia.awg.backend.Tunnel.State.DOWN
 import org.amnezia.awg.backend.Tunnel.State.UP
+import org.amnezia.awg.backend.testStatistics
 import org.amnezia.awg.config.Config
 import org.amnezia.awg.configStore.ConfigStore
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotSame
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -185,6 +188,65 @@ class TunnelManagerTest {
         assertSame(replacementConfig, fixture.store.load("vpn"))
     }
 
+    /** A detail refresh reads the backend once; a passive property read never starts a fetch. */
+    @Test
+    fun statisticsRefreshFetchesOnceAndPassiveReadsNever() = runBlocking {
+        val fixture = Fixture(this)
+        val tunnel = fixture.manager.create("vpn", config)
+        fixture.manager.setTunnelState(tunnel, UP)
+
+        assertNull(tunnel.statistics)
+        assertEquals(0, fixture.backend.statisticsReads)
+        val first = tunnel.getStatisticsAsync()
+        assertEquals(1, fixture.backend.statisticsReads)
+        assertSame(first, tunnel.statistics)
+        assertSame(first, tunnel.getStatisticsAsync())
+        assertEquals(1, fixture.backend.statisticsReads)
+
+        fixture.backend.elapsedMillis += STALE_AFTER_MILLIS
+        assertNotSame(first, tunnel.getStatisticsAsync())
+        assertEquals(2, fixture.backend.statisticsReads)
+    }
+
+    /** Statistics from a retired session are rejected and never painted, cached or not. */
+    @Test
+    fun retiredSessionStatisticsNeverReachTheView() = runBlocking {
+        val fixture = Fixture(this)
+        val tunnel = fixture.manager.create("vpn", config)
+        fixture.manager.setTunnelState(tunnel, UP)
+        fixture.backend.statisticsCurrent = false
+
+        assertTrue(runCatching { tunnel.getStatisticsAsync() }.exceptionOrNull() is IllegalStateException)
+        assertNull(tunnel.statistics)
+
+        fixture.backend.statisticsCurrent = true
+        tunnel.getStatisticsAsync()
+        fixture.backend.statisticsCurrent = false
+        assertNull(tunnel.statistics)
+    }
+
+    /** Rename keeps the last-used identity under the new name, a failed delete restores it, and delete clears it. */
+    @Test
+    fun renameAndDeleteAgreeOnLastUsedTunnel() = runBlocking {
+        val fixture = Fixture(this)
+        val tunnel = fixture.manager.create("vpn", config)
+        fixture.manager.setTunnelState(tunnel, UP)
+
+        fixture.manager.setTunnelName(tunnel, "renamed")
+        assertSame(tunnel, fixture.manager.lastUsedTunnel)
+        assertEquals(listOf("vpn", null, "renamed"), fixture.lastUsedWrites)
+
+        fixture.store.failDelete = true
+        assertTrue(runCatching { fixture.manager.delete(tunnel) }.exceptionOrNull() is ConfigWriteFailed)
+        assertSame(tunnel, fixture.manager.lastUsedTunnel)
+        assertEquals(UP, tunnel.state)
+
+        fixture.store.failDelete = false
+        fixture.manager.delete(tunnel)
+        assertNull(fixture.manager.lastUsedTunnel)
+        assertEquals(listOf("vpn", null, "renamed", null, "renamed", null), fixture.lastUsedWrites)
+    }
+
     /** A deleted object cannot remove the file of a different profile with the same name. */
     @Test
     fun deletedObjectCannotDeleteANameReusingProfile() = runBlocking {
@@ -250,7 +312,14 @@ class TunnelManagerTest {
         }
         override fun getRunningTunnelNames(): Set<String> = error("Unexpected running-name read")
         override fun getLastHandshake(tunnel: Tunnel): Long = error("Unexpected handshake read")
-        override fun getStatistics(tunnel: Tunnel): Statistics = error("Unexpected statistics read")
+        var elapsedMillis = 0L
+        var statisticsCurrent = true
+        var statisticsReads = 0
+            private set
+        override fun getStatistics(tunnel: Tunnel): Statistics {
+            statisticsReads++
+            return testStatistics({ elapsedMillis }, { statisticsCurrent })
+        }
         override fun getVersion(): String = error("Unexpected version read")
         override fun setStatusCallback(callback: StatusCallback?): Unit = error("Unexpected status registration")
     }
@@ -260,11 +329,16 @@ class TunnelManagerTest {
         var saves = false
             private set
         var failSave = false
+        var failDelete = false
         override fun create(name: String, config: Config): Config {
             check(files.putIfAbsent(name, config) == null)
             return config
         }
-        override fun delete(name: String) { checkNotNull(files.remove(name)) }
+        override fun delete(name: String) {
+            if (failDelete)
+                throw ConfigWriteFailed()
+            checkNotNull(files.remove(name))
+        }
         override fun enumerate(): Set<String> = files.keys.toSet()
         override fun load(name: String): Config = files.getValue(name)
         override fun rename(name: String, replacement: String) { create(replacement, files.getValue(name)); delete(name) }
@@ -281,5 +355,7 @@ class TunnelManagerTest {
 
     private companion object {
         const val WAIT_MILLIS = 10_000L
+        // Statistics.isStale: a snapshot older than 900 ms needs a new read.
+        const val STALE_AFTER_MILLIS = 901L
     }
 }

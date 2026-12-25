@@ -11,6 +11,7 @@ import android.view.MenuInflater
 import android.view.MenuItem
 import android.view.View
 import android.view.ViewGroup
+import android.widget.TextView
 import androidx.core.view.MenuProvider
 import androidx.databinding.DataBindingUtil
 import androidx.lifecycle.Lifecycle
@@ -124,50 +125,29 @@ class TunnelDetailFragment : BaseFragment(), MenuProvider {
                 ?: continue
             val item = peer.item ?: continue
             val peerStats = statistics?.peer(item.publicKey)
-            if (peerStats == null || (peerStats.rxBytes == 0L && peerStats.txBytes == 0L)) {
-                peer.transferLabel.visibility = View.GONE
-                peer.transferText.visibility = View.GONE
-            } else {
-                peer.transferText.text = getString(
-                    R.string.transfer_rx_tx,
-                    QuantityFormatter.formatBytes(peerStats.rxBytes),
-                    QuantityFormatter.formatBytes(peerStats.txBytes)
-                )
-                peer.transferLabel.visibility = View.VISIBLE
-                peer.transferText.visibility = View.VISIBLE
-            }
-            if (peerStats == null || peerStats.latestHandshakeEpochMillis == 0L) {
-                peer.latestHandshakeLabel.visibility = View.GONE
-                peer.latestHandshakeText.visibility = View.GONE
-            } else {
-                peer.latestHandshakeText.text = QuantityFormatter.formatEpochAgo(peerStats.latestHandshakeEpochMillis)
-                peer.latestHandshakeLabel.visibility = View.VISIBLE
-                peer.latestHandshakeText.visibility = View.VISIBLE
-            }
-            // Active endpoint for every peer while UP; candidates only for a peer opted into rotation.
-            val rotating = item.endpointRotationProbe.isPresent
-            val endpointText = peer.activeEndpointText
-            val candidatesText = peer.endpointCandidatesText
-            if (peerStats == null) {
-                peer.activeEndpointLabel.visibility = View.GONE
-                endpointText.visibility = View.GONE
-                peer.endpointCandidatesLabel.visibility = View.GONE
-                candidatesText.visibility = View.GONE
-            } else {
-                endpointText.text = peerStats.appliedEndpoint ?: getString(R.string.not_available)
-                peer.activeEndpointLabel.visibility = View.VISIBLE
-                endpointText.visibility = View.VISIBLE
-                val candidates = peerStats.endpointCandidates
-                if (rotating && candidates.isNotEmpty()) {
-                    // The session's latest list, in the order it was handed to the engine.
-                    candidatesText.text = candidates.joinToString(", ")
-                    peer.endpointCandidatesLabel.visibility = View.VISIBLE
-                    candidatesText.visibility = View.VISIBLE
-                } else {
-                    peer.endpointCandidatesLabel.visibility = View.GONE
-                    candidatesText.visibility = View.GONE
-                }
-            }
+            showRow(peer.transferLabel, peer.transferText,
+                peerStats?.takeIf { it.rxBytes != 0L || it.txBytes != 0L }?.let {
+                    getString(R.string.transfer_rx_tx,
+                        QuantityFormatter.formatBytes(it.rxBytes), QuantityFormatter.formatBytes(it.txBytes))
+                })
+            showRow(peer.latestHandshakeLabel, peer.latestHandshakeText,
+                peerStats?.latestHandshakeEpochMillis?.takeIf { it != 0L }?.let(QuantityFormatter::formatEpochAgo))
+            // Active endpoint for every peer while UP, with a placeholder until one is applied.
+            showRow(peer.activeEndpointLabel, peer.activeEndpointText,
+                peerStats?.let { it.appliedEndpoint ?: getString(R.string.not_available) })
+            // Candidates only for a peer opted into rotation: the session's latest list, in engine order.
+            showRow(peer.endpointCandidatesLabel, peer.endpointCandidatesText,
+                peerStats?.endpointCandidates
+                    ?.takeIf { item.endpointRotationProbe.isPresent && it.isNotEmpty() }?.joinToString(", "))
         }
+    }
+
+    /** One visibility decision per row: a null [text] hides the label together with its value. */
+    private fun showRow(label: TextView, value: TextView, text: CharSequence?) {
+        if (text != null)
+            value.text = text
+        val visibility = if (text == null) View.GONE else View.VISIBLE
+        label.visibility = visibility
+        value.visibility = visibility
     }
 }

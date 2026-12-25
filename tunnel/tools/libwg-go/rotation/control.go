@@ -128,15 +128,13 @@ func (c *Control) Submit(publicKeyHex string, id int64, endpoints string) (bool,
 }
 
 // Reset retires pending requests and restarts probing of the applied
-// endpoints. It returns false if there is no live session.
-func (c *Control) Reset() bool {
+// endpoints. It does nothing if there is no live session.
+func (c *Control) Reset() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.session == nil {
-		return false
+	if c.session != nil {
+		c.session.Reset()
 	}
-	c.session.Reset()
-	return true
 }
 
 // Stop closes the control to callers, then joins the peers and stops the pump.

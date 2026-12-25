@@ -301,16 +301,15 @@ func awgSubmitRotationResolution(tunnelHandle int32, publicKeyHex string, id int
 }
 
 // awgResetRotation resets live probes and invalidates outstanding requests.
+// A handle without live rotation ignores it.
 //
 //export awgResetRotation
-func awgResetRotation(tunnelHandle int32) int32 {
+func awgResetRotation(tunnelHandle int32) {
 	tunnelHandlesMutex.RLock()
 	defer tunnelHandlesMutex.RUnlock()
-	control := tunnelHandles[tunnelHandle].control
-	if control == nil || !control.Reset() {
-		return -1
+	if control := tunnelHandles[tunnelHandle].control; control != nil {
+		control.Reset()
 	}
-	return 0
 }
 
 // awgProtectSockets keeps the bind open across the synchronous Java callback.

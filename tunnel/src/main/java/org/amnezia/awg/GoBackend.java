@@ -46,11 +46,10 @@ public class GoBackend {
     public static native int awgSubmitRotationResolution(int handle, String publicKeyHex, long id, String endpoints);
 
     /**
-     * Retires unresolved tokens and restarts probes of the applied endpoints.
-     *
-     * @return 0 on success, -1 if rotation is not live
+     * Retires unresolved tokens and restarts probes of the applied endpoints. Does nothing if
+     * rotation is not live.
      */
-    public static native int awgResetRotation(int handle);
+    public static native void awgResetRotation(int handle);
 
     public static native String awgVersion();
 }

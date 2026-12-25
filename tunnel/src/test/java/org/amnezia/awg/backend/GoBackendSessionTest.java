@@ -17,11 +17,13 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.PriorityQueue;
 import java.util.Queue;
+import java.util.Set;
 import java.util.concurrent.AbstractExecutorService;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
@@ -65,7 +67,7 @@ public class GoBackendSessionTest {
 
         final TestTunnel newTunnel = new TestTunnel();
         f.publish(new Object(), newTunnel, NEW_HANDLE);
-        f.owner.close(oldSession);
+        f.owner.closeAndRequestServiceStop(oldSession);
         f.scheduler.advance(0);
         f.deliver();
 
@@ -85,7 +87,7 @@ public class GoBackendSessionTest {
         assertThrows(IllegalStateException.class, () -> f.generation(service).register(f.owner, tunnel, f.config));
         assertFalse(f.owner.attachHandle(destroyedSession, OLD_HANDLE));
         assertFalse(f.owner.publish(destroyedSession));
-        f.owner.close(destroyedSession);
+        f.owner.closeAndRequestServiceStop(destroyedSession);
         f.deliver();
         assertEquals(List.of(OLD_HANDLE), f.nativeCalls.handlesClosed);
         assertNull(f.owner.current());
@@ -135,7 +137,7 @@ public class GoBackendSessionTest {
         assertEquals(Tunnel.State.DOWN, backend.getState(tunnel));
     }
 
-    /** Explicit UP prepares and starts a fresh service once the observed live service has retired. */
+    /** Explicit UP after the live session's service was destroyed prepares and starts a fresh service. */
     @Test
     public void explicitUpStartsFreshAfterLosingLiveSession() throws Exception {
         final Fixture f = new Fixture();
@@ -231,6 +233,43 @@ public class GoBackendSessionTest {
         assertEquals(List.of(OLD_HANDLE), f.nativeCalls.handlesClosed);
     }
 
+    /** A replacement retired after publishing reports DOWN, not a lost original, and closes both handles. */
+    @Test
+    public void replacementRetiredAfterPublishReportsDown() throws Exception {
+        final Fixture f = new Fixture();
+        final Object service = new Object();
+        final TestTunnel tunnel = new TestTunnel();
+        final GoBackendSession original = f.publish(service, tunnel, OLD_HANDLE);
+
+        final var state = f.owner.replaceCurrent(original, tunnel, f.editedConfig, pending -> {
+            assertTrue(f.owner.attachHandle(pending, NEW_HANDLE));
+            assertTrue(f.owner.publish(pending));
+            f.generation(service).destroy();
+        });
+
+        assertEquals(Tunnel.State.DOWN, state);
+        assertNull(f.owner.current());
+        assertEquals(List.of(OLD_HANDLE, NEW_HANDLE), f.nativeCalls.handlesClosed);
+    }
+
+    /** The active config belongs to the tunnel of the published session only, and ends with it. */
+    @Test
+    public void activeConfigIsTheLiveSessionsConfigForItsTunnelOnly() throws Exception {
+        final Fixture f = new Fixture();
+        final TestTunnel tunnel = new TestTunnel();
+        final GoBackend backend = f.backend(new ArrayList<>(), (service, config) -> {
+            throw new AssertionError("Reading the active config activated a tunnel");
+        });
+        final GoBackendSession pending = f.begin(new Object(), tunnel, OLD_HANDLE);
+        assertNull("a pending startup has no active config", backend.getActiveConfig(tunnel));
+        assertTrue(f.owner.publish(pending));
+
+        assertSame(f.config, backend.getActiveConfig(tunnel));
+        assertNull(backend.getActiveConfig(new TestTunnel()));
+        f.down(pending);
+        assertNull(backend.getActiveConfig(tunnel));
+    }
+
     /** Service destruction closes a published handle and delivers DOWN exactly once. */
     @Test
     public void destroyingPublishedServiceDeliversOneDownAndClosesOnce() throws Exception {
@@ -244,7 +283,7 @@ public class GoBackendSessionTest {
         f.generation(service).destroy();
         assertNull("destroying the published service must reset the future", f.services.pending().peek());
         f.generation(service).destroy();
-        f.owner.close(session);
+        f.down(session);
         f.deliver();
 
         assertNull(f.owner.current());
@@ -262,10 +301,10 @@ public class GoBackendSessionTest {
 
         assertThrows(IllegalStateException.class, () ->
                 failed.enableRotation(ip(10, 0, 0, 1), Map.of(f.peerA, f.planA)));
-        f.owner.close(failed);
+        f.owner.closeAndRequestServiceStop(failed);
         final TestTunnel replacement = new TestTunnel();
         final GoBackendSession live = f.publish(new Object(), replacement, NEW_HANDLE);
-        f.owner.close(failed);
+        f.owner.closeAndRequestServiceStop(failed);
         f.scheduler.advance(0);
         f.deliver();
 
@@ -280,7 +319,7 @@ public class GoBackendSessionTest {
     public void lateOnDestroyFromALeavesBRunning() throws Exception {
         final Fixture f = new Fixture();
         final Object serviceA = new Object();
-        f.owner.close(f.publish(serviceA, new TestTunnel(), OLD_HANDLE));
+        f.down(f.publish(serviceA, new TestTunnel(), OLD_HANDLE));
         final TestTunnel bTunnel = new TestTunnel();
         final Object serviceB = new Object();
         final GoBackendSession bSession = f.publish(serviceB, bTunnel, NEW_HANDLE);
@@ -302,7 +341,7 @@ public class GoBackendSessionTest {
         final TestTunnel aTunnel = new TestTunnel();
         final GoBackendSession aSession = f.publish(new Object(), aTunnel, OLD_HANDLE);
         f.scheduler.advance(0);
-        f.owner.close(aSession);
+        f.down(aSession);
         final TestTunnel bTunnel = new TestTunnel();
         final GoBackendSession bSession = f.publish(new Object(), bTunnel, NEW_HANDLE);
 
@@ -320,7 +359,7 @@ public class GoBackendSessionTest {
     public void sameTunnelReplacementDropsQueuedOldState() throws Exception {
         final Fixture f = new Fixture();
         final TestTunnel tunnel = new TestTunnel();
-        f.owner.close(f.publish(new Object(), tunnel, OLD_HANDLE));
+        f.down(f.publish(new Object(), tunnel, OLD_HANDLE));
         f.publish(new Object(), tunnel, NEW_HANDLE);
 
         f.scheduler.advance(0);
@@ -340,7 +379,7 @@ public class GoBackendSessionTest {
             f.deliver();
             assertTrue(tunnel.connected);
 
-            f.owner.close(a);
+            f.down(a);
             if (deliverOldDownFirst)
                 f.deliver();
             f.nativeCalls.readConfig = () -> "last_handshake_time_sec=0\n";
@@ -435,8 +474,7 @@ public class GoBackendSessionTest {
             f.nativeCalls.closed = false;
             f.deliver();
         } else {
-            f.owner.close(original);
-            f.owner.requestServiceStop(original);
+            f.down(original);
         }
 
         f.scheduler.advance(1999);
@@ -457,8 +495,7 @@ public class GoBackendSessionTest {
         final Fixture f = new Fixture();
         final Object service = new Object();
         final GoBackendSession session = f.publish(service, new TestTunnel(), OLD_HANDLE);
-        f.owner.close(session);
-        f.owner.requestServiceStop(session);
+        f.down(session);
 
         f.scheduler.advance(1999);
         f.deliver();
@@ -478,13 +515,12 @@ public class GoBackendSessionTest {
         final Object service = new Object();
         final TestTunnel tunnel = new TestTunnel();
         final GoBackendSession first = f.publish(service, tunnel, OLD_HANDLE);
-        f.owner.close(first);
-        f.owner.requestServiceStop(first);
+        f.down(first);
 
         f.scheduler.advance(500);
         final GoBackendSession replacement = f.publish(service, tunnel, NEW_HANDLE);
         f.scheduler.advance(1499);
-        f.owner.close(replacement);
+        f.down(replacement);
         f.scheduler.advance(1);
         f.deliver();
 
@@ -498,8 +534,7 @@ public class GoBackendSessionTest {
         final Object service = new Object();
         final TestTunnel tunnel = new TestTunnel();
         final GoBackendSession original = f.publish(service, tunnel, OLD_HANDLE);
-        f.owner.close(original);
-        f.owner.requestServiceStop(original);
+        f.down(original);
         f.scheduler.advance(500);
         final GoBackendSession failed = f.begin(service, tunnel, NEW_HANDLE);
 
@@ -522,13 +557,11 @@ public class GoBackendSessionTest {
         final Object service = new Object();
         final TestTunnel tunnel = new TestTunnel();
         final GoBackendSession first = f.publish(service, tunnel, OLD_HANDLE);
-        f.owner.close(first);
-        f.owner.requestServiceStop(first);
+        f.down(first);
         f.scheduler.advance(1000);
 
         final GoBackendSession second = f.publish(service, tunnel, NEW_HANDLE);
-        f.owner.close(second);
-        f.owner.requestServiceStop(second);
+        f.down(second);
         f.scheduler.advance(1000);
         f.deliver();
         assertTrue(f.stoppedServices.isEmpty());
@@ -586,7 +619,7 @@ public class GoBackendSessionTest {
                 f.nativeCalls.request(f.peerA, 3);
                 f.scheduler.advance(1000);
                 pendingWork.add(!f.work.isEmpty());
-                f.owner.close(old);
+                f.down(old);
                 f.rotating(NEW_HANDLE);
                 return List.of(ip(198, 51, 100, 1));
             }
@@ -620,7 +653,7 @@ public class GoBackendSessionTest {
         final GoBackendSession old = f.rotating(OLD_HANDLE);
         final List<Boolean> replacementQueuedWork = new ArrayList<>();
         f.resolver = (endpoint, cancelled) -> {
-            f.owner.close(old);
+            f.down(old);
             f.rotating(NEW_HANDLE);
             assertNull(f.owner.submitDns(f.peerA, () -> { throw new AssertionError("duplicate startup lookup"); }).job());
             f.nativeCalls.request(f.peerA, 1);
@@ -796,17 +829,23 @@ public class GoBackendSessionTest {
     public void onlyAcceptedNonemptyResultsReplaceImmutableCandidates() throws Exception {
         final Fixture f = new Fixture();
         final GoBackendSession session = f.rotating(OLD_HANDLE);
-        final List<Inet4Address> addresses = new ArrayList<>();
-        for (int i = 1; i <= 17; ++i)
-            addresses.add(ip(198, 51, 100, i));
-        f.resolver = (endpoint, cancelled) -> addresses;
+        final List<InetAddress> answer = new ArrayList<>(List.of(ip(198, 51, 100, 1)));
+        final Set<String> firstSixteen = new HashSet<>();
+        for (int i = 1; i <= 17; ++i) {
+            answer.add(ip(198, 51, 100, i));
+            if (i <= GoBackendSession.MAX_CANDIDATES)
+                firstSixteen.add("198.51.100." + i + ":51820");
+        }
+        // The production resolver path: the DNS answer has a duplicate and one address over the cap.
+        f.resolver = (endpoint, cancelled) -> GoBackendDns.resolve(endpoint,
+                List.of(host -> answer.toArray(new InetAddress[0])), f.scheduler.now() + GoBackendSession.DNS_TIMEOUT_MILLIS,
+                f.scheduler::now, f.scheduler, cancelled);
         f.resolve(f.peerA, 1);
-        addresses.clear();
 
         final Map<Key, List<String>> beforeRejectedToken = session.candidates();
         final List<String> acceptedCandidates = beforeRejectedToken.get(f.peerA);
-        assertEquals(16, acceptedCandidates.size());
-        assertEquals(NEW_A, acceptedCandidates.get(0));
+        assertEquals(GoBackendSession.MAX_CANDIDATES, acceptedCandidates.size());
+        assertEquals(firstSixteen, new HashSet<>(acceptedCandidates));
         assertThrows(UnsupportedOperationException.class, beforeRejectedToken::clear);
         assertThrows(UnsupportedOperationException.class, acceptedCandidates::clear);
         f.nativeCalls.result = 1;
@@ -849,23 +888,51 @@ public class GoBackendSessionTest {
         final GoBackendSession session = f.begin(new Object(), new TestTunnel(), OLD_HANDLE);
 
         session.enableRotation(ip(10, 0, 0, 1), Map.of(f.peerB, f.planB));
-        assertFalse(session.resetRotation());
+        session.resetRotation();
+        assertEquals(List.of(), f.nativeCalls.resets);
         assertTrue(f.owner.publish(session));
-        assertTrue(session.resetRotation());
+        session.resetRotation();
         assertEquals(List.of(OLD_HANDLE), f.nativeCalls.resets);
     }
 
-    /** A reset that loses the session is still consumed as a hint, not an invitation to restart it. */
+    /** A session that stops during a hint receives no later hint on its retired handle. */
     @Test
-    public void rotatingResetIsConsumedWhenSessionStopsInsideNativeCall() throws Exception {
+    public void resetAfterSessionStopsInsideNativeCallReachesNoHandle() throws Exception {
         final Fixture f = new Fixture();
         final GoBackendSession session = f.rotating(OLD_HANDLE);
-        f.nativeCalls.onReset = () -> f.owner.close(session);
-        f.nativeCalls.result = -1;
+        f.nativeCalls.onReset = () -> f.down(session);
 
-        assertTrue(session.resetRotation());
-        assertFalse(session.resetRotation());
+        session.resetRotation();
+        session.resetRotation();
         assertEquals(List.of(OLD_HANDLE), f.nativeCalls.resets);
+    }
+
+    /**
+     * The backend gives a network hint only to the asking tunnel's rotating handle and never
+     * restarts, prepares or closes anything for it.
+     */
+    @Test
+    public void networkHintReachesOnlyThisTunnelsRotatingHandleWithoutRestart() throws Exception {
+        final Fixture f = new Fixture();
+        final GoBackendSession rotating = f.rotating(OLD_HANDLE);
+        final List<String> calls = new ArrayList<>();
+        final GoBackend backend = f.backend(calls, (service, config) -> {
+            throw new AssertionError("A network hint activated a tunnel");
+        });
+
+        backend.resetEndpointRotation(new TestTunnel());
+        assertEquals(List.of(), f.nativeCalls.resets);
+        backend.resetEndpointRotation(rotating.tunnel());
+
+        assertEquals(List.of(OLD_HANDLE), f.nativeCalls.resets);
+        assertEquals(List.of(), calls);
+        assertSame(rotating, f.owner.current());
+        assertEquals(List.of(), f.nativeCalls.handlesClosed);
+        f.down(rotating);
+        final TestTunnel ordinary = new TestTunnel();
+        f.publish(new Object(), ordinary, NEW_HANDLE);
+        backend.resetEndpointRotation(ordinary);
+        assertEquals("a session without rotation gets no hint", List.of(OLD_HANDLE), f.nativeCalls.resets);
     }
 
     private static Inet4Address ip(final int a, final int b, final int c, final int d) {
@@ -932,7 +999,20 @@ public class GoBackendSessionTest {
                         causes.add(cause);
                 });
 
+        private final GoBackend downOnly = backend(new ArrayList<>(), (service, activated) -> {
+            throw new AssertionError("DOWN activated a tunnel");
+        });
+
         private Fixture() throws Exception { }
+
+        /** Explicit DOWN through the real backend, which retires the session and requests the idle stop. */
+        private void down(final GoBackendSession session) {
+            try {
+                assertEquals(Tunnel.State.DOWN, downOnly.setState(session.tunnel(), Tunnel.State.DOWN, null));
+            } catch (final Exception e) {
+                throw new AssertionError(e);
+            }
+        }
 
         /** The real backend policy over fake service generations; {@code activation} replaces TUN and JNI setup. */
         private GoBackend backend(final List<String> calls, final Activation activation) {
@@ -1035,10 +1115,9 @@ public class GoBackendSessionTest {
         }
 
         @Override
-        public int resetRotation(final int handle) {
+        public void resetRotation(final int handle) {
             resets.add(handle);
             onReset.run();
-            return result;
         }
     }
 
