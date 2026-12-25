@@ -227,7 +227,7 @@ func (p *rotationPeer) awaitResolution() bool {
 
 	timer := s.clock.NewTimer(r.deadline.Sub(s.clock.Now()))
 	defer timer.Stop()
-	interrupted := false
+	interrupted, expired := false, false
 	select {
 	case <-s.stop:
 		interrupted = true
@@ -235,19 +235,29 @@ func (p *rotationPeer) awaitResolution() bool {
 		interrupted = true
 	case <-r.done:
 	case <-timer.C():
+		expired = true
 	}
 
 	p.requestMu.Lock()
 	if p.pending == r {
 		p.pending = nil
 	}
-	updated := r.updated
+	// An answer accepted just before the deadline can close done while the
+	// timer fires; select then picks either, but the request was answered.
+	if expired {
+		select {
+		case <-r.done:
+			expired = false
+		default:
+		}
+	}
 	p.requestMu.Unlock()
 	if interrupted || !p.ready() {
 		return false
 	}
-	if !updated && s.log.Warnf != nil {
-		s.log.Warnf(logPrefix+"received no fresh IPv4 candidates", p.name)
+	// Java reports an empty answer; a request nobody answered is ours to report.
+	if expired && s.log.Warnf != nil {
+		s.log.Warnf(logPrefix+"resolution request got no answer; kept previous list", p.name)
 	}
 	return true
 }

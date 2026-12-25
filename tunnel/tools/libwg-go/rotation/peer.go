@@ -50,6 +50,7 @@ type rotationPeer struct {
 	// with request methods are immutable once committed under requestMu.
 	applied          netip.AddrPort
 	backoff          time.Duration
+	failedRounds     int
 	failureReason    switchReason
 	warnedProbeStart bool
 	requestMu        sync.Mutex
@@ -146,13 +147,15 @@ func (p *rotationPeer) round(candidates []netip.AddrPort, start roundStart) roun
 	if p.scan(candidates, first, count) == scanInterrupted || !p.ready() {
 		return retryApplied
 	}
+	p.failedRounds++
+	next := min(maxBackoff, max(initialBackoff, 2*p.backoff))
 	if s.log.Warnf != nil {
-		s.log.Warnf(logPrefix+"failed a full candidate round", p.name)
+		s.log.Warnf(logPrefix+"candidate round %d failed; backoff %v before the next round", p.name, p.failedRounds, next)
 	}
 	if p.resolve && !p.awaitResolution() {
 		return retryApplied
 	}
-	p.backoff = min(maxBackoff, max(initialBackoff, 2*p.backoff))
+	p.backoff = next
 	if !p.waitUntil(s.clock.Now().Add(p.backoff)) {
 		return retryApplied
 	}
@@ -216,6 +219,7 @@ func (p *rotationPeer) probeAddress() scanEnd {
 		}
 		misses = 0
 		p.backoff = 0
+		p.failedRounds = 0
 		if !p.waitUntil(sent.Add(healthyInterval)) {
 			return scanInterrupted
 		}

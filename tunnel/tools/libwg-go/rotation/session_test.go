@@ -745,7 +745,8 @@ func TestResolutionBackoffAndCap(t *testing.T) {
 }
 
 // TestResolutionWithNoFreshCandidatesRestartsAtFirstAddress ensures an empty
-// or expired resolution warns and restarts the saved scan at A, not at B.
+// or expired resolution restarts the saved scan at A, not at B, and that only
+// the expired case is reported here: Java already logs an empty answer.
 func TestResolutionWithNoFreshCandidatesRestartsAtFirstAddress(t *testing.T) {
 	for _, result := range []string{"empty", "expired"} {
 		t.Run(result, func(t *testing.T) {
@@ -760,7 +761,7 @@ func TestResolutionWithNoFreshCandidatesRestartsAtFirstAddress(t *testing.T) {
 				h.noLogs()
 				at := 40 * time.Second
 				h.at(at)
-				h.expectLog("WARN", h.warns, peerName(p.PublicKeyHex), " - Rotation: ", "failed a full candidate round")
+				h.expectLog("WARN", h.warns, peerName(p.PublicKeyHex), " - Rotation: ", "candidate round 1 failed", "backoff 5s before the next round")
 				req := h.request(p)
 				h.noLogs()
 				if result == "empty" {
@@ -768,11 +769,13 @@ func TestResolutionWithNoFreshCandidatesRestartsAtFirstAddress(t *testing.T) {
 						t.Fatal("live request rejected")
 					}
 					synctest.Wait()
+					// Java reports an empty answer; Go must not say it twice.
+					h.noLogs()
 				} else {
 					at += 8 * time.Second
 					h.at(at)
+					h.expectLog("WARN", h.warns, peerName(p.PublicKeyHex), " - Rotation: ", "resolution request got no answer; kept previous list")
 				}
-				h.expectLog("WARN", h.warns, peerName(p.PublicKeyHex), " - Rotation: ", "no fresh IPv4 candidates")
 				h.noLogs()
 				h.at(at + 5*time.Second - time.Nanosecond)
 				h.noProbeOrUpdate()
@@ -785,6 +788,47 @@ func TestResolutionWithNoFreshCandidatesRestartsAtFirstAddress(t *testing.T) {
 			})
 		})
 	}
+}
+
+// TestFailedRoundLogsStreakNumberAndBackoff: the log must show how long the
+// client has been failing and when it will try again. The streak is counted
+// per consecutive failure: a probe reply ends it, so an operator can tell one
+// long outage from several short ones.
+func TestFailedRoundLogsStreakNumberAndBackoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := enginePeer(1, engineA)
+		h := startEngine(t, nil, p)
+		for i, round := range []struct {
+			start   time.Duration
+			streak  int
+			backoff time.Duration
+		}{{0, 1, 5 * time.Second}, {25 * time.Second, 2, 10 * time.Second}} {
+			if i > 0 {
+				// The previous round's backoff runs to the instant this round starts.
+				h.at(round.start - time.Nanosecond)
+				h.noProbeOrUpdate()
+			}
+			// missThree also takes the probe that opens this round at start.
+			h.missThree(p, engineA, round.start)
+			h.at(round.start + 20*time.Second)
+			h.expectLog("WARN", h.warns, peerName(p.PublicKeyHex), " - Rotation: ",
+				fmt.Sprintf("candidate round %d failed", round.streak), fmt.Sprintf("backoff %v before the next round", round.backoff))
+			h.noLogs()
+			h.noRequests()
+		}
+		// Round 2 ended at 45 s and backed off 10 s: its successor probes at 55 s.
+		h.at(55*time.Second - time.Nanosecond)
+		h.noProbeOrUpdate()
+		h.at(55 * time.Second)
+		// A reply ends the streak: the next failed round is streak 1 at 5 s again.
+		h.reply(h.takeProbe(p, engineA, 55*time.Second))
+		h.at(85*time.Second - time.Nanosecond)
+		h.noProbeOrUpdate()
+		h.missThree(p, engineA, 85*time.Second)
+		h.at(105 * time.Second)
+		h.expectLog("WARN", h.warns, peerName(p.PublicKeyHex), " - Rotation: ", "candidate round 1 failed", "backoff 5s before the next round")
+		h.noLogs()
+	})
 }
 
 // TestNetworkResetRetiresPendingWork requires a new trial on the live endpoint
