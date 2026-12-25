@@ -5,10 +5,11 @@ package org.amnezia.awg.backend;
  */
 public interface StatusCallback {
     /**
-     * Called when connection status is determined.
+     * Called on the main executor when connection status is determined for a live tunnel.
      *
+     * @param tunnel the tunnel whose status was observed
      * @param connected true if handshake was successful (connected), false if disconnected
      */
-    void onStatusChanged(boolean connected);
+    void onStatusChanged(Tunnel tunnel, boolean connected);
 }
 

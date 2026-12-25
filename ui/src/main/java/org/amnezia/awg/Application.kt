@@ -17,6 +17,7 @@ import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.preferencesDataStoreFile
 import com.google.android.material.color.DynamicColors
+import kotlinx.coroutines.CancellationException
 import org.amnezia.awg.backend.Backend
 import org.amnezia.awg.backend.GoBackend
 import org.amnezia.awg.backend.AwgQuickBackend
@@ -115,7 +116,7 @@ class Application : android.app.Application() {
         // Initialize network state monitor for auto-reconnection
         networkState = NetworkState(applicationContext) { oldType, newType ->
             Log.i(TAG, "NetworkState callback: Network changed: $oldType -> $newType")
-            onNetworkChange(oldType, newType)
+            onNetworkChange(newType)
         }
 
         coroutineScope.launch(Dispatchers.IO) {
@@ -140,44 +141,12 @@ class Application : android.app.Application() {
         super.onTerminate()
     }
 
-    /**
-     * Called when network changes (e.g., WiFi to Mobile or vice versa).
-     * Reconnects active tunnels to ensure VPN connection works on new network.
-     */
-    private fun onNetworkChange(oldType: NetworkType, newType: NetworkType) {
-        Log.i(TAG, "onNetworkChange called: $oldType -> $newType")
-        
-        if (newType == NetworkType.NONE) {
-            Log.i(TAG, "Network lost, waiting for new connection...")
-            return
-        }
-
+    private fun onNetworkChange(newType: NetworkType) {
         coroutineScope.launch {
             try {
-                val activeTunnels = tunnelManager.getTunnels().filter { 
-                    it.state == org.amnezia.awg.backend.Tunnel.State.UP 
-                }
-
-                if (activeTunnels.isEmpty()) {
-                    Log.d(TAG, "No active tunnels, skipping reconnection")
-                    return@launch
-                }
-
-                Log.i(TAG, "Reconnecting ${activeTunnels.size} tunnel(s) after network change: $oldType -> $newType")
-
-                for (tunnel in activeTunnels) {
-                    try {
-                        Log.d(TAG, "Disconnecting tunnel: ${tunnel.name}")
-                        // Toggle tunnel off and on to reconnect
-                        tunnel.setStateAsync(org.amnezia.awg.backend.Tunnel.State.DOWN)
-                        kotlinx.coroutines.delay(500) // Small delay for cleanup
-                        Log.d(TAG, "Reconnecting tunnel: ${tunnel.name}")
-                        tunnel.setStateAsync(org.amnezia.awg.backend.Tunnel.State.UP)
-                        Log.i(TAG, "Successfully reconnected tunnel: ${tunnel.name}")
-                    } catch (e: Exception) {
-                        Log.e(TAG, "Failed to reconnect tunnel ${tunnel.name}", e)
-                    }
-                }
+                tunnelManager.onNetworkChange(newType == NetworkType.NONE)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Error during network change handling", e)
             }

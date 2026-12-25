@@ -18,6 +18,7 @@ import org.amnezia.awg.config.InetNetwork
 import org.amnezia.awg.config.ParseException
 import org.amnezia.awg.crypto.Key
 import org.amnezia.awg.crypto.KeyFormatException
+import org.amnezia.awg.model.StaleTunnelException
 import java.net.InetAddress
 
 object ErrorMessages {
@@ -39,7 +40,8 @@ object ErrorMessages {
         BackendException.Reason.UNABLE_TO_START_VPN to R.string.vpn_start_error,
         BackendException.Reason.TUN_CREATION_ERROR to R.string.tun_create_error,
         BackendException.Reason.GO_ACTIVATION_ERROR_CODE to R.string.tunnel_on_error,
-        BackendException.Reason.DNS_RESOLUTION_FAILURE to R.string.tunnel_dns_failure
+        BackendException.Reason.DNS_RESOLUTION_FAILURE to R.string.tunnel_dns_failure,
+        BackendException.Reason.ENDPOINT_ROTATION_UNSUPPORTED to R.string.endpoint_rotation_unsupported_error
     )
     private val KFE_FORMAT_MAP = mapOf(
         Key.Format.BASE64 to R.string.key_length_explanation_base64,
@@ -83,6 +85,10 @@ object ErrorMessages {
 
             rootCause is BackendException -> {
                 resources.getString(BE_REASON_MAP.getValue(rootCause.reason), *rootCause.format)
+            }
+
+            rootCause is StaleTunnelException -> {
+                resources.getString(R.string.tunnel_error_removed)
             }
 
             rootCause is RootShellException -> {

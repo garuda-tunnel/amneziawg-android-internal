@@ -40,6 +40,14 @@ class PeerProxy : BaseObservable, Parcelable {
             notifyPropertyChanged(BR.endpoint)
         }
 
+    /** IPv4 ICMP probe target; empty leaves endpoint rotation off for this peer. */
+    @get:Bindable
+    var endpointRotationProbe: String = ""
+        set(value) {
+            field = value
+            notifyPropertyChanged(BR.endpointRotationProbe)
+        }
+
     @get:Bindable
     var persistentKeepalive: String = ""
         set(value) {
@@ -72,6 +80,7 @@ class PeerProxy : BaseObservable, Parcelable {
     private constructor(parcel: Parcel) {
         allowedIps = parcel.readString() ?: ""
         endpoint = parcel.readString() ?: ""
+        endpointRotationProbe = parcel.readString() ?: ""
         persistentKeepalive = parcel.readString() ?: ""
         preSharedKey = parcel.readString() ?: ""
         publicKey = parcel.readString() ?: ""
@@ -80,6 +89,7 @@ class PeerProxy : BaseObservable, Parcelable {
     constructor(other: Peer) {
         allowedIps = Attribute.join(other.allowedIps)
         endpoint = other.endpoint.map { it.toString() }.orElse("")
+        endpointRotationProbe = other.endpointRotationProbe.orElse(null)?.hostAddress.orEmpty()
         persistentKeepalive = other.persistentKeepalive.map { it.toString() }.orElse("")
         preSharedKey = other.preSharedKey.map { it.toBase64() }.orElse("")
         publicKey = other.publicKey.toBase64()
@@ -162,6 +172,8 @@ class PeerProxy : BaseObservable, Parcelable {
         val builder = Peer.Builder()
         if (allowedIps.isNotEmpty()) builder.parseAllowedIPs(allowedIps)
         if (endpoint.isNotEmpty()) builder.parseEndpoint(endpoint)
+        // Blank disables rotation; the config layer reports invalid text as a BadConfigException.
+        if (endpointRotationProbe.isNotBlank()) builder.parseEndpointRotationProbe(endpointRotationProbe.trim())
         if (persistentKeepalive.isNotEmpty()) builder.parsePersistentKeepalive(persistentKeepalive)
         if (preSharedKey.isNotEmpty()) builder.parsePreSharedKey(preSharedKey)
         if (publicKey.isNotEmpty()) builder.parsePublicKey(publicKey)
@@ -203,6 +215,7 @@ class PeerProxy : BaseObservable, Parcelable {
     override fun writeToParcel(dest: Parcel, flags: Int) {
         dest.writeString(allowedIps)
         dest.writeString(endpoint)
+        dest.writeString(endpointRotationProbe)
         dest.writeString(persistentKeepalive)
         dest.writeString(preSharedKey)
         dest.writeString(publicKey)

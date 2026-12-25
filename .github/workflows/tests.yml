@@ -1,0 +1,75 @@
+name: Tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  android:
+    name: Unit tests and debug build
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v4
+      with:
+        submodules: recursive
+
+    - name: Set up JDK
+      uses: actions/setup-java@v4
+      with:
+        distribution: temurin
+        java-version: "17"
+
+    - name: Set up Gradle
+      uses: gradle/actions/setup-gradle@v4
+
+    - name: Set up Android SDK
+      uses: android-actions/setup-android@v3
+      with:
+        packages: platform-tools
+
+    - name: Unit tests and debug build
+      run: ./gradlew --no-daemon --stacktrace -Pandroid.native.buildOutput=verbose :tunnel:testDebugUnitTest :ui:testDebugUnitTest :ui:assembleDebug
+
+    - name: Upload test reports
+      if: ${{ always() }}
+      uses: actions/upload-artifact@v4
+      with:
+        name: unit-test-reports
+        path: |
+          tunnel/build/reports/tests/
+          ui/build/reports/tests/
+        if-no-files-found: ignore
+
+    - name: Upload debug APK
+      uses: actions/upload-artifact@v4
+      with:
+        name: debug-apk
+        path: ui/build/outputs/apk/debug/*.apk
+        if-no-files-found: error
+
+  go:
+    name: libwg-go tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: tunnel/tools/libwg-go
+
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v4
+
+    - name: Set up Go
+      uses: actions/setup-go@v5
+      with:
+        go-version-file: tunnel/tools/libwg-go/go.mod
+        cache-dependency-path: tunnel/tools/libwg-go/go.sum
+
+    - name: Test and vet
+      run: |
+        go test -race -v ./rotation/...
+        go test -race -v -ldflags='-X github.com/amnezia-vpn/amneziawg-go/v3/ipc.socketDirectory=' lifecycle.go lifecycle_test.go
+        go vet ./rotation/...
+        go vet lifecycle.go lifecycle_test.go

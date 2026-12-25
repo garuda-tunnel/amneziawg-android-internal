@@ -6,6 +6,8 @@
 package org.amnezia.awg.backend;
 
 import android.content.Context;
+import android.os.Handler;
+import android.os.Looper;
 import android.util.Log;
 import android.util.Pair;
 
@@ -15,6 +17,7 @@ import org.amnezia.awg.util.RootShell;
 import org.amnezia.awg.util.ToolsInstaller;
 import org.amnezia.awg.config.Config;
 import org.amnezia.awg.crypto.Key;
+import org.amnezia.awg.crypto.KeyFormatException;
 import org.amnezia.awg.util.NonNullForAll;
 
 import java.io.File;
@@ -45,10 +48,10 @@ public final class AwgQuickBackend implements Backend {
     private final RootShell rootShell;
     private final Map<Tunnel, Config> runningConfigs = new HashMap<>();
     private final ToolsInstaller toolsInstaller;
+    private final Handler main = new Handler(Looper.getMainLooper());
     private boolean multipleTunnels;
-    @Nullable private Thread statusThread;
-    @Nullable private StatusCallback statusCallback;
-    @Nullable private Tunnel currentTunnel;
+    @Nullable private volatile Thread statusThread;
+    @Nullable private volatile StatusCallback statusCallback;
 
     public AwgQuickBackend(final Context context, final RootShell rootShell, final ToolsInstaller toolsInstaller) {
         localTemporaryDir = new File(context.getCacheDir(), "tmp");
@@ -116,6 +119,7 @@ public final class AwgQuickBackend implements Backend {
      *
      * @param callback The callback to invoke on status change
      */
+    @Override
     public void setStatusCallback(@Nullable final StatusCallback callback) {
         this.statusCallback = callback;
     }
@@ -124,12 +128,13 @@ public final class AwgQuickBackend implements Backend {
      * Launch a background thread to poll handshake status and determine connection state.
      * This is called after tunnel creation to wait for the first successful handshake.
      */
-    private void launchStatusJob() {
+    private void launchStatusJob(final Tunnel tunnel) {
         stopStatusJob();
         Log.d(TAG, "Launch status job");
         statusThread = new Thread(() -> {
-            while (!Thread.currentThread().isInterrupted()) {
-                final long lastHandshake = getLastHandshake(currentTunnel);
+            final Thread job = Thread.currentThread();
+            while (!job.isInterrupted()) {
+                final long lastHandshake = getLastHandshake(tunnel);
 
                 // Check if tunnel is no longer active (race condition protection)
                 if (lastHandshake == -3L) {
@@ -149,12 +154,12 @@ public final class AwgQuickBackend implements Backend {
                 }
 
                 // Only positive handshake time indicates successful connection
-                // -1 may be returned if unable to parse output (doesn't mean no connection)
-                // -2 indicates command execution error (also doesn't mean no connection)
                 if (lastHandshake > 0L) {
-                    if (statusCallback != null) {
-                        statusCallback.onStatusChanged(true);
-                    }
+                    main.post(() -> {
+                        final StatusCallback callback = statusCallback;
+                        if (statusThread == job && callback != null)
+                            callback.onStatusChanged(tunnel, true);
+                    });
                     break;
                 }
 
@@ -166,7 +171,6 @@ public final class AwgQuickBackend implements Backend {
                     break;
                 }
             }
-            statusThread = null;
         }, "StatusJob");
         statusThread.start();
     }
@@ -175,10 +179,10 @@ public final class AwgQuickBackend implements Backend {
      * Stop the status polling thread if running.
      */
     private void stopStatusJob() {
-        if (statusThread != null) {
-            statusThread.interrupt();
-            statusThread = null;
-        }
+        final Thread job = statusThread;
+        statusThread = null;
+        if (job != null)
+            job.interrupt();
     }
 
     @Override
@@ -196,8 +200,10 @@ public final class AwgQuickBackend implements Backend {
             if (parts.length != 8)
                 continue;
             try {
-                stats.add(Key.fromBase64(parts[0]), Long.parseLong(parts[5]), Long.parseLong(parts[6]), Long.parseLong(parts[4]) * 1000);
-            } catch (final Exception ignored) {
+                stats.add(Key.fromBase64(parts[0]), Long.parseLong(parts[5]), Long.parseLong(parts[6]),
+                        Long.parseLong(parts[4]) * 1000, "(none)".equals(parts[2]) ? null : parts[2],
+                        Collections.emptyList());
+            } catch (final KeyFormatException | NumberFormatException ignored) {
             }
         }
         return stats;
@@ -217,12 +223,20 @@ public final class AwgQuickBackend implements Backend {
 
     @Override
     public State setState(final Tunnel tunnel, State state, @Nullable final Config config) throws Exception {
-        final State originalState = getState(tunnel);
+        // Only TOGGLE needs the current state to know its target; getState() runs root commands.
+        State originalState = state == State.TOGGLE ? getState(tunnel) : null;
+        if (state == State.TOGGLE)
+            state = originalState == State.UP ? State.DOWN : State.UP;
+        // Endpoint rotation needs the Go backend; awg-quick would reject the unknown config line
+        // and the kernel module cannot probe. Refused once the target is known: an explicit UP
+        // before any root command, and either way before any teardown of other tunnels.
+        if (state == State.UP && config != null && config.hasEndpointRotationProbe())
+            throw new BackendException(Reason.ENDPOINT_ROTATION_UNSUPPORTED);
+        if (originalState == null)
+            originalState = getState(tunnel);
         final Config originalConfig = runningConfigs.get(tunnel);
         final Map<Tunnel, Config> runningConfigsSnapshot = new HashMap<>(runningConfigs);
 
-        if (state == State.TOGGLE)
-            state = originalState == State.UP ? State.DOWN : State.UP;
         if ((state == State.UP && originalState == State.UP && originalConfig != null && originalConfig == config) ||
                 (state == State.DOWN && originalState == State.DOWN))
             return originalState;
@@ -290,12 +304,10 @@ public final class AwgQuickBackend implements Backend {
 
         if (state == State.UP) {
             runningConfigs.put(tunnel, config);
-            currentTunnel = tunnel;
-            launchStatusJob();
+            launchStatusJob(tunnel);
         } else {
             stopStatusJob();
             runningConfigs.remove(tunnel);
-            currentTunnel = null;
         }
 
         tunnel.onStateChange(state);

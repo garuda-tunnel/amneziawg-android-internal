@@ -57,6 +57,7 @@
     </plurals>
     <string name="use_all_applications">Use all apps</string>
     <string name="add_peer">Add peer</string>
+    <string name="active_endpoint">Active endpoint</string>
     <string name="addresses">Addresses</string>
     <string name="applications">Applications</string>
     <string name="allow_remote_control_intents_summary_off">External apps may not toggle tunnels (recommended)</string>
@@ -114,6 +115,10 @@
     <string name="dns_search_domains">Search domains</string>
     <string name="edit">Edit</string>
     <string name="endpoint">Endpoint</string>
+    <string name="endpoint_candidates">Candidates</string>
+    <string name="endpoint_rotation_probe">Endpoint rotation probe</string>
+    <string name="endpoint_rotation_probe_hint">IPv4 address; leave blank to disable rotation</string>
+    <string name="endpoint_rotation_unsupported_error">Endpoint rotation is not supported with the kernel module backend</string>
     <string name="error_down">Error bringing down tunnel: %s</string>
     <string name="error_fetching_apps">Error fetching apps list: %s</string>
     <string name="error_root">Please obtain root access and try again</string>
@@ -190,6 +195,7 @@
     <string name="multiple_tunnels_title">Allow multiple simultaneous tunnels</string>
     <string name="name">Name</string>
     <string name="no_config_error">Trying to bring up a tunnel with no config</string>
+    <string name="not_available">Not available</string>
     <string name="no_configs_error">No configurations found</string>
     <string name="no_tunnels_error">No tunnels exist</string>
     <string name="parse_error_generic">string</string>
@@ -246,6 +252,7 @@
     <string name="tunnel_create_success">Successfully created tunnel “%s”</string>
     <string name="tunnel_error_already_exists">Tunnel “%s” already exists</string>
     <string name="tunnel_error_invalid_name">Invalid name</string>
+    <string name="tunnel_error_removed">This tunnel was removed.</string>
     <string name="tunnel_list_placeholder">Add a tunnel using the button below</string>
     <string name="tunnel_name">Tunnel Name</string>
     <string name="tunnel_on_error">Unable to turn tunnel on (wgTurnOn returned %d)</string>

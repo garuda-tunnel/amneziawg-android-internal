@@ -11,16 +11,20 @@ import android.view.MenuInflater
 import android.view.MenuItem
 import android.view.View
 import android.view.ViewGroup
+import android.widget.TextView
 import androidx.core.view.MenuProvider
 import androidx.databinding.DataBindingUtil
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import org.amnezia.awg.R
+import org.amnezia.awg.backend.Statistics
 import org.amnezia.awg.backend.Tunnel
 import org.amnezia.awg.databinding.TunnelDetailFragmentBinding
 import org.amnezia.awg.databinding.TunnelDetailPeerBinding
 import org.amnezia.awg.model.ObservableTunnel
 import org.amnezia.awg.util.QuantityFormatter
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -30,7 +34,6 @@ import kotlinx.coroutines.launch
 class TunnelDetailFragment : BaseFragment(), MenuProvider {
     private var binding: TunnelDetailFragmentBinding? = null
     private var lastState = Tunnel.State.TOGGLE
-    private var timerActive = true
 
     override fun onMenuItemSelected(menuItem: MenuItem): Boolean {
         return false
@@ -53,22 +56,21 @@ class TunnelDetailFragment : BaseFragment(), MenuProvider {
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
         requireActivity().addMenuProvider(this, viewLifecycleOwner, Lifecycle.State.RESUMED)
+        // Scoped to the view: the loop and any in-flight statistics read are cancelled with it, so
+        // a late answer can never paint into a destroyed or replaced binding.
+        viewLifecycleOwner.lifecycleScope.launch {
+            viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                while (true) {
+                    updateStats()
+                    delay(1000)
+                }
+            }
+        }
     }
 
     override fun onDestroyView() {
         binding = null
         super.onDestroyView()
-    }
-
-    override fun onResume() {
-        super.onResume()
-        timerActive = true
-        lifecycleScope.launch {
-            while (timerActive) {
-                updateStats()
-                delay(1000)
-            }
-        }
     }
 
     override fun onSelectedTunnelChanged(oldTunnel: ObservableTunnel?, newTunnel: ObservableTunnel?) {
@@ -77,21 +79,20 @@ class TunnelDetailFragment : BaseFragment(), MenuProvider {
         if (newTunnel == null) {
             binding.config = null
         } else {
-            lifecycleScope.launch {
-                try {
-                    binding.config = newTunnel.getConfigAsync()
+            viewLifecycleOwner.lifecycleScope.launch {
+                val config = try {
+                    newTunnel.getConfigAsync()
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (_: Throwable) {
-                    binding.config = null
+                    null
                 }
+                // The selection may have changed while the config was loading.
+                if (binding.tunnel === newTunnel) binding.config = config
             }
         }
         lastState = Tunnel.State.TOGGLE
-        lifecycleScope.launch { updateStats() }
-    }
-
-    override fun onStop() {
-        timerActive = false
-        super.onStop()
+        viewLifecycleOwner.lifecycleScope.launch { updateStats() }
     }
 
     override fun onViewStateRestored(savedInstanceState: Bundle?) {
@@ -108,43 +109,42 @@ class TunnelDetailFragment : BaseFragment(), MenuProvider {
         val state = tunnel.state
         if (state != Tunnel.State.UP && lastState == state) return
         lastState = state
-        try {
-            val statistics = tunnel.getStatisticsAsync()
-            for (i in 0 until binding.peersLayout.childCount) {
-                val peer: TunnelDetailPeerBinding = DataBindingUtil.getBinding(binding.peersLayout.getChildAt(i))
-                    ?: continue
-                val publicKey = peer.item!!.publicKey
-                val peerStats = statistics.peer(publicKey)
-                if (peerStats == null || (peerStats.rxBytes == 0L && peerStats.txBytes == 0L)) {
-                    peer.transferLabel.visibility = View.GONE
-                    peer.transferText.visibility = View.GONE
-                } else {
-                    peer.transferText.text = getString(
-                        R.string.transfer_rx_tx,
-                        QuantityFormatter.formatBytes(peerStats.rxBytes),
-                        QuantityFormatter.formatBytes(peerStats.txBytes)
-                    )
-                    peer.transferLabel.visibility = View.VISIBLE
-                    peer.transferText.visibility = View.VISIBLE
-                }
-                if (peerStats == null || peerStats.latestHandshakeEpochMillis == 0L) {
-                    peer.latestHandshakeLabel.visibility = View.GONE
-                    peer.latestHandshakeText.visibility = View.GONE
-                } else {
-                    peer.latestHandshakeText.text = QuantityFormatter.formatEpochAgo(peerStats.latestHandshakeEpochMillis)
-                    peer.latestHandshakeLabel.visibility = View.VISIBLE
-                    peer.latestHandshakeText.visibility = View.VISIBLE
-                }
-            }
-        } catch (e: Throwable) {
-            for (i in 0 until binding.peersLayout.childCount) {
-                val peer: TunnelDetailPeerBinding = DataBindingUtil.getBinding(binding.peersLayout.getChildAt(i))
-                    ?: continue
-                peer.transferLabel.visibility = View.GONE
-                peer.transferText.visibility = View.GONE
-                peer.latestHandshakeLabel.visibility = View.GONE
-                peer.latestHandshakeText.visibility = View.GONE
-            }
+        // DOWN, a failed read, or statistics from a session that is no longer current: paint nothing.
+        val snapshot = try {
+            if (state != Tunnel.State.UP) null else tunnel.getStatisticsAsync()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            null
         }
+        val statistics: Statistics? = snapshot?.takeIf { it.isCurrent }
+        // Re-checked after the suspension: a replaced view, selection or state must not get old numbers.
+        if (this.binding !== binding || binding.tunnel !== tunnel || tunnel.state != state) return
+        for (i in 0 until binding.peersLayout.childCount) {
+            val peer: TunnelDetailPeerBinding = DataBindingUtil.getBinding(binding.peersLayout.getChildAt(i))
+                ?: continue
+            val item = peer.item ?: continue
+            val peerStats = statistics?.peer(item.publicKey)
+            showRow(peer.transferLabel, peer.transferText,
+                peerStats?.takeIf { it.rxBytes != 0L || it.txBytes != 0L }?.let {
+                    getString(R.string.transfer_rx_tx,
+                        QuantityFormatter.formatBytes(it.rxBytes), QuantityFormatter.formatBytes(it.txBytes))
+                })
+            showRow(peer.latestHandshakeLabel, peer.latestHandshakeText,
+                peerStats?.latestHandshakeEpochMillis?.takeIf { it != 0L }?.let(QuantityFormatter::formatEpochAgo))
+            // Active endpoint for every peer while UP, with a placeholder until one is applied.
+            showRow(peer.activeEndpointLabel, peer.activeEndpointText,
+                peerStats?.let { it.appliedEndpoint ?: getString(R.string.not_available) })
+            showRow(peer.endpointCandidatesLabel, peer.endpointCandidatesText, endpointCandidatesText(peerStats))
+        }
+    }
+
+    /** One visibility decision per row: a null [text] hides the label together with its value. */
+    private fun showRow(label: TextView, value: TextView, text: CharSequence?) {
+        if (text != null)
+            value.text = text
+        val visibility = if (text == null) View.GONE else View.VISIBLE
+        label.visibility = visibility
+        value.visibility = visibility
     }
 }
