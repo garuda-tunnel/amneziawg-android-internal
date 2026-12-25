@@ -22,7 +22,8 @@ type ApplyEndpoint func(publicKeyHex string, endpoint netip.AddrPort) error
 // peer. A zero time.Time means no handshake yet. Calls for different peers may
 // run concurrently. Returned times must use the session Clock's time base, the
 // same requirement ProbeReply timestamps have, since the worker compares them
-// with the trial start.
+// with the trial start. The device's stamp has no monotonic reading, so in
+// production that comparison uses the wall clock.
 type HandshakeTime func(publicKeyHex string) (time.Time, error)
 
 // PeerConfig describes one rotating peer. The first candidate must already be

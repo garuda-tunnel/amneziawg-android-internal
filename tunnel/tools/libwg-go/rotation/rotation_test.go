@@ -469,8 +469,8 @@ func TestLastHandshakeReadsTheDevice(t *testing.T) {
 	if _, err := LastHandshake(dev, strings.Repeat("0", 64)); !errors.Is(err, ErrUnknownPeer) {
 		t.Fatalf("unknown key returned %v, want ErrUnknownPeer", err)
 	}
-	if _, err := LastHandshake(dev, "not-a-key"); err == nil {
-		t.Fatal("a non-hex key was accepted")
+	if _, err := LastHandshake(dev, "not-a-key"); err == nil || errors.Is(err, ErrUnknownPeer) {
+		t.Fatalf("non-hex key returned %v, want a decode error before the device lookup", err)
 	}
 }
 
