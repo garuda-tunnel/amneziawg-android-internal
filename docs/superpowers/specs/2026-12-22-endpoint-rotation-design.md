@@ -19,7 +19,7 @@ The previous design inferred liveness from `rx_bytes` growth and handshake timer
 ## Non-goals
 
 - Windows, iOS, Linux. Rotation over AAAA (IPv6). IPv6 probe targets.
-- Probe timing settings in the UI, a probe status display, notifications, per-address statistics, and remembering good addresses across restarts.
+- Probe timing settings in the UI, notifications and per-address statistics.
 - Server-side changes (see Constraints for the requirements on the server).
 - Fixing upstream's concurrent-UP handling beyond what this feature needs (see Lifecycle).
 
@@ -83,7 +83,7 @@ The previous design inferred liveness from `rx_bytes` growth and handshake timer
 
 ### Java side
 
-- **UP:** before `establish()`, one 30 s monotonic deadline covers all ordinary and rotating endpoint lookups and retries in each startup. Exceeding it fails UP with `DNS_RESOLUTION_FAILURE` even if a platform lookup remains stuck. Rotating peers use up to 16 shuffled IPv4 addresses from the ordinary resolver; no IPv4 address fails UP. UAPI uses the captured results without resolving again. Each rotating peer's ordered candidate list is the one startup record: the UAPI applies its first address, and the display and the native start spec use the same list, so Go's assumption that the first candidate is applied holds. After `awgTurnOn`, hand each rotating peer's target, interface source address, and candidate list to Go.
+- **UP:** before `establish()`, one 30 s monotonic deadline covers all ordinary and rotating endpoint lookups and retries in each startup. Exceeding it fails UP with `DNS_RESOLUTION_FAILURE` even if a platform lookup remains stuck. Rotating peers use up to 16 shuffled IPv4 addresses from the ordinary resolver; no IPv4 address fails UP. If the last-good record for the peer's key and configured `host:port` names an address in this resolution, that address moves to the front and the rest keep their shuffled order; otherwise the record is deleted. A literal endpoint never consults it (see the 2026-12-25 diagnostics design). UAPI uses the captured results without resolving again. Each rotating peer's ordered candidate list is the one startup record: the UAPI applies its first address, and the display and the native start spec use the same list, so Go's assumption that the first candidate is applied holds. After `awgTurnOn`, hand each rotating peer's target, interface source address, and candidate list to Go.
 - **Re-resolution on request.** Go raises a per-peer request. The Java session picks it up within about 1 s. It resolves on the underlying network, trying INTERNET + NOT_VPN networks with VALIDATED ones first, as in the superseded implementation. It does this on a worker separate from other peers and with a timeout, then hands the result to Go. An empty result or a timeout is reported to Go as "no new list".
 - **DNS worker ownership.** Startup and re-resolution share the backend owner's pool of at most 32 workers, with no queue. The owner holds one physical lookup slot per peer public key across session replacements; timeout, cancellation, and teardown do not release a still-running lookup. A busy slot or saturated pool skips the lookup. During startup both peer types warn once per lookup with the first refusal reason, then retry admission within the same 30 s budget without consuming a physical lookup attempt. Re-resolution logs the skip once and returns an empty answer to Go.
 - **Network change** (`Application.onNetworkChange`):
@@ -91,10 +91,11 @@ The previous design inferred liveness from `rx_bytes` growth and handshake timer
   - The event is only a hint. If it never comes, for example because Android cannot validate a network where Google is blocked, ordinary probing still finds a dead path.
   - There is no pause while offline. `NetworkState` cannot reliably tell "no underlying network at all" from a handoff, and a missed resume would strand probing. Offline, a peer cycles under the 60 s backoff cap, which costs nothing because there is no network to send on, and recovers on the next probe or reset.
   - Tunnels without rotating peers keep today's restart unchanged.
-- **Display:** a newly published Go session resets connection status to CONNECTING, even if the retired session's DOWN was suppressed; only a handshake from the new session marks it CONNECTED. `Statistics.PeerStats` gains the applied endpoint, parsed from the `endpoint=` that `awgGetConfig` already returns, for every peer. For rotating peers it also gains the session's latest candidate list. The details screen shows "active endpoint" for every peer while the tunnel is UP, and "candidates" whenever the live statistics carry a nonempty list; the saved profile does not decide, since it can lag behind the running config after a failed save. It uses the per-second refresh it already does for transfer and handshake; the manager owns that refresh, so one refresh reads the backend at most once, a passive read of the cached snapshot never fetches, and a snapshot from a retired session is neither cached nor shown.
-- **Logging** with the backend tag:
-  - INFO per switch: peer public key, old and new address, and the reason (probe failure or update failure).
-  - WARN when a full round fails or a resolution returns nothing.
+- **Display:** a newly published Go session resets connection status to CONNECTING, even if the retired session's DOWN was suppressed; only a handshake from the new session marks it CONNECTED. `Statistics.PeerStats` gains the applied endpoint, parsed from the `endpoint=` that `awgGetConfig` already returns, for every peer. For rotating peers it also gains the engine's committed candidate list, each candidate with its state: active (applied, last probe answered), trying (applied, in a trial or confirming), dead (failed in the current round) or untried. The details screen shows "active endpoint" for every peer while the tunnel is UP, and "candidates" with a (ACTIVE), (TRYING) or (DEAD) marker per candidate whenever the live statistics carry a nonempty list; the saved profile does not decide, since it can lag behind the running config after a failed save. It uses the per-second refresh it already does for transfer and handshake; the manager owns that refresh, so one refresh reads the backend at most once, a passive read of the cached snapshot never fetches, and a snapshot from a retired session is neither cached nor shown.
+- **Logging** under the tunnel's own tag (`AmneziaWG/<name>`), with the peer printed as amneziawg-go prints it (`peer(Oh/z…51WQ)`):
+  - INFO per switch: peer, old and new address, and the reason: no handshake since the trial began, handshake completed but probes missed, or endpoint update failure.
+  - WARN when a full round fails, with its number in the current failure streak and the backoff before the next round.
+  - One line per re-resolution: the delivered list, or "kept previous list" with the cause (empty, timeout, skipped or failed). A request that Go saw expire unanswered is logged by Go.
   - Nothing per probe.
 
 ### Lifecycle (all tunnels)
@@ -107,7 +108,7 @@ The previous design inferred liveness from `rx_bytes` growth and handshake timer
   - the handle, tunnel, and config;
   - the status job;
   - the logical DNS requests (physical lookup slots belong to the owner);
-  - the candidate lists.
+  - the probe-pass events for the last-good store.
 
   The live session is the only record of the config a running Go tunnel uses, so rename and network change read it from the backend (`Backend.LiveConfig.getActiveConfig`) even after a failed disk write. Other backends use the saved config.
 
@@ -121,7 +122,7 @@ The previous design inferred liveness from `rx_bytes` growth and handshake timer
 | `libwg-go/rotation` (Go, host-testable) | Per-peer state machine (healthy, confirming, trial, backoff, waiting for resolution) on an injected clock. Candidate cycling. `SetEndpoint` via `IpcSet`. |
 | `libwg-go` TUN wrapper (Go) | Probe injection and Echo Reply interception. It wraps the TUN only when the config has a rotating peer; otherwise the TUN is passed through as today. |
 | `api-android.go` + `jni.c` | Thin exports to: start rotation for a handle with per-peer target, source, and candidates; poll pending resolution requests; deliver a resolution result; signal network reset. Rotation stops inside `awgTurnOff`. The existing `awgSetEndpoint` export is removed if Go no longer needs Java to call it. |
-| Java session unit (`org.amnezia.awg.backend`) | Session ownership, status job, resolver workers, candidate lists for display. Pure Java over a JNI interface; `GoBackendWire` alone encodes and decodes the Java/Go rotation wire format, so the session handles only typed values. |
+| Java session unit (`org.amnezia.awg.backend`) | Session ownership, status job, resolver workers, probe-pass events for the last-good store. Pure Java over a JNI interface; `GoBackendWire` alone encodes and decodes the Java/Go rotation wire format, so the session handles only typed values. |
 | `GoBackend` | State, replacement and rollback policy over the session unit. The Android and JNI calls it drives (`VpnService`, TUN establishment, native activation) sit behind one `Platform` boundary that JVM tests replace. |
 | `InetEndpoint` | `resolveAllIpv4(resolver, max)`, kept from the superseded implementation. |
 | `Peer` / `Config` | `EndpointRotationProbe` parsing, serialization, and the validation above. |
@@ -137,7 +138,7 @@ Removed from the superseded implementation: `EndpointRotationPolicy`, `EndpointR
 
 ## Decided in discussion
 
-ICMP probe criterion, per-peer probe target in `[Peer]`, three consecutive misses, no keepalive requirement. In-place behaviour on network change for rotating tunnels: reset misses on a network change (the offline pause was later dropped, see the calls below), the event is only a hint, and non-rotating tunnels are unchanged. Detection of about 90 s is acceptable, to be tuned later. The details screen shows the active endpoint and the candidates, with no probe status. Approach A.
+ICMP probe criterion, per-peer probe target in `[Peer]`, three consecutive misses, no keepalive requirement. In-place behaviour on network change for rotating tunnels: reset misses on a network change (the offline pause was later dropped, see the calls below), the event is only a hint, and non-rotating tunnels are unchanged. Detection of about 90 s is acceptable, to be tuned later. The details screen shows the active endpoint and the candidates, with no probe status. Approach A. Amended on 2026-12-25: the details screen shows per-candidate status markers.
 
 ## Design author's calls (open to challenge)
 

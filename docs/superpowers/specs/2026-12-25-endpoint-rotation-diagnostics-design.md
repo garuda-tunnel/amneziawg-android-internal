@@ -1,6 +1,6 @@
 # Endpoint rotation: diagnostics, candidate status and last-good endpoint
 
-Status: draft for owner approval. Amends `2026-12-22-endpoint-rotation-design.md` (the base spec). Lands as a separate PR stacked on `feat/endpoint-rotation`; it is retargeted to `master` after PR #1 is squash-merged.
+Status: approved. Amends `2026-12-22-endpoint-rotation-design.md` (the base spec). Lands as a separate PR stacked on `feat/endpoint-rotation`; it is retargeted to `master` after PR #1 is squash-merged.
 
 ## Why
 
@@ -20,16 +20,16 @@ Separately, every start shuffles the candidates, so a host with one good address
    - a handshake completed but probes missed;
    - endpoint update failure.
 
-   A handshake from before the trial does not count.
+   A handshake from before the trial does not count. If the handshake time cannot be read at the verdict, the line says so ("probes missed, handshake time unreadable") instead of guessing.
 2. **One identity in logs.** Rotation lines, including the Java re-resolution lines, use the tunnel's own log tag (`AmneziaWG/<name>`) and the peer format amneziawg-go uses (`peer(Oh/z…51WQ)`).
-3. **Round and DNS lines.** A failed round logs its number within the current failure streak and the backoff before the next resolution. Each re-resolution logs its outcome: the address list it delivered, or "kept previous list" with the cause (empty, timeout or skipped).
+3. **Round and DNS lines.** A failed round logs its number within the current failure streak and the backoff before the next resolution. Each re-resolution logs its outcome: the address list it delivered, or "kept previous list" with the cause (empty, timeout, skipped or failed).
 4. **Candidate status in the details screen.** Each candidate of a rotating peer carries one marker:
    - `(ACTIVE)`: the applied address, and its last probe was answered;
    - `(TRYING)`: the applied address while it is in a trial or confirming after a miss;
    - `(DEAD)`: failed in the current round;
    - no marker: not tried in the current round.
 
-   DEAD markers clear when the first probe of the next round starts, not when a list arrives. During backoff after a failed round, every candidate shows DEAD. That is the "all candidates are dead, waiting" state the screen is meant to reveal. A new session starts with no markers except TRYING on the applied address; nothing carries over from a previous session.
+   DEAD markers clear when the first probe of the next round starts, not when a list arrives. During backoff after a failed round, every candidate tried in that round shows DEAD; an address added by a fresh list and not yet tried shows no marker. That is the "all candidates are dead, waiting" state the screen is meant to reveal. A new session starts with no markers except TRYING on the applied address; nothing carries over from a previous session.
 5. **Last-good endpoint.** The last address that passed a probe is remembered in a file in the app's private storage. At the next UP, if a fresh resolution for that peer still returns the address, it becomes the first candidate and the starting UAPI endpoint. The rest of the list stays shuffled. If the resolution does not return it, the record is deleted and startup proceeds as today.
 
 ## Non-goals
