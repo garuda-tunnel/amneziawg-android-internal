@@ -102,7 +102,7 @@ func Start(clock Clock, source netip.Addr, peers []PeerConfig, probe ProbeFunc, 
 		}
 		targets[p.Target] = true
 		s.peers[p.PublicKeyHex] = &rotationPeer{
-			session: s, key: p.PublicKeyHex, target: p.Target, resolve: p.Resolve,
+			session: s, key: p.PublicKeyHex, name: peerName(p.PublicKeyHex), target: p.Target, resolve: p.Resolve,
 			applied: p.Candidates[0], candidates: copyCandidates(p.Candidates), reset: make(chan struct{}, 1),
 		}
 	}
@@ -238,7 +238,7 @@ func (p *rotationPeer) awaitResolution() bool {
 		return false
 	}
 	if !updated && s.log.Warnf != nil {
-		s.log.Warnf("rotation peer %s received no fresh IPv4 candidates", p.key)
+		s.log.Warnf(logPrefix+"received no fresh IPv4 candidates", p.name)
 	}
 	return true
 }

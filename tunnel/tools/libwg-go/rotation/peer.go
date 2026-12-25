@@ -3,6 +3,8 @@
 package rotation
 
 import (
+	"encoding/base64"
+	"encoding/hex"
 	"net/netip"
 	"slices"
 	"sync"
@@ -18,9 +20,28 @@ const (
 	maxBackoff      = 60 * time.Second
 )
 
+// logPrefix opens every rotation line, in the device's own "peer(…) - …" style,
+// so a peer's rotation and device lines sort together under one log tag.
+const logPrefix = "%s - Rotation: "
+
+// peerName returns the identity the device prints for a public key:
+// peer(XXXX…YYYY), base64 characters 0:4 and 39:43 of the 32 key bytes.
+// Anything but 32 bytes of hex is returned unchanged, since the device
+// has no peer to name for it.
+func peerName(publicKeyHex string) string {
+	key, err := hex.DecodeString(publicKeyHex)
+	if err != nil || len(key) != 32 {
+		return publicKeyHex
+	}
+	b64 := base64.StdEncoding.EncodeToString(key)
+	return "peer(" + b64[0:4] + "…" + b64[39:43] + ")"
+}
+
 type rotationPeer struct {
 	session *Session
 	key     string
+	// name is the log identity of key, as the device prints it.
+	name    string
 	target  netip.Addr
 	resolve bool
 	reset   chan struct{}
@@ -98,7 +119,7 @@ func (p *rotationPeer) round(candidates []netip.AddrPort, start roundStart) roun
 		return retryApplied
 	}
 	if s.log.Warnf != nil {
-		s.log.Warnf("rotation peer %s failed a full candidate round", p.key)
+		s.log.Warnf(logPrefix+"failed a full candidate round", p.name)
 	}
 	if p.resolve && !p.awaitResolution() {
 		return retryApplied
@@ -124,13 +145,13 @@ func (p *rotationPeer) scan(candidates []netip.AddrPort, start, count int) scanE
 		if candidate != p.applied {
 			if err := s.apply(p.key, candidate); err != nil {
 				if s.log.Warnf != nil {
-					s.log.Warnf("rotation peer %s update to %v failed: %v", p.key, candidate, err)
+					s.log.Warnf(logPrefix+"update to %v failed: %v", p.name, candidate, err)
 				}
 				p.failureReason = "update failure"
 				continue
 			}
 			if s.log.Infof != nil {
-				s.log.Infof("rotation peer %s switched from %v to %v: %s", p.key, p.applied, candidate, p.failureReason)
+				s.log.Infof(logPrefix+"switched from %v to %v: %s", p.name, p.applied, candidate, p.failureReason)
 			}
 			p.applied = candidate
 			p.warnedProbeStart = false
@@ -201,7 +222,7 @@ func (p *rotationPeer) probeOnce(deadline time.Time) probeOutcome {
 		// Keep the normal miss deadline for a local start error, but warn
 		// only once while this endpoint stays applied.
 		if !p.warnedProbeStart && s.log.Warnf != nil {
-			s.log.Warnf("rotation peer %s could not start probe via %v: %v", p.key, p.applied, err)
+			s.log.Warnf(logPrefix+"could not start probe via %v: %v", p.name, p.applied, err)
 			p.warnedProbeStart = true
 		}
 		replies = nil

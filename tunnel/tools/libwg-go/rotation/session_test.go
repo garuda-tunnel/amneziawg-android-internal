@@ -290,7 +290,7 @@ func TestThreeMissesStartTrialAndRejectRetiredReply(t *testing.T) {
 		h.noProbeOrUpdate()
 		h.at(45 * time.Second)
 		h.update(p, engineB)
-		h.expectLog("INFO", h.infos, p.PublicKeyHex, engineA.String(), engineB.String(), "probe failure")
+		h.expectLog("INFO", h.infos, peerName(p.PublicKeyHex), " - Rotation: ", engineA.String(), engineB.String(), "probe failure")
 		first := h.takeProbe(p, engineB, 45*time.Second)
 		checkRetired(t, stale)
 		// Even the permissive fake cannot deliver this message to the new trial.
@@ -417,7 +417,7 @@ func TestProbeStartErrorWarnsOncePerAddress(t *testing.T) {
 		for _, endpoint := range []netip.AddrPort{engineA, engineB} {
 			start := h.clock.Now().Sub(engineEpoch)
 			h.takeProbe(p, endpoint, start)
-			h.expectLog("WARN", h.warns, p.PublicKeyHex, endpoint.String(), probeErr.Error())
+			h.expectLog("WARN", h.warns, peerName(p.PublicKeyHex), " - Rotation: ", endpoint.String(), probeErr.Error())
 			for _, offset := range []time.Duration{10 * time.Second, 15 * time.Second} {
 				h.at(start + offset - time.Nanosecond)
 				h.noProbeOrUpdate()
@@ -431,7 +431,7 @@ func TestProbeStartErrorWarnsOncePerAddress(t *testing.T) {
 			if endpoint == engineA {
 				h.at(start + 20*time.Second)
 				h.update(p, engineB)
-				h.expectLog("INFO", h.infos, p.PublicKeyHex, engineA.String(), engineB.String(), "probe failure")
+				h.expectLog("INFO", h.infos, peerName(p.PublicKeyHex), " - Rotation: ", engineA.String(), engineB.String(), "probe failure")
 			}
 		}
 	})
@@ -457,8 +457,8 @@ func TestApplyFailureDoesNotProbeFailedCandidate(t *testing.T) {
 		h.update(p, engineC)
 		h.takeProbe(p, engineC, 20*time.Second)
 		h.noProbeOrUpdate()
-		h.expectLog("INFO", h.infos, p.PublicKeyHex, engineA.String(), engineC.String(), "update failure")
-		h.expectLog("WARN", h.warns, p.PublicKeyHex, engineB.String(), "endpoint rejected")
+		h.expectLog("INFO", h.infos, peerName(p.PublicKeyHex), " - Rotation: ", engineA.String(), engineC.String(), "update failure")
+		h.expectLog("WARN", h.warns, peerName(p.PublicKeyHex), " - Rotation: ", engineB.String(), "endpoint rejected")
 		h.noLogs()
 	})
 }
@@ -723,12 +723,12 @@ func TestResolutionWithNoFreshCandidatesRestartsAtFirstAddress(t *testing.T) {
 				h.missThree(p, engineA, 0)
 				h.at(20 * time.Second)
 				h.update(p, engineB)
-				h.expectLog("INFO", h.infos, p.PublicKeyHex, engineA.String(), engineB.String(), "probe failure")
+				h.expectLog("INFO", h.infos, peerName(p.PublicKeyHex), " - Rotation: ", engineA.String(), engineB.String(), "probe failure")
 				h.missThree(p, engineB, 20*time.Second)
 				h.noLogs()
 				at := 40 * time.Second
 				h.at(at)
-				h.expectLog("WARN", h.warns, p.PublicKeyHex, "failed a full candidate round")
+				h.expectLog("WARN", h.warns, peerName(p.PublicKeyHex), " - Rotation: ", "failed a full candidate round")
 				req := h.request(p)
 				h.noLogs()
 				if result == "empty" {
@@ -740,13 +740,13 @@ func TestResolutionWithNoFreshCandidatesRestartsAtFirstAddress(t *testing.T) {
 					at += 8 * time.Second
 					h.at(at)
 				}
-				h.expectLog("WARN", h.warns, p.PublicKeyHex, "no fresh IPv4 candidates")
+				h.expectLog("WARN", h.warns, peerName(p.PublicKeyHex), " - Rotation: ", "no fresh IPv4 candidates")
 				h.noLogs()
 				h.at(at + 5*time.Second - time.Nanosecond)
 				h.noProbeOrUpdate()
 				h.at(at + 5*time.Second)
 				h.update(p, engineA)
-				h.expectLog("INFO", h.infos, p.PublicKeyHex, engineB.String(), engineA.String(), "probe failure")
+				h.expectLog("INFO", h.infos, peerName(p.PublicKeyHex), " - Rotation: ", engineB.String(), engineA.String(), "probe failure")
 				h.takeProbe(p, engineA, at+5*time.Second)
 				h.noProbeOrUpdate()
 				h.noLogs()
