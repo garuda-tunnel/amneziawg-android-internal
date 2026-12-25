@@ -35,6 +35,7 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 
 import static org.junit.Assert.assertEquals;
@@ -248,12 +249,16 @@ public class GoBackendSessionTest {
     @Test
     public void startupUapiAppliesTheFirstNativeCandidate() throws Exception {
         final Fixture f = new Fixture();
-        final InetAddress[] answer = new InetAddress[GoBackendSession.MAX_CANDIDATES];
-        for (int i = 0; i < answer.length; ++i)
-            answer[i] = ip(192, 0, 2, i + 1);
+        // Each later lookup answers a disjoint set, so a UAPI address resolved apart from the plan
+        // can never equal the plan's first candidate.
+        final AtomicInteger lookups = new AtomicInteger();
         f.startupDns = host -> {
             assertEquals("vpn.example.com", host);
-            return answer.clone();
+            final int base = lookups.getAndIncrement() == 0 ? 1 : 101;
+            final InetAddress[] answer = new InetAddress[GoBackendSession.MAX_CANDIDATES];
+            for (int i = 0; i < answer.length; ++i)
+                answer[i] = ip(192, 0, 2, base + i);
+            return answer;
         };
         final ThreadPoolExecutor pool = GoBackendSession.Owner.newDnsExecutor();
         final GoBackendSession.Owner owner = new GoBackendSession.Owner(f.nativeCalls, f.resolver,
@@ -269,7 +274,10 @@ public class GoBackendSessionTest {
             final String[] row = f.nativeCalls.spec.split("\\n")[1].split("\\t");
             assertEquals(f.peerA.toHex(), row[0]);
             final List<String> nativeCandidates = List.of(row[3].split(","));
-            assertEquals(answer.length, new HashSet<>(nativeCandidates).size());
+            final Set<String> firstAnswer = new HashSet<>();
+            for (int i = 1; i <= GoBackendSession.MAX_CANDIDATES; ++i)
+                firstAnswer.add("192.0.2." + i + ":51820");
+            assertEquals(firstAnswer, new HashSet<>(nativeCandidates));
             assertEquals(nativeCandidates, owner.current().candidates().get(f.peerA));
             assertEquals(List.of("endpoint=" + nativeCandidates.get(0)), f.activatedUapis.get(0).lines()
                     .filter(line -> line.startsWith("endpoint=")).toList());
