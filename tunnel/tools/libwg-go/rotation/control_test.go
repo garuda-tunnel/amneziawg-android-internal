@@ -196,7 +196,10 @@ func TestControlStopQuiescesBeforeClosingPump(t *testing.T) {
 		if rows, live := c.Poll(); rows != "" || live {
 			t.Errorf("poll during stop = (%q, %t), want empty and inactive", rows, live)
 		}
-		c.Reset() // must neither block nor reach the stopping session
+		// Reach is covered by the live check above (the same guard as Submit and Reset):
+		// the session was cleared under the lock, so Reset finds nothing to reset.
+		// Block is covered by synctest, which fails a deadlock as "all goroutines are asleep".
+		c.Reset()
 		select {
 		case err := <-results:
 			t.Fatalf("Stop returned before peer cancellation: %v", err)

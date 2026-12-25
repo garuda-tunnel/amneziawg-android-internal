@@ -73,7 +73,7 @@ internal class TunnelOperations(private val backendDispatcher: CoroutineDispatch
         reset: suspend (Tunnel) -> Unit,
         restart: suspend (Tunnel, Config) -> Unit,
     ) {
-        if (withContext(backendDispatcher) { backend.getState(tunnel) } != Tunnel.State.UP)
+        if (readStateLocked(backend, tunnel) != Tunnel.State.UP)
             return
         val config = selectConfig(tunnel)
         // Only the Go backend can run a configuration with a probe.

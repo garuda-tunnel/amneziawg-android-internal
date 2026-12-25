@@ -188,7 +188,11 @@ class TunnelManagerTest {
         assertSame(replacementConfig, fixture.store.load("vpn"))
     }
 
-    /** A detail refresh reads the backend once; a passive property read never starts a fetch. */
+    /**
+     * A passive read never starts a fetch, and one refresh reads the backend exactly once.
+     * "Never fetches" is observed through the host stub of `applicationScope`, which throws when
+     * a getter reaches it; the fixture cannot observe a launched coroutine directly.
+     */
     @Test
     fun statisticsRefreshFetchesOnceAndPassiveReadsNever() = runBlocking {
         val fixture = Fixture(this)
@@ -204,6 +208,7 @@ class TunnelManagerTest {
         assertEquals(1, fixture.backend.statisticsReads)
 
         fixture.backend.elapsedMillis += STALE_AFTER_MILLIS
+        assertEquals(1, fixture.backend.statisticsReads)
         assertNotSame(first, tunnel.getStatisticsAsync())
         assertEquals(2, fixture.backend.statisticsReads)
     }
@@ -245,6 +250,27 @@ class TunnelManagerTest {
         fixture.manager.delete(tunnel)
         assertNull(fixture.manager.lastUsedTunnel)
         assertEquals(listOf("vpn", null, "renamed", null, "renamed", null), fixture.lastUsedWrites)
+    }
+
+    /**
+     * A store failure while renaming an UP tunnel must publish the backend state read back after
+     * the failure, not a forced UP: the tunnel was taken DOWN before the rename and the failure
+     * path does not restart it, so a forced UP would show a tunnel as running that is not.
+     */
+    @Test
+    fun managerFailedRenameKeepsTheNameAndPublishesTheBackendState() = runBlocking {
+        val fixture = Fixture(this)
+        val tunnel = fixture.manager.create("vpn", config)
+        fixture.manager.setTunnelState(tunnel, UP)
+        fixture.store.failRename = true
+
+        assertTrue(runCatching { fixture.manager.setTunnelName(tunnel, "renamed") }.exceptionOrNull() is ConfigWriteFailed)
+
+        assertEquals("vpn", tunnel.name)
+        assertEquals(DOWN, fixture.backend.state)
+        assertEquals(DOWN, tunnel.state)
+        assertEquals(emptySet<String>(), fixture.saved)
+        assertEquals(setOf("vpn"), fixture.store.enumerate())
     }
 
     /** A deleted object cannot remove the file of a different profile with the same name. */
@@ -330,6 +356,7 @@ class TunnelManagerTest {
             private set
         var failSave = false
         var failDelete = false
+        var failRename = false
         override fun create(name: String, config: Config): Config {
             check(files.putIfAbsent(name, config) == null)
             return config
@@ -341,7 +368,11 @@ class TunnelManagerTest {
         }
         override fun enumerate(): Set<String> = files.keys.toSet()
         override fun load(name: String): Config = files.getValue(name)
-        override fun rename(name: String, replacement: String) { create(replacement, files.getValue(name)); delete(name) }
+        override fun rename(name: String, replacement: String) {
+            if (failRename)
+                throw ConfigWriteFailed()
+            create(replacement, files.getValue(name)); delete(name)
+        }
         override fun save(name: String, config: Config): Config {
             saves = true
             if (failSave)

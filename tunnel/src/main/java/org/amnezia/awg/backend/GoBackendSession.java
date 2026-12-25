@@ -303,7 +303,7 @@ final class GoBackendSession {
         }
 
         /** Request a deferred stop of the captured service, vetoed by any replacement. */
-        void requestServiceStop(final GoBackendSession session) {
+        private void requestServiceStop(final GoBackendSession session) {
             serviceStopper.accept(session.serviceToken, () -> {
                 synchronized (lock) {
                     return active == null || active.serviceToken != session.serviceToken;
