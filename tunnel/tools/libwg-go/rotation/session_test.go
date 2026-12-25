@@ -862,3 +862,53 @@ func TestNetworkResetRetiresPendingWork(t *testing.T) {
 		})
 	})
 }
+
+// A reset that interrupts the retry probe of the applied endpoint must retry
+// that endpoint again instead of restarting the round at the first candidate.
+func TestResetDuringRetryKeepsAppliedEndpoint(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := enginePeer(1, engineA, engineB, engineC)
+		h := startEngine(t, nil, p)
+		h.missThree(p, engineA, 0)
+		h.at(20 * time.Second)
+		h.update(p, engineB)
+		h.takeProbe(p, engineB, 20*time.Second)
+		h.at(21 * time.Second)
+		h.session.Reset()
+		synctest.Wait()
+		retry := h.takeProbe(p, engineB, 21*time.Second)
+		h.at(22 * time.Second)
+		h.session.Reset()
+		synctest.Wait()
+		checkRetired(t, retry)
+		h.takeProbe(p, engineB, 22*time.Second)
+		h.noProbeOrUpdate()
+	})
+}
+
+// A reset while a failed round waits for resolution or backoff gives no verdict
+// on the applied endpoint, so the next round probes it again before the others.
+func TestResetAfterFailedRoundRetriesAppliedEndpoint(t *testing.T) {
+	for _, resolve := range []bool{true, false} {
+		t.Run(map[bool]string{true: "awaiting resolution", false: "backing off"}[resolve], func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				p := enginePeer(1, engineA, engineB)
+				p.Resolve = resolve
+				h := startEngine(t, nil, p)
+				h.missThree(p, engineA, 0)
+				h.at(20 * time.Second)
+				h.update(p, engineB)
+				h.missThree(p, engineB, 20*time.Second)
+				h.at(40 * time.Second)
+				if resolve {
+					h.request(p)
+				}
+				h.at(42 * time.Second)
+				h.session.Reset()
+				synctest.Wait()
+				h.takeProbe(p, engineB, 42*time.Second)
+				h.noProbeOrUpdate()
+			})
+		})
+	}
+}

@@ -61,35 +61,45 @@ public final class GoBackend implements Backend.LiveConfig {
     @Nullable private static volatile AlwaysOnCallback alwaysOnCallback;
     private final ScheduledThreadPoolExecutor scheduler = new ScheduledThreadPoolExecutor(3);
     private final GoBackendSession.Owner sessions;
-    private final BooleanSupplier prepareVpn;
-    private final FreshStart startFresh;
-    private final LiveReplacement replace;
+    private final Platform platform;
     @Nullable private volatile StatusCallback statusCallback;
 
-    interface FreshStart {
-        void start(Tunnel tunnel, Config config) throws Exception;
+    /**
+     * The Android VPN service and JNI activation calls behind the backend's session policy.
+     * Service tokens are {@link VpnService} instances in production.
+     */
+    interface Platform {
+        /** Returns whether the app already holds VPN consent. */
+        boolean prepareVpn();
+
+        /** Starts the VPN service if needed and returns its token. */
+        Object startService() throws Exception;
+
+        /** Registers a pending session with the live service generation behind {@code service}. */
+        GoBackendSession register(Object service, GoBackendSession.Owner owner, Tunnel tunnel, Config config);
+
+        /** Throws if the service generation was destroyed. */
+        void checkAlive(Object service);
+
+        /**
+         * Establishes the TUN for {@code config} on {@code service}, turns the native device on and
+         * protects its sockets.
+         *
+         * @return the native handle, which the caller owns
+         */
+        int activate(Object service, Tunnel tunnel, Config config, String uapi, boolean rotating) throws Exception;
     }
 
-    interface LiveReplacement {
-        /** Null means the original session was no longer current when replacement was requested. */
-        @Nullable State replace(GoBackendSession original, Tunnel tunnel, Config config) throws Exception;
-    }
-
-    /** Allows the state routes to run independently of Android and JNI. */
-    GoBackend(final GoBackendSession.Owner sessions, final BooleanSupplier prepareVpn,
-              final FreshStart startFresh, final LiveReplacement replace) {
+    /** Composes the backend from its session owner and the Android and JNI boundary it drives. */
+    GoBackend(final GoBackendSession.Owner sessions, final Platform platform) {
         this.sessions = sessions;
-        this.prepareVpn = prepareVpn;
-        this.startFresh = startFresh;
-        this.replace = replace;
+        this.platform = platform;
     }
 
     /** Creates a backend which owns the shared poll scheduler and DNS workers. */
     public GoBackend(final Context context) {
         SharedLibraryLoader.loadSharedLibrary(context, "wg-go");
-        prepareVpn = () -> VpnService.prepare(context) == null;
-        startFresh = (tunnel, config) -> startOnce(getOrStartService(context), tunnel, config);
-        replace = this::replaceLiveSession;
+        platform = new AndroidPlatform(context);
         scheduler.setRemoveOnCancelPolicy(true);
         final Handler main = new Handler(Looper.getMainLooper());
         sessions = new GoBackendSession.Owner(new NativeCalls(),
@@ -118,6 +128,14 @@ public final class GoBackend implements Backend.LiveConfig {
     @Override
     public State getState(final Tunnel tunnel) {
         return currentSession(tunnel) == null ? State.DOWN : State.UP;
+    }
+
+    /** Returns the config of this exact tunnel's published session. */
+    @Override
+    @Nullable
+    public Config getActiveConfig(final Tunnel tunnel) {
+        final GoBackendSession session = currentSession(tunnel);
+        return session == null ? null : session.config();
     }
 
     /** Returns a statistics snapshot valid only while its source session is current. */
@@ -259,15 +277,15 @@ public final class GoBackend implements Backend.LiveConfig {
             if (config == null)
                 throw new BackendException(Reason.TUNNEL_MISSING_CONFIG);
             if (original != null) {
-                final State result = replace.replace(original, tunnel, config);
+                final State result = replaceLiveSession(original, tunnel, config);
                 if (result != null)
                     return result;
                 if (sessions.current() != null)
                     return State.DOWN;
             }
-            if (!prepareVpn.getAsBoolean())
+            if (!platform.prepareVpn())
                 throw new BackendException(Reason.VPN_NOT_AUTHORIZED);
-            startFresh.start(tunnel, config);
+            startOnce(platform.startService(), tunnel, config);
         } else if (wasUp) {
             sessions.closeAndRequestServiceStop(original);
         }
@@ -279,10 +297,11 @@ public final class GoBackend implements Backend.LiveConfig {
         final GoBackendSession original = sessions.current();
         if (original == null || original.tunnel() != tunnel)
             return State.DOWN;
-        final State result = replace.replace(original, tunnel, config);
+        final State result = replaceLiveSession(original, tunnel, config);
         return result != null ? result : State.DOWN;
     }
 
+    /** Null means the original session was no longer current when replacement was requested. */
     @Nullable private State replaceLiveSession(final GoBackendSession original, final Tunnel tunnel,
                                                final Config config) throws Exception {
         try {
@@ -291,7 +310,7 @@ public final class GoBackend implements Backend.LiveConfig {
             if (sessions.current() == null) {
                 try {
                     // Rollback cannot reclaim the VPN slot or start a new service.
-                    startOnce((VpnService) original.serviceToken(), original.tunnel(), original.config());
+                    startOnce(original.serviceToken(), original.tunnel(), original.config());
                 } catch (final Exception rollback) {
                     failure.addSuppressed(rollback);
                 }
@@ -300,27 +319,12 @@ public final class GoBackend implements Backend.LiveConfig {
         }
     }
 
-    private VpnService getOrStartService(final Context context) throws Exception {
-        final GoBackendServices.Pending<VpnService> serviceFuture = SERVICES.pending();
-        if (serviceFuture.peek() == null) {
-            Log.d(TAG, "Requesting to start VpnService");
-            context.startService(new Intent(context, VpnService.class));
-        }
-        try {
-            return serviceFuture.get();
-        } catch (final TimeoutException e) {
-            final Exception failure = new BackendException(Reason.UNABLE_TO_START_VPN);
-            failure.initCause(e);
-            throw failure;
-        }
-    }
-
-    private void startOnce(final VpnService service, final Tunnel tunnel, final Config config) throws Exception {
-        sessions.completeStartup(service.register(this, tunnel, config), this::startRegistered);
+    private void startOnce(final Object service, final Tunnel tunnel, final Config config) throws Exception {
+        sessions.completeStartup(platform.register(service, sessions, tunnel, config), this::startRegistered);
     }
 
     private void startRegistered(final GoBackendSession session) throws Exception {
-        final VpnService service = (VpnService) session.serviceToken();
+        final Object service = session.serviceToken();
         final Config config = session.config();
         Log.i(TAG, "Bringing tunnel " + session.tunnel().getName() + " UP");
         final boolean rotating = config.hasEndpointRotationProbe();
@@ -339,8 +343,10 @@ public final class GoBackend implements Backend.LiveConfig {
         }
         final Map<Peer, InetEndpoint> resolved = resolveOrdinaryEndpoints(budget, config, plans);
         final String uapi = config.toAwgUserspaceStringWithResolvedEndpoints(selected, resolved);
-        service.checkAlive();
-        activate(service, session, uapi, rotating);
+        platform.checkAlive(service);
+        final int handle = platform.activate(service, session.tunnel(), config, uapi, rotating);
+        if (!sessions.attachHandle(session, handle))
+            throw new IllegalStateException("VPN session stopped during activation");
         if (rotating) {
             final Inet4Address source = config.getInterface().getAddresses().stream()
                     .map(InetNetwork::getAddress).filter(Inet4Address.class::isInstance)
@@ -351,61 +357,100 @@ public final class GoBackend implements Backend.LiveConfig {
             throw new IllegalStateException("VPN session stopped during startup");
     }
 
-    private void activate(final VpnService service, final GoBackendSession session, final String uapi,
-                          final boolean rotating) throws Exception {
-        final Config config = session.config();
-        final Tunnel tunnel = session.tunnel();
-        final VpnService.Builder builder = service.getBuilder();
-        builder.setSession(tunnel.getName());
-        for (final String application : config.getInterface().getExcludedApplications())
-            builder.addDisallowedApplication(application);
-        for (final String application : config.getInterface().getIncludedApplications())
-            builder.addAllowedApplication(application);
-        for (final InetNetwork address : config.getInterface().getAddresses())
-            builder.addAddress(address.getAddress(), address.getMask());
-        for (final InetAddress address : config.getInterface().getDnsServers())
-            builder.addDnsServer(address.getHostAddress());
-        for (final String domain : config.getInterface().getDnsSearchDomains())
-            builder.addSearchDomain(domain);
+    private static final class AndroidPlatform implements Platform {
+        private final Context context;
 
-        boolean sawDefaultRoute = false;
-        for (final Peer peer : config.getPeers()) {
-            for (final InetNetwork address : peer.getAllowedIps()) {
-                if (address.getMask() == 0)
-                    sawDefaultRoute = true;
-                builder.addRoute(address.getAddress(), address.getMask());
+        private AndroidPlatform(final Context context) {
+            this.context = context;
+        }
+
+        @Override
+        public boolean prepareVpn() {
+            return VpnService.prepare(context) == null;
+        }
+
+        @Override
+        public Object startService() throws Exception {
+            final GoBackendServices.Pending<VpnService> serviceFuture = SERVICES.pending();
+            if (serviceFuture.peek() == null) {
+                Log.d(TAG, "Requesting to start VpnService");
+                context.startService(new Intent(context, VpnService.class));
             }
-        }
-        // Keep the original kill-switch behavior.
-        if (!(sawDefaultRoute && config.getPeers().size() == 1)) {
-            builder.allowFamily(OsConstants.AF_INET);
-            builder.allowFamily(OsConstants.AF_INET6);
-        }
-        builder.setMtu(config.getInterface().getMtu().orElse(1280));
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
-            builder.setMetered(false);
-        service.setUnderlyingNetworks(null);
-        builder.setBlocking(true);
-        try (final ParcelFileDescriptor tun = builder.establish()) {
-            if (tun == null)
-                throw new BackendException(Reason.TUN_CREATION_ERROR);
-            Log.d(TAG, "Go backend " + awgVersion());
-            final int handle = awgTurnOn(tunnel.getName(), tun.detachFd(), uapi, rotating);
-            if (handle < 0)
-                throw new BackendException(Reason.GO_ACTIVATION_ERROR_CODE, handle);
-            // Startup still owns handle cleanup; native protection pins its transport sockets.
             try {
-                awgProtectSockets(handle, service);
-            } catch (final RuntimeException | Error failure) {
-                try {
-                    awgTurnOff(handle);
-                } catch (final RuntimeException | Error cleanup) {
-                    failure.addSuppressed(cleanup);
-                }
+                return serviceFuture.get();
+            } catch (final TimeoutException e) {
+                final Exception failure = new BackendException(Reason.UNABLE_TO_START_VPN);
+                failure.initCause(e);
                 throw failure;
             }
-            if (!sessions.attachHandle(session, handle))
-                throw new IllegalStateException("VPN session stopped during activation");
+        }
+
+        @Override
+        public GoBackendSession register(final Object service, final GoBackendSession.Owner owner,
+                                         final Tunnel tunnel, final Config config) {
+            return ((VpnService) service).generation.register(owner, tunnel, config);
+        }
+
+        @Override
+        public void checkAlive(final Object service) {
+            ((VpnService) service).generation.checkAlive();
+        }
+
+        @Override
+        public int activate(final Object service, final Tunnel tunnel, final Config config, final String uapi,
+                            final boolean rotating) throws Exception {
+            final VpnService vpn = (VpnService) service;
+            final VpnService.Builder builder = vpn.getBuilder();
+            builder.setSession(tunnel.getName());
+            for (final String application : config.getInterface().getExcludedApplications())
+                builder.addDisallowedApplication(application);
+            for (final String application : config.getInterface().getIncludedApplications())
+                builder.addAllowedApplication(application);
+            for (final InetNetwork address : config.getInterface().getAddresses())
+                builder.addAddress(address.getAddress(), address.getMask());
+            for (final InetAddress address : config.getInterface().getDnsServers())
+                builder.addDnsServer(address.getHostAddress());
+            for (final String domain : config.getInterface().getDnsSearchDomains())
+                builder.addSearchDomain(domain);
+
+            boolean sawDefaultRoute = false;
+            for (final Peer peer : config.getPeers()) {
+                for (final InetNetwork address : peer.getAllowedIps()) {
+                    if (address.getMask() == 0)
+                        sawDefaultRoute = true;
+                    builder.addRoute(address.getAddress(), address.getMask());
+                }
+            }
+            // Keep the original kill-switch behavior.
+            if (!(sawDefaultRoute && config.getPeers().size() == 1)) {
+                builder.allowFamily(OsConstants.AF_INET);
+                builder.allowFamily(OsConstants.AF_INET6);
+            }
+            builder.setMtu(config.getInterface().getMtu().orElse(1280));
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
+                builder.setMetered(false);
+            vpn.setUnderlyingNetworks(null);
+            builder.setBlocking(true);
+            try (final ParcelFileDescriptor tun = builder.establish()) {
+                if (tun == null)
+                    throw new BackendException(Reason.TUN_CREATION_ERROR);
+                Log.d(TAG, "Go backend " + awgVersion());
+                final int handle = awgTurnOn(tunnel.getName(), tun.detachFd(), uapi, rotating);
+                if (handle < 0)
+                    throw new BackendException(Reason.GO_ACTIVATION_ERROR_CODE, handle);
+                // Startup still owns handle cleanup; native protection pins its transport sockets.
+                try {
+                    awgProtectSockets(handle, vpn);
+                } catch (final RuntimeException | Error failure) {
+                    try {
+                        awgTurnOff(handle);
+                    } catch (final RuntimeException | Error cleanup) {
+                        failure.addSuppressed(cleanup);
+                    }
+                    throw failure;
+                }
+                return handle;
+            }
         }
     }
 
@@ -435,10 +480,6 @@ public final class GoBackend implements Backend.LiveConfig {
             return new Builder();
         }
 
-        private void checkAlive() {
-            generation.checkAlive();
-        }
-
         @Keep
         private void protectSockets(final int v4, final int v6) {
             GoBackendStartup.protectSockets(v4, v6, this::protect, warning -> Log.w(TAG, warning));
@@ -447,10 +488,6 @@ public final class GoBackend implements Backend.LiveConfig {
         private void scheduleStopIfIdle(final ScheduledExecutorService scheduler, final Executor callbacks,
                                         final BooleanSupplier idle) {
             generation.scheduleStopIfIdle(scheduler, callbacks, idle, this::stopSelf);
-        }
-
-        private GoBackendSession register(final GoBackend backend, final Tunnel tunnel, final Config config) {
-            return generation.register(backend.sessions, tunnel, config);
         }
 
         @Override

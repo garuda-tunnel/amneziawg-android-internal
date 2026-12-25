@@ -70,7 +70,7 @@ class ObservableTunnel internal constructor(
         if (status != this.connectionStatus) {
             this.connectionStatus = status
             notifyPropertyChanged(BR.connectionStatus)
-            manager.writeLog { Log.d(TAG, "Connection status changed for $name: $status") }
+            Log.d(TAG, "Connection status changed for $name: $status")
         }
         return status
     }

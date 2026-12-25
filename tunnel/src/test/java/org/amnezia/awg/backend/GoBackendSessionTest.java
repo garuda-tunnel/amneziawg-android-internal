@@ -38,6 +38,7 @@ import java.util.function.Supplier;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNotSame;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
@@ -48,8 +49,8 @@ import static org.junit.Assert.fail;
 public class GoBackendSessionTest {
     private static final int OLD_HANDLE = 7;
     private static final int NEW_HANDLE = 8;
+    private static final int ROLLBACK_HANDLE = 9;
     private static final String OLD_A = "192.0.2.1:51820";
-    private static final String OLD_B = "192.0.2.2:51820";
     private static final String NEW_A = "198.51.100.1:51820";
     private static final String NEW_B = "198.51.100.2:51820";
 
@@ -126,28 +127,36 @@ public class GoBackendSessionTest {
         assertNull(f.owner.current());
         assertEquals(List.of(Tunnel.State.UP, Tunnel.State.DOWN), tunnel.states);
         final List<String> calls = new ArrayList<>();
-        final GoBackend backend = f.stateBackend(calls, () -> fail("Save attempted a live replacement"));
+        final GoBackend backend = f.backend(calls, (started, config) -> {
+            throw new AssertionError("Save attempted a live replacement");
+        });
         assertEquals(Tunnel.State.DOWN, backend.updateConfigIfUp(tunnel, f.editedConfig));
         assertEquals(List.of(), calls);
         assertEquals(Tunnel.State.DOWN, backend.getState(tunnel));
     }
 
-    /** Explicit UP can prepare and start when the previously observed service retires before replacement. */
+    /** Explicit UP prepares and starts a fresh service once the observed live service has retired. */
     @Test
     public void explicitUpStartsFreshAfterLosingLiveSession() throws Exception {
         final Fixture f = new Fixture();
         final Object service = new Object();
         final TestTunnel tunnel = new TestTunnel();
         f.publish(service, tunnel, OLD_HANDLE);
+        f.generation(service).destroy();
+        f.deliver();
         final List<String> calls = new ArrayList<>();
-        final GoBackend backend = f.stateBackend(calls, () -> f.generation(service).destroy());
+        final GoBackend backend = f.backend(calls, (started, config) -> {
+            assertNotSame(service, started);
+            return NEW_HANDLE;
+        });
 
         assertEquals(Tunnel.State.UP, backend.setState(tunnel, Tunnel.State.UP, f.editedConfig));
         assertEquals(List.of("prepare", "start"), calls);
         assertEquals(NEW_HANDLE, f.owner.current().handle());
+        assertSame(f.editedConfig, f.owner.current().config());
     }
 
-    /** Retiring a replacement that began startup must not cause another prepare or start. */
+    /** Retiring a replacement during its startup must not cause another prepare or start. */
     @Test
     public void explicitUpDoesNotRestartRetiredReplacement() throws Exception {
         final Fixture f = new Fixture();
@@ -155,18 +164,50 @@ public class GoBackendSessionTest {
         final TestTunnel tunnel = new TestTunnel();
         f.publish(service, tunnel, OLD_HANDLE);
         final List<String> calls = new ArrayList<>();
-        final GoBackend backend = new GoBackend(f.owner, () -> calls.add("prepare"),
-                (requestedTunnel, config) -> calls.add("start"),
-                (original, requestedTunnel, config) -> f.owner.replaceCurrent(original, requestedTunnel, config, pending -> {
-                    assertTrue(f.owner.attachHandle(pending, NEW_HANDLE));
-                    assertTrue(f.owner.publish(pending));
-                    f.generation(service).destroy();
-                }));
+        final GoBackend backend = f.backend(calls, (started, config) -> {
+            f.generation(service).destroy();
+            return NEW_HANDLE;
+        });
 
-        assertEquals(Tunnel.State.DOWN, backend.setState(tunnel, Tunnel.State.UP, f.editedConfig));
+        final IllegalStateException failure = assertThrows(IllegalStateException.class,
+                () -> backend.setState(tunnel, Tunnel.State.UP, f.editedConfig));
+
+        assertEquals("rollback cannot register on the destroyed service", 1, failure.getSuppressed().length);
         assertEquals(List.of(), calls);
         assertEquals(Tunnel.State.DOWN, backend.getState(tunnel));
         assertEquals(List.of(OLD_HANDLE, NEW_HANDLE), f.nativeCalls.handlesClosed);
+    }
+
+    /** A failed live edit restarts the original config on the original service without a fresh start. */
+    @Test
+    public void failedLiveEditRollsBackToOriginalConfigOnSameService() throws Exception {
+        final Fixture f = new Fixture();
+        final Object service = new Object();
+        final TestTunnel tunnel = new TestTunnel();
+        f.publish(service, tunnel, OLD_HANDLE);
+        final BackendException rejected = new BackendException(BackendException.Reason.TUN_CREATION_ERROR);
+        final List<Config> activated = new ArrayList<>();
+        final List<String> calls = new ArrayList<>();
+        final GoBackend backend = f.backend(calls, (started, config) -> {
+            assertSame(service, started);
+            activated.add(config);
+            if (config == f.editedConfig)
+                throw rejected;
+            return ROLLBACK_HANDLE;
+        });
+
+        assertSame(rejected, assertThrows(BackendException.class,
+                () -> backend.setState(tunnel, Tunnel.State.UP, f.editedConfig)));
+
+        assertEquals(List.of(f.editedConfig, f.config), activated);
+        assertEquals(List.of(), calls);
+        final GoBackendSession restored = f.owner.current();
+        assertNotNull(restored);
+        assertSame(service, restored.serviceToken());
+        assertSame(f.config, restored.config());
+        assertEquals(ROLLBACK_HANDLE, restored.handle());
+        assertEquals(Tunnel.State.UP, backend.getState(tunnel));
+        assertEquals(List.of(OLD_HANDLE), f.nativeCalls.handlesClosed);
     }
 
     /** An edit of a live session starts a pending replacement on the same service. */
@@ -801,19 +842,16 @@ public class GoBackendSessionTest {
         assertEquals(List.of(NEW_A), session.candidates().get(f.peerA));
     }
 
-    /** The native start header carries only the probe source, followed by the peer row. */
+    /** A network-change hint reaches native rotation only once the rotating session is published. */
     @Test
-    public void usesExactNativeStartWireFormat() throws Exception {
+    public void resetRotationWaitsForPublication() throws Exception {
         final Fixture f = new Fixture();
         final GoBackendSession session = f.begin(new Object(), new TestTunnel(), OLD_HANDLE);
-        final GoBackendSession.PeerPlan literal = new GoBackendSession.PeerPlan(
-                InetEndpoint.parse("192.0.2.2:51820"), f.planB.target(), f.planB.initialCandidates());
 
-        session.enableRotation(ip(10, 0, 0, 1), Map.of(f.peerB, literal));
+        session.enableRotation(ip(10, 0, 0, 1), Map.of(f.peerB, f.planB));
         assertFalse(session.resetRotation());
         assertTrue(f.owner.publish(session));
         assertTrue(session.resetRotation());
-        assertEquals("10.0.0.1\n" + f.peerB.toHex() + "\t10.0.0.3\t0\t" + OLD_B + "\n", f.nativeCalls.spec);
         assertEquals(List.of(OLD_HANDLE), f.nativeCalls.resets);
     }
 
@@ -851,6 +889,11 @@ public class GoBackendSessionTest {
     }
 
     private record Submission(int handle, String key, long token, String endpoints) { }
+
+    @FunctionalInterface
+    private interface Activation {
+        int activate(Object service, Config config) throws Exception;
+    }
 
     private static final class Fixture {
         private final ManualScheduler scheduler = new ManualScheduler();
@@ -891,13 +934,20 @@ public class GoBackendSessionTest {
 
         private Fixture() throws Exception { }
 
-        private GoBackend stateBackend(final List<String> calls, final Runnable beforeReplace) {
-            return new GoBackend(owner, () -> calls.add("prepare"), (tunnel, config) -> {
-                calls.add("start");
-                publish(new Object(), (TestTunnel) tunnel, NEW_HANDLE);
-            }, (original, tunnel, config) -> {
-                beforeReplace.run();
-                return owner.replaceCurrent(original, tunnel, config, pending -> fail("Retired session reached startup"));
+        /** The real backend policy over fake service generations; {@code activation} replaces TUN and JNI setup. */
+        private GoBackend backend(final List<String> calls, final Activation activation) {
+            return new GoBackend(owner, new GoBackend.Platform() {
+                @Override public boolean prepareVpn() { return calls.add("prepare"); }
+                @Override public Object startService() { calls.add("start"); return new Object(); }
+                @Override public GoBackendSession register(final Object service, final GoBackendSession.Owner sessions,
+                                                           final Tunnel tunnel, final Config config) {
+                    return generation(service).register(sessions, tunnel, config);
+                }
+                @Override public void checkAlive(final Object service) { generation(service).checkAlive(); }
+                @Override public int activate(final Object service, final Tunnel tunnel, final Config config,
+                                              final String uapi, final boolean rotating) throws Exception {
+                    return activation.activate(service, config);
+                }
             });
         }
 
@@ -948,7 +998,6 @@ public class GoBackendSessionTest {
         private final List<Submission> submissions = new ArrayList<>();
         private final List<Integer> resets = new ArrayList<>();
         private final Map<Key, Long> requests = new HashMap<>();
-        private String spec = "";
         private int result;
         private Runnable onReset = () -> { };
         private Supplier<String> readConfig = () -> "last_handshake_time_sec=123\n";
@@ -965,7 +1014,7 @@ public class GoBackendSessionTest {
 
         @Override public void turnOff(final int handle) { handlesClosed.add(handle); }
         @Override public String getConfig(final int handle) { return readConfig.get(); }
-        @Override public int startRotation(final int handle, final String spec) { this.spec = spec; return result; }
+        @Override public int startRotation(final int handle, final String spec) { return result; }
 
         @Override
         public String pollRotationRequests(final int handle) {

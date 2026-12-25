@@ -16,6 +16,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/amnezia-vpn/amneziawg-android/rotation"
 	"github.com/amnezia-vpn/amneziawg-go/v3/conn"
@@ -387,22 +388,44 @@ func TestHandleCloseDrainsQueuedUAPIClients(t *testing.T) {
 	assertGoroutinesExit(t, baseline)
 }
 
-// Family detection reads the pinned StdNetBind's unexported sockets; a rename,
-// retype or change in what Open and Close store there must fail here.
+// Family detection reads the pinned StdNetBind's unexported sockets. Open may
+// create only one family (EAFNOSUPPORT), so each open family's field must hold
+// a socket of that family whose descriptor protection reports for it; a
+// rename, retype, swapped index or change in what Close stores must fail here.
 func TestStdNetBindSocketFieldsTrackOpenFamilies(t *testing.T) {
 	fields, err := stdNetBindLayout()
 	if err != nil {
 		t.Fatal(err)
 	}
-	bind := conn.NewStdNetBind()
-	sockets := reflect.ValueOf(bind).Elem()
+	std := conn.NewStdNetBind()
+	bind := &protectableBind{Bind: std}
 	if _, _, err := bind.Open(0); err != nil {
 		t.Fatal(err)
 	}
-	for _, field := range fields {
-		if sockets.FieldByIndex(field).IsNil() {
-			t.Fatalf("open StdNetBind field %v is nil", field)
+	var protected [2]int
+	bind.withSocketFDs(func(v4, v6 int) { protected = [2]int{v4, v6} })
+	sockets := reflect.ValueOf(std).Elem()
+	opened := 0
+	for family, field := range fields {
+		value := sockets.FieldByIndex(field)
+		if value.IsNil() {
+			if protected[family] != -1 {
+				t.Errorf("family %d: got descriptor %d for an unopened socket; want -1", family, protected[family])
+			}
+			continue
 		}
+		opened++
+		// Unexported fields cannot be read through reflection, only addressed.
+		socket := reflect.NewAt(value.Type(), unsafe.Pointer(value.UnsafeAddr())).Elem().Interface().(*net.UDPConn)
+		if is4 := socket.LocalAddr().(*net.UDPAddr).IP.To4() != nil; is4 != (family == 0) {
+			t.Errorf("family %d field holds a socket bound to %v", family, socket.LocalAddr())
+		}
+		if fd := socketFD(t, socket); protected[family] != fd {
+			t.Errorf("family %d: protection reported descriptor %d; the field's socket is %d", family, protected[family], fd)
+		}
+	}
+	if opened == 0 {
+		t.Fatal("open StdNetBind has no socket in either field")
 	}
 	if err := bind.Close(); err != nil {
 		t.Fatal(err)
@@ -412,6 +435,19 @@ func TestStdNetBindSocketFieldsTrackOpenFamilies(t *testing.T) {
 			t.Fatalf("closed StdNetBind field %v is not nil", field)
 		}
 	}
+}
+
+func socketFD(t *testing.T, socket *net.UDPConn) int {
+	t.Helper()
+	raw, err := socket.SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fd := -1
+	if err := raw.Control(func(f uintptr) { fd = int(f) }); err != nil {
+		t.Fatal(err)
+	}
+	return fd
 }
 
 func TestStdNetBindSocketFieldsRejectOtherLayout(t *testing.T) {
@@ -490,33 +526,31 @@ func TestProtectSurfacesUnrelatedGetterPanic(t *testing.T) {
 	bind.withSocketFDs(func(int, int) {})
 }
 
-// withShutdownWait shortens the teardown bound for one test.
-func withShutdownWait(t *testing.T, wait time.Duration) {
-	previous := shutdownWait
-	shutdownWait = wait
-	t.Cleanup(func() { shutdownWait = previous })
-}
+// agreedTeardownBound is the spec's one-second teardown limit, written out
+// here so that a change to the production shutdownWait fails the timeout tests.
+const agreedTeardownBound = time.Second
 
-// assertTimesOutWithinBound runs wait and expects errTunnelShutdownTimeout no
-// earlier than shutdownWait and well before an unbounded wait would end.
+// assertTimesOutWithinBound runs wait and expects errTunnelShutdownTimeout
+// within [agreedTeardownBound, agreedTeardownBound+timeoutSlack].
 func assertTimesOutWithinBound(t *testing.T, wait func() error) {
 	t.Helper()
+	const timeoutSlack = 500 * time.Millisecond
 	start := time.Now()
 	result := make(chan error, 1)
 	go func() { result <- wait() }()
 	select {
 	case err := <-result:
-		if elapsed := time.Since(start); !errors.Is(err, errTunnelShutdownTimeout) || elapsed < shutdownWait {
-			t.Fatalf("returned %v after %v; want a teardown timeout after %v", err, elapsed, shutdownWait)
+		if elapsed := time.Since(start); !errors.Is(err, errTunnelShutdownTimeout) || elapsed < agreedTeardownBound {
+			t.Fatalf("returned %v after %v; want a teardown timeout after %v", err, elapsed, agreedTeardownBound)
 		}
-	case <-time.After(shutdownWait + time.Second):
-		t.Fatalf("still waiting %v past the %v bound", time.Second, shutdownWait)
+	case <-time.After(agreedTeardownBound + timeoutSlack):
+		t.Fatalf("still waiting %v past the %v bound", timeoutSlack, agreedTeardownBound)
 	}
 }
 
 // A stalled worker must not hold close past the teardown bound.
 func TestHandleCloseTimesOutOnStalledWorker(t *testing.T) {
-	withShutdownWait(t, 50*time.Millisecond)
+	t.Parallel()
 	dev := device.NewDevice(tuntest.NewChannelTUN().TUN(), bindtest.NewChannelBinds()[0],
 		device.NewLogger(device.LogLevelSilent, ""))
 	handle := TunnelHandle{device: dev, workers: new(sync.WaitGroup)}
@@ -527,7 +561,7 @@ func TestHandleCloseTimesOutOnStalledWorker(t *testing.T) {
 
 // A second awgTurnOff waits for the self-close that owns teardown, but only up to the bound.
 func TestWaitTeardownForOtherCloser(t *testing.T) {
-	withShutdownWait(t, 50*time.Millisecond)
+	t.Parallel()
 	t.Run("finished", func(t *testing.T) {
 		done := make(chan struct{})
 		time.AfterFunc(10*time.Millisecond, func() { close(done) })

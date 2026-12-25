@@ -193,25 +193,20 @@ public final class Config {
      * @return the {@code Config} represented as a series of "key=value" lines
      */
     public String toAwgUserspaceString() {
-        return toAwgUserspaceString(Collections.emptyMap());
+        return toAwgUserspaceString(Peer::toAwgUserspaceString);
     }
 
     /**
-     * Serializes the {@code Config} for use with the AmneziaWG cross-platform userspace API, as
-     * {@link #toAwgUserspaceString()} does, but the endpoint of every peer whose public key is in
-     * {@code endpointOverrides} is written as the given numeric IPv4 address with its configured
-     * port instead of the ordinary resolution; see {@link Peer#toAwgUserspaceString(Map)}.
-     * Endpoint rotation uses this to hand amneziawg-go a chosen address without rewriting the
-     * saved endpoint.
+     * Serializes the {@code Config} for the userspace API from DNS answers resolved beforehand,
+     * so serialization does no DNS. A peer whose public key is in {@code endpointOverrides} gets
+     * that numeric IPv4 address with its configured port; endpoint rotation uses this to hand
+     * amneziawg-go a chosen address without rewriting the saved endpoint. Every other peer gets
+     * its endpoint from {@code resolvedEndpoints}, or none if it is absent there.
      *
-     * @param endpointOverrides resolved IPv4 address per peer public key
+     * @param endpointOverrides chosen IPv4 address per peer public key
+     * @param resolvedEndpoints resolved endpoint snapshot per peer
      * @return the {@code Config} represented as a series of "key=value" lines
      */
-    public String toAwgUserspaceString(final Map<Key, Inet4Address> endpointOverrides) {
-        return toAwgUserspaceString(peer -> peer.toAwgUserspaceString(endpointOverrides));
-    }
-
-    /** Serializes the supplied endpoint snapshots without doing DNS during serialization. */
     public String toAwgUserspaceStringWithResolvedEndpoints(final Map<Key, Inet4Address> endpointOverrides,
                                                           final Map<Peer, InetEndpoint> resolvedEndpoints) {
         return toAwgUserspaceString(peer -> peer.toAwgUserspaceString(endpointOverrides,

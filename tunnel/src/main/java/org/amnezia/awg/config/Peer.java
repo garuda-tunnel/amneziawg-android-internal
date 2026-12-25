@@ -221,23 +221,14 @@ public final class Peer {
      * @return the {@code Peer} represented as a series of "key=value" lines
      */
     public String toAwgUserspaceString() {
-        return toAwgUserspaceString(Collections.emptyMap());
+        return toAwgUserspaceString(Collections.emptyMap(), () -> endpoint.flatMap(InetEndpoint::getResolved));
     }
 
     /**
-     * Serializes the {@code Peer} for use with the AmneziaWG cross-platform userspace API, as
-     * {@link #toAwgUserspaceString()} does, but the {@code endpoint} of this peer is written as
-     * the numeric {@code address} from {@code endpointOverrides} (keyed by public key) with the
-     * configured port, instead of the ordinary resolution. Any other key in the map, and a key
-     * whose peer has no {@code Endpoint}, has no effect. The saved endpoint itself is not changed.
-     *
-     * @param endpointOverrides resolved IPv4 address per public key, applied only when present
-     * @return the {@code Peer} represented as a series of "key=value" lines
+     * Serializes as {@link #toAwgUserspaceString()} does, but writes the endpoint as this peer's
+     * entry in {@code endpointOverrides} with the configured port, or else as the supplied
+     * resolution. An override for a peer without an {@code Endpoint} has no effect.
      */
-    public String toAwgUserspaceString(final Map<Key, Inet4Address> endpointOverrides) {
-        return toAwgUserspaceString(endpointOverrides, () -> endpoint.flatMap(InetEndpoint::getResolved));
-    }
-
     String toAwgUserspaceString(final Map<Key, Inet4Address> endpointOverrides,
                                final Supplier<Optional<InetEndpoint>> resolvedEndpoint) {
         final StringBuilder sb = new StringBuilder();

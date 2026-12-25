@@ -114,7 +114,9 @@ public class EndpointRotationConfigTest {
         assertEquals(quick, reparsed.toAwgQuickString());
         final String uapi = config.toAwgUserspaceString();
         assertFalse("Probe must not reach the UAPI:\n" + uapi, uapi.contains("RotationProbe"));
-        assertEquals(uapi, config.toAwgUserspaceString(Map.of()));
+        final Peer peer = config.getPeers().get(0);
+        assertEquals(uapi, config.toAwgUserspaceStringWithResolvedEndpoints(Map.of(),
+                Map.of(peer, peer.getEndpoint().orElseThrow())));
     }
 
     @Test
@@ -340,11 +342,13 @@ public class EndpointRotationConfigTest {
     @Test
     public void resolved_override_affects_only_named_peer() throws Exception {
         // Rotation hands Go a resolved address without rewriting the saved address or cloning the
-        // peer; other peers keep their ordinary endpoint.
+        // peer; other peers get the startup DNS snapshot, never a lookup during serialization.
         final Config config = parse(probeConfig(PROBE_LINE, "0.0.0.0/0")
-                + peer(SECOND_PUBLIC_KEY, "AllowedIPs = 198.51.100.0/24\nEndpoint = 192.0.2.20:51820\n"));
+                + peer(SECOND_PUBLIC_KEY, "AllowedIPs = 198.51.100.0/24\nEndpoint = vpn2.example.com:51820\n"));
         final Peer unselectedBefore = config.getPeers().get(1);
-        final String uapi = config.toAwgUserspaceString(Map.of(Key.fromBase64(PUBLIC_KEY), v4("198.51.100.7")));
+        final String uapi = config.toAwgUserspaceStringWithResolvedEndpoints(
+                Map.of(Key.fromBase64(PUBLIC_KEY), v4("198.51.100.7")),
+                Map.of(unselectedBefore, InetEndpoint.parse("192.0.2.20:51820")));
         assertTrue(uapi, uapi.contains("endpoint=198.51.100.7:51820\n"));
         assertFalse("Address must be overridden:\n" + uapi, uapi.contains("endpoint=192.0.2.10:51820"));
         assertTrue(uapi.contains("endpoint=192.0.2.20:51820\n"));
@@ -359,9 +363,9 @@ public class EndpointRotationConfigTest {
         // key without an endpoint has nothing to override.
         final Config config = parse(probeConfig(PROBE_LINE, PROBE_OWNER_PREFIX).replace(":51820", ":51821")
                 + peer(SECOND_PUBLIC_KEY, "AllowedIPs = 198.51.100.0/24\n"));
-        final String uapi = config.toAwgUserspaceString(Map.of(
+        final String uapi = config.toAwgUserspaceStringWithResolvedEndpoints(Map.of(
                 Key.fromBase64(PUBLIC_KEY), v4("198.51.100.7"),
-                Key.fromBase64(SECOND_PUBLIC_KEY), v4("198.51.100.8")));
+                Key.fromBase64(SECOND_PUBLIC_KEY), v4("198.51.100.8")), Map.of());
         assertTrue(uapi, uapi.contains("endpoint=198.51.100.7:51821\n"));
         assertFalse(uapi.contains("endpoint=198.51.100.8"));
     }

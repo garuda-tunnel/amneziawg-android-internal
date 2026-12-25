@@ -25,6 +25,12 @@ public interface Backend {
     interface LiveConfig extends InMemoryState {
         /** Replaces only a live session of this tunnel; returns DOWN if it is no longer live. */
         Tunnel.State updateConfigIfUp(Tunnel tunnel, Config config) throws Exception;
+
+        /**
+         * Returns the config that this tunnel's live session runs, which can differ from the saved
+         * one after a failed save, or null if the tunnel has no live session.
+         */
+        @Nullable Config getActiveConfig(Tunnel tunnel);
     }
 
     /**

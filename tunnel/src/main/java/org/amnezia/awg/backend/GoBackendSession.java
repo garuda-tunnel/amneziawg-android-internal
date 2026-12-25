@@ -2,10 +2,10 @@
 
 package org.amnezia.awg.backend;
 
+import org.amnezia.awg.backend.GoBackendWire.Request;
 import org.amnezia.awg.config.Config;
 import org.amnezia.awg.config.InetEndpoint;
 import org.amnezia.awg.crypto.Key;
-import org.amnezia.awg.crypto.KeyFormatException;
 import org.amnezia.awg.util.NonNullForAll;
 
 import java.net.Inet4Address;
@@ -47,15 +47,18 @@ final class GoBackendSession {
         }
     }
 
-    /** Handle-scoped operations; retired handles are never reused by the native table. */
+    /**
+     * Handle-scoped JNI calls; retired handles are never reused by the native table. The rotation
+     * calls carry the raw wire format, which only {@link GoBackendWire} encodes and decodes.
+     */
     interface Native {
         /** Closes the device and stops native rotation. */
         void turnOff(int handle);
-        /** Starts native rotation using the {@code Control.Start} wire format. */
+        /** Starts native rotation from a {@code Control.Start} spec. */
         int startRotation(int handle, String spec);
-        /** Claims rotation requests; ordinary live devices return empty, closed devices return null. */
+        /** Claims rotation request rows; ordinary live devices return empty, closed devices return null. */
         @Nullable String pollRotationRequests(int handle);
-        /** Returns zero only when the native controller accepts this token and answer. */
+        /** Answers one request token with a comma-separated endpoint list. */
         int submitResolution(int handle, String publicKeyHex, long token, String endpoints);
         /** Retires pending tokens and restarts probing of the applied endpoints. */
         int resetRotation(int handle);
@@ -83,6 +86,7 @@ final class GoBackendSession {
     static final class Owner {
         private final Object lock = new Object();
         private final Native nativeCalls;
+        private final GoBackendWire wire;
         private final Resolver resolver;
         private final ScheduledExecutorService scheduler;
         private final ExecutorService dnsExecutor;
@@ -104,6 +108,7 @@ final class GoBackendSession {
               final StatusCallback statusCallback, final BiConsumer<Object, BooleanSupplier> serviceStopper,
               final Warning warn) {
             this.nativeCalls = nativeCalls;
+            wire = new GoBackendWire(nativeCalls, warn);
             this.resolver = resolver;
             this.scheduler = scheduler;
             this.dnsExecutor = dnsExecutor;
@@ -344,21 +349,19 @@ final class GoBackendSession {
 
         private RotatingPeer(final PeerPlan plan) {
             endpoint = plan.endpoint();
-            candidates = endpointStrings(endpoint, plan.initialCandidates());
+            candidates = GoBackendWire.endpoints(endpoint, plan.initialCandidates());
         }
     }
 
     private final class Resolution {
-        private final Key key;
+        private final Request request;
         private final RotatingPeer peer;
-        private final long token;
         @Nullable private Future<?> task;
         @Nullable private Future<?> deadline;
 
-        private Resolution(final Key key, final RotatingPeer peer, final long token) {
-            this.key = key;
+        private Resolution(final Request request, final RotatingPeer peer) {
+            this.request = request;
             this.peer = peer;
-            this.token = token;
         }
     }
 
@@ -413,21 +416,13 @@ final class GoBackendSession {
     /** Starts native rotation for this pending handle after protection and before publication. */
     void enableRotation(final Inet4Address source, final Map<Key, PeerPlan> plans) {
         final Map<Key, RotatingPeer> rotating = new HashMap<>();
-        final StringBuilder spec = new StringBuilder()
-                .append(source.getHostAddress()).append('\n');
-        plans.forEach((key, plan) -> {
-            final RotatingPeer peer = new RotatingPeer(plan);
-            rotating.put(key, peer);
-            spec.append(key.toHex()).append('\t').append(plan.target().getHostAddress()).append('\t')
-                    .append(plan.endpoint().isResolved() ? '0' : '1').append('\t')
-                    .append(String.join(",", peer.candidates)).append('\n');
-        });
+        plans.forEach((key, plan) -> rotating.put(key, new RotatingPeer(plan)));
         synchronized (owner.lock) {
             if (owner.active != this || published || handle < 0 || !peers.isEmpty())
                 throw new IllegalStateException("Rotation requires a pending VPN session with a native handle");
         }
-        final int result = owner.nativeCalls.startRotation(handle, spec.toString());
-        if (result != 0)
+        final GoBackendWire.Result result = owner.wire.startRotation(handle, source, plans);
+        if (result != GoBackendWire.Result.ACCEPTED)
             throw new IllegalStateException("Native rotation start failed: " + result);
         synchronized (owner.lock) {
             if (owner.active != this)
@@ -442,7 +437,7 @@ final class GoBackendSession {
             if (owner.active != this || !published || peers.isEmpty())
                 return false;
         }
-        owner.nativeCalls.resetRotation(handle);
+        owner.wire.reset(handle);
         return true;
     }
 
@@ -485,38 +480,26 @@ final class GoBackendSession {
     private void pollRotation() {
         if (!owner.isCurrent(this))
             return;
-        final String requests = owner.nativeCalls.pollRotationRequests(handle);
+        final List<Request> requests = owner.wire.pollRequests(handle);
         if (requests == null) {
             owner.closeAndRequestServiceStop(this);
             return;
         }
-        if (requests.isEmpty())
-            return;
-        for (final String row : requests.split("\n")) {
-            final int separator = row.indexOf('\t');
-            if (separator < 0)
-                continue;
-            try {
-                final Key key = Key.fromHex(row.substring(0, separator));
-                requestResolution(key, Long.parseLong(row.substring(separator + 1)));
-            } catch (final KeyFormatException | NumberFormatException ignored) {
-                owner.warn.log("Ignoring malformed native rotation request", ignored);
-            }
-        }
+        requests.forEach(this::requestResolution);
     }
 
-    private void requestResolution(final Key key, final long token) {
+    private void requestResolution(final Request request) {
         final Resolution job;
         synchronized (owner.lock) {
-            final RotatingPeer peer = peers.get(key);
-            if (owner.active != this || peer == null || peer.endpoint.isResolved() || token <= peer.latestToken)
+            final RotatingPeer peer = peers.get(request.key());
+            if (owner.active != this || peer == null || peer.endpoint.isResolved() || request.token() <= peer.latestToken)
                 return;
-            peer.latestToken = token;
+            peer.latestToken = request.token();
             if (peer.request != null)
                 cancelResolution(peer.request);
-            job = new Resolution(key, peer, token);
+            job = new Resolution(request, peer);
             peer.request = job;
-            job.task = owner.submitDns(key, () -> {
+            job.task = owner.submitDns(request.key(), () -> {
                 reportFailures("Rotation DNS worker failed", () -> resolve(job));
                 return null;
             }).job();
@@ -537,7 +520,7 @@ final class GoBackendSession {
         List<String> endpoints = List.of();
         Throwable failure = null;
         try {
-            endpoints = endpointStrings(job.peer.endpoint,
+            endpoints = GoBackendWire.endpoints(job.peer.endpoint,
                     owner.resolver.resolve(job.peer.endpoint, () -> isResolutionCancelled(job)));
         } catch (final RuntimeException | Error e) {
             failure = e;
@@ -554,7 +537,7 @@ final class GoBackendSession {
     private void finishResolution(final Resolution job, final List<String> endpoints, final boolean timedOut,
                                   @Nullable final Throwable failure) {
         if (failure != null)
-            owner.warn.log("Rotation DNS failed for peer " + job.key.toHex(), failure);
+            owner.warn.log("Rotation DNS failed for peer " + job.request.key().toHex(), failure);
         synchronized (owner.lock) {
             if (owner.active != this || job.peer.request != job)
                 return;
@@ -565,19 +548,18 @@ final class GoBackendSession {
         else
             cancel(job.deadline, false);
         if (endpoints.isEmpty() && failure == null) {
-            final String message = "Rotation DNS for peer " + job.key.toHex();
+            final String message = "Rotation DNS for peer " + job.request.key().toHex();
             if (job.task == null)
                 owner.warn.log(message + ": lookup skipped: slot busy or pool saturated", null);
             else
                 owner.warn.log(message + (timedOut ? " timed out" : " yielded no usable IPv4 addresses"), null);
         }
-        final int result = owner.nativeCalls.submitResolution(handle, job.key.toHex(), job.token,
-                String.join(",", endpoints));
-        if (result == -2)
-            owner.warn.log("Native rotation rejected a malformed resolution for peer " + job.key.toHex(), null);
-        if (result == 0 && !endpoints.isEmpty()) {
+        final GoBackendWire.Result result = owner.wire.submit(handle, job.request, endpoints);
+        if (result == GoBackendWire.Result.REJECTED)
+            owner.warn.log("Native rotation rejected a malformed resolution for peer " + job.request.key().toHex(), null);
+        if (result == GoBackendWire.Result.ACCEPTED && !endpoints.isEmpty()) {
             synchronized (owner.lock) {
-                if (owner.active == this && job.peer.latestToken == job.token)
+                if (owner.active == this && job.peer.latestToken == job.request.token())
                     job.peer.candidates = endpoints;
             }
         }
@@ -599,17 +581,5 @@ final class GoBackendSession {
     private static void cancel(@Nullable final Future<?> task, final boolean interrupt) {
         if (task != null)
             task.cancel(interrupt);
-    }
-
-    private static List<String> endpointStrings(final InetEndpoint endpoint, final List<Inet4Address> addresses) {
-        final List<String> endpoints = new ArrayList<>();
-        for (final Inet4Address address : addresses) {
-            final String numeric = address.getHostAddress() + ':' + endpoint.getPort();
-            if (!endpoints.contains(numeric))
-                endpoints.add(numeric);
-            if (endpoints.size() == MAX_CANDIDATES)
-                break;
-        }
-        return Collections.unmodifiableList(endpoints);
     }
 }

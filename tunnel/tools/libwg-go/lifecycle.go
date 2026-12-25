@@ -16,8 +16,8 @@ import (
 	"github.com/amnezia-vpn/amneziawg-go/v3/device"
 )
 
-// shutdownWait bounds every teardown wait; a variable only so tests can shorten it.
-var shutdownWait = time.Second
+// shutdownWait bounds every teardown wait.
+const shutdownWait = time.Second
 
 var errTunnelShutdownTimeout = errors.New("timed out waiting for tunnel teardown")
 

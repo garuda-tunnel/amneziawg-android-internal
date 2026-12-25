@@ -15,7 +15,6 @@ internal class TunnelLifecycle<T : Tunnel>(
     private val stateOf: (T) -> Tunnel.State,
     private val publishState: (T, Tunnel.State) -> Unit,
     private val persist: suspend (Set<String>) -> Unit,
-    private val onApplied: (Backend, T, Config, Tunnel.State) -> Unit = { _, _, _, _ -> },
 ) {
     /** Membership is by object identity, not a name that another profile can reuse. */
     fun containsLocked(tunnel: T): Boolean = tunnels.any { it === tunnel }
@@ -45,10 +44,7 @@ internal class TunnelLifecycle<T : Tunnel>(
     }
 
     suspend fun transitionLocked(backend: Backend, tunnel: T, state: Tunnel.State, config: Config): Tunnel.State =
-        operations.setStateLocked(backend, tunnel, state, { config }) { actual ->
-            onApplied(backend, tunnel, config, actual)
-            publishState(tunnel, actual)
-        }
+        operations.setStateLocked(backend, tunnel, state, config).also { publishState(tunnel, it) }
 
     suspend fun refreshAfterFailureLocked(backend: Backend, tunnel: T, failure: Exception) {
         operations.refreshAfterFailureLocked(backend, tunnel, failure) { publishState(tunnel, it) }

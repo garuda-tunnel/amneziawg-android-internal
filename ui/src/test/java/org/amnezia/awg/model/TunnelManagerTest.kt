@@ -224,7 +224,7 @@ class TunnelManagerTest {
         val lastUsedWrites = mutableListOf<String?>()
         val manager = TunnelManager(store, { backend },
             scope.coroutineContext[ContinuationInterceptor] as CoroutineDispatcher, scope,
-            { names -> onSave(names); saved = names }, { lastUsedWrites.add(it) }, emitLog = {})
+            { names -> onSave(names); saved = names }, { lastUsedWrites.add(it) })
     }
 
     private class FakeBackend : Backend.LiveConfig {
@@ -240,6 +240,7 @@ class TunnelManagerTest {
                 appliedConfig = config
             return state
         }
+        override fun getActiveConfig(tunnel: Tunnel): Config? = appliedConfig.takeIf { state == UP }
         override fun getState(tunnel: Tunnel) = state
         override fun setState(tunnel: Tunnel, state: State, config: Config?): State {
             commands.add(state)

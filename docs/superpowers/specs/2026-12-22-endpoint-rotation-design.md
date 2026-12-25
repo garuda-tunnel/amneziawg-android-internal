@@ -109,6 +109,8 @@ The previous design inferred liveness from `rx_bytes` growth and handshake timer
   - the logical DNS requests (physical lookup slots belong to the owner);
   - the candidate lists.
 
+  The live session is the only record of the config a running Go tunnel uses, so rename and network change read it from the backend (`Backend.LiveConfig.getActiveConfig`) even after a failed disk write. Other backends use the saved config.
+
   Cleanup of a failed or stale startup touches only its own session. It never touches the status job or callbacks of a newer session. This matters against `onDestroy`, the one path outside the manager's mutex. An internal DOWN before a replacement UP does not stop the VPN service; this is kept from the superseded implementation.
 - The manager runs commit, membership changes, callback reconciliation, and running-name persistence through a JVM-testable lifecycle unit. Android observables and the persistence sink are adapters; backend session ownership is tested independently of JNI.
 
@@ -119,13 +121,13 @@ The previous design inferred liveness from `rx_bytes` growth and handshake timer
 | `libwg-go/rotation` (Go, host-testable) | Per-peer state machine (healthy, confirming, trial, backoff, waiting for resolution) on an injected clock. Candidate cycling. `SetEndpoint` via `IpcSet`. |
 | `libwg-go` TUN wrapper (Go) | Probe injection and Echo Reply interception. It wraps the TUN only when the config has a rotating peer; otherwise the TUN is passed through as today. |
 | `api-android.go` + `jni.c` | Thin exports to: start rotation for a handle with per-peer target, source, and candidates; poll pending resolution requests; deliver a resolution result; signal network reset. Rotation stops inside `awgTurnOff`. The existing `awgSetEndpoint` export is removed if Go no longer needs Java to call it. |
-| Java session unit (`org.amnezia.awg.backend`) | Session ownership, status job, resolver workers, candidate lists for display. Pure Java with seams for JNI and Android. |
-| `GoBackend` | Android glue: `VpnService`, `ConnectivityManager`, JNI. Delegates ownership to the unit above. |
+| Java session unit (`org.amnezia.awg.backend`) | Session ownership, status job, resolver workers, candidate lists for display. Pure Java over a JNI interface; `GoBackendWire` alone encodes and decodes the Java/Go rotation wire format, so the session handles only typed values. |
+| `GoBackend` | State, replacement and rollback policy over the session unit. The Android and JNI calls it drives (`VpnService`, TUN establishment, native activation) sit behind one `Platform` boundary that JVM tests replace. |
 | `InetEndpoint` | `resolveAllIpv4(resolver, max)`, kept from the superseded implementation. |
 | `Peer` / `Config` | `EndpointRotationProbe` parsing, serialization, and the validation above. |
 | UI: `PeerProxy`, peer editor/detail layouts, `TunnelDetailFragment`, `Application`, `TunnelManager` | Probe target field (empty = off), detail rows, and network-change routing. Go saves use conditional replacement under the session-owner lock. Other backends read state then reapply under the manager mutex. |
 
-Removed from the superseded implementation: `EndpointRotationPolicy`, `EndpointRotationMonitor` and their tests, the interface flag and its UI switch, the keepalive validation and its tests, the Go "gate" test, and `testOptions.unitTests.isReturnDefaultValues`.
+Removed from the superseded implementation: `EndpointRotationPolicy`, `EndpointRotationMonitor` and their tests, the interface flag and its UI switch, the keepalive validation and its tests, and the Go "gate" test. JVM unit tests use default-returning `android.jar` stubs (`testOptions.unitTests.isReturnDefaultValues`) so production code can log under test.
 
 ## Approaches (considered, A chosen)
 

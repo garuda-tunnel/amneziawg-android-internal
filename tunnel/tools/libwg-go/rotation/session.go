@@ -198,8 +198,9 @@ type peerResolution struct {
 	updated  bool
 }
 
-// requestMu protects token publication, claiming and list commits. The timer
-// and every blocking operation run without the lock.
+// awaitResolution reports whether the request was answered or expired without
+// a reset or stop. requestMu protects token publication, claiming and list
+// commits. The timer and every blocking operation run without the lock.
 func (p *rotationPeer) awaitResolution() bool {
 	s := p.session
 	p.requestMu.Lock()

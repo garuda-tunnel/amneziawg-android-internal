@@ -110,9 +110,7 @@ class TunnelOperationsTest {
                 }
             }
         })
-        lifecycle = lifecycleFor(operations, mutableListOf(tunnel), persisted::add) { _, _, _, _ ->
-            error("A failed replacement must not commit the requested config")
-        }
+        lifecycle = lifecycleFor(operations, mutableListOf(tunnel), persisted::add)
         val up = launch(start = CoroutineStart.UNDISPATCHED) {
             operations.serialize {
                 try {
@@ -239,7 +237,7 @@ class TunnelOperationsTest {
         var saveEntered = false
 
         launch(start = CoroutineStart.UNDISPATCHED) {
-            operations.serialize { operations.setStateLocked(backend, tunnel, UP, { originalConfig }) {} }
+            operations.serialize { operations.setStateLocked(backend, tunnel, UP, originalConfig) }
         }
         val save = try {
             withTimeout(WAIT_MILLIS) { slowUp.entered.await() }
@@ -293,7 +291,7 @@ class TunnelOperationsTest {
 
         launch(start = CoroutineStart.UNDISPATCHED) {
             operations.serialize {
-                operations.setStateLocked(backend, tunnel, UP, { originalConfig }) { publishedState = it }
+                publishedState = operations.setStateLocked(backend, tunnel, UP, originalConfig)
             }
         }
         val down = try {
@@ -302,7 +300,7 @@ class TunnelOperationsTest {
             launch(start = CoroutineStart.UNDISPATCHED) {
                 operations.serialize {
                     downEntered = true
-                    operations.setStateLocked(backend, tunnel, DOWN, { null }) { publishedState = it }
+                    publishedState = operations.setStateLocked(backend, tunnel, DOWN, null)
                 }
             }.also {
                 assertFalse(downEntered)
@@ -379,7 +377,7 @@ class TunnelOperationsTest {
         var networkEntered = false
 
         launch(start = CoroutineStart.UNDISPATCHED) {
-            operations.serialize { operations.setStateLocked(backend, tunnel, DOWN, { null }) {} }
+            operations.serialize { operations.setStateLocked(backend, tunnel, DOWN, null) }
         }
         val network = try {
             withTimeout(WAIT_MILLIS) { slowDown.entered.await() }
@@ -485,10 +483,8 @@ class TunnelOperationsTest {
 
     private fun lifecycleFor(
         operations: TunnelOperations, members: MutableCollection<FakeTunnel>, save: suspend (Set<String>) -> Unit,
-        applied: (Backend, FakeTunnel, Config, State) -> Unit = { _, _, _, _ -> },
     ): TunnelLifecycle<FakeTunnel> {
-        return TunnelLifecycle(operations, members, { it.state }, { tunnel, state -> tunnel.onStateChange(state) },
-            save, applied)
+        return TunnelLifecycle(operations, members, { it.state }, { tunnel, state -> tunnel.onStateChange(state) }, save)
     }
 
     private companion object {

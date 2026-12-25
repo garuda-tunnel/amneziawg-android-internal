@@ -52,7 +52,6 @@ class TunnelManager internal constructor(
     private val scope: CoroutineScope,
     saveRunningTunnels: suspend (Set<String>) -> Unit,
     private val saveLastUsedTunnel: suspend (String?) -> Unit,
-    private val emitLog: (() -> Unit) -> Unit = { write -> write() },
 ) : BaseObservable() {
     constructor(configStore: ConfigStore) : this(
         configStore, { getBackend() }, Dispatchers.Main.immediate, get().applicationScope,
@@ -64,15 +63,11 @@ class TunnelManager internal constructor(
     private val context: Context get() = get()
     private val tunnelMap: ObservableSortedKeyedArrayList<String, ObservableTunnel> = ObservableSortedKeyedArrayList(TunnelComparator)
     private var haveLoaded = false
-    /** Maintained by the manager under the gate so routing uses the live Go config even if saving it to disk failed. */
-    private var appliedGoConfig: Pair<ObservableTunnel, Config>? = null
     private val lifecycle = TunnelLifecycle(operations, tunnelMap, { it.state },
-        { tunnel, state -> tunnel.onStateChanged(state) }, saveRunningTunnels, ::recordAppliedConfig)
+        { tunnel, state -> tunnel.onStateChanged(state) }, saveRunningTunnels)
 
     private suspend fun <T> serializeOnMain(action: suspend () -> T): T =
         withContext(mainDispatcher) { operations.serialize(action) }
-
-    internal fun writeLog(write: () -> Unit) = emitLog(write)
 
     private fun addToList(name: String, config: Config?, state: Tunnel.State): ObservableTunnel {
         val tunnel = ObservableTunnel(this, name, config, state)
@@ -97,7 +92,7 @@ class TunnelManager internal constructor(
             return@serializeOnMain
         val backend = backendProvider()
         val originalState = withContext(Dispatchers.IO) { backend.getState(tunnel) }
-        val originalConfig = if (originalState == Tunnel.State.UP) selectConfigLocked(tunnel) else null
+        val originalConfig = if (originalState == Tunnel.State.UP) selectConfigLocked(backend, tunnel) else null
         val wasLastUsed = tunnel == lastUsedTunnel
         withContext(NonCancellable) {
             if (wasLastUsed)
@@ -144,8 +139,9 @@ class TunnelManager internal constructor(
     private suspend fun getTunnelConfigLocked(tunnel: ObservableTunnel): Config =
         tunnel.cachedConfig ?: tunnel.onConfigChanged(withContext(Dispatchers.IO) { configStore.load(tunnel.name) })!!
 
-    private suspend fun selectConfigLocked(tunnel: ObservableTunnel): Config =
-        appliedGoConfig?.takeIf { it.first === tunnel }?.second ?: getTunnelConfigLocked(tunnel)
+    /** A live session's config wins over the saved one, which a failed disk write can leave behind. */
+    private suspend fun selectConfigLocked(backend: Backend, tunnel: ObservableTunnel): Config =
+        (backend as? Backend.LiveConfig)?.getActiveConfig(tunnel) ?: getTunnelConfigLocked(tunnel)
 
     fun onCreate() {
         scope.launch {
@@ -230,18 +226,13 @@ class TunnelManager internal constructor(
     suspend fun setTunnelConfig(tunnel: ObservableTunnel, config: Config): Config = serializeOnMain {
         if (!lifecycle.containsLocked(tunnel))
             throw StaleTunnelException()
-        val current = appliedGoConfig
-        val cached = tunnel.cachedConfig
-        if (cached != null && cached == config &&
-            (current == null || current.first !== tunnel || current.second == config))
-            return@serializeOnMain cached
         val backend = backendProvider()
+        val active = (backend as? Backend.LiveConfig)?.getActiveConfig(tunnel)
+        val cached = tunnel.cachedConfig
+        if (cached != null && cached == config && (active == null || active == config))
+            return@serializeOnMain cached
         withContext(NonCancellable) {
             val saved = operations.saveLocked(backend, tunnel, config) { applied ->
-                if (backend is Backend.LiveConfig)
-                    recordAppliedConfig(backend, tunnel, applied, backend.getState(tunnel))
-                else if (current?.first === tunnel)
-                    appliedGoConfig = tunnel to applied
                 withContext(Dispatchers.IO) { configStore.save(tunnel.name, applied) }
             }
             tunnel.onConfigChanged(saved)!!
@@ -259,7 +250,7 @@ class TunnelManager internal constructor(
         }
         val backend = backendProvider()
         val originalState = withContext(Dispatchers.IO) { backend.getState(tunnel) }
-        val originalConfig = if (originalState == Tunnel.State.UP) selectConfigLocked(tunnel) else null
+        val originalConfig = if (originalState == Tunnel.State.UP) selectConfigLocked(backend, tunnel) else null
         val wasLastUsed = tunnel == lastUsedTunnel
         withContext(NonCancellable) {
             if (wasLastUsed)
@@ -299,15 +290,6 @@ class TunnelManager internal constructor(
         }
     }
 
-    private fun recordAppliedConfig(backend: Backend, tunnel: ObservableTunnel, config: Config, actualState: Tunnel.State) {
-        if (backend is Backend.InMemoryState) {
-            if (actualState == Tunnel.State.UP)
-                appliedGoConfig = tunnel to config
-            else if (appliedGoConfig?.first === tunnel)
-                appliedGoConfig = null
-        }
-    }
-
     /** Backend callbacks arrive outside the gate; cleanup persistence queues behind active intents. */
     internal fun onBackendStateChange(tunnel: ObservableTunnel, state: Tunnel.State) {
         scope.launch {
@@ -331,7 +313,7 @@ class TunnelManager internal constructor(
                     backend,
                     networkLost,
                     tunnel,
-                    selectConfig = { selectConfigLocked(tunnel) },
+                    selectConfig = { selectConfigLocked(backend, tunnel) },
                     reset = {
                         // A stale rotation reset is not permission to restart the tunnel.
                         if (backend is GoBackend) {
@@ -351,7 +333,7 @@ class TunnelManager internal constructor(
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to handle network change for tunnel ${tunnel.name}", e)
             } finally {
-                writeLog { Log.i(TAG, "Network change for tunnel ${tunnel.name}: $action") }
+                Log.i(TAG, "Network change for tunnel ${tunnel.name}: $action")
             }
         }
     }

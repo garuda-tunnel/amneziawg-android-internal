@@ -36,58 +36,89 @@ type rotationPeer struct {
 	pending          *peerResolution
 }
 
+// roundStart says which endpoint a candidate round probes first.
+type roundStart uint8
+
+const (
+	// startAtFirst probes the candidates in list order from the first.
+	startAtFirst roundStart = iota
+	// retryApplied probes the applied endpoint first, then the candidates
+	// after it: a reset or stop interrupted probing before a verdict on it.
+	retryApplied
+)
+
+// scanEnd says why probing stopped.
+type scanEnd uint8
+
+const (
+	// scanFailed: every probed address missed three consecutive probes.
+	scanFailed scanEnd = iota
+	// scanInterrupted: a reset or stop ended probing before a verdict.
+	scanInterrupted
+)
+
 func (p *rotationPeer) run() {
-	s := p.session
-	interrupted := false
+	start := startAtFirst
 	p.failureReason = "probe failure"
-	for !s.stopped() {
-		candidates, retryApplied := p.nextScan(interrupted)
-		// Every early continue is due to a reset or stop.
-		interrupted = true
-		start, count := 0, len(candidates)
-		if retryApplied {
-			if !p.probeAddress() {
-				continue
-			}
-			p.failureReason = "probe failure"
-			if i := slices.Index(candidates, p.applied); i >= 0 {
-				start, count = i+1, count-1
-			}
-		}
-		if !p.scan(candidates, start, count) || !p.ready() {
-			continue
-		}
-		if s.log.Warnf != nil {
-			s.log.Warnf("rotation peer %s failed a full candidate round", p.key)
-		}
-		if p.resolve && !p.awaitResolution() {
-			continue
-		}
-		p.backoff = min(maxBackoff, max(initialBackoff, 2*p.backoff))
-		interrupted = !p.waitUntil(s.clock.Now().Add(p.backoff))
+	for !p.session.stopped() {
+		candidates, roundStart := p.nextScan(start)
+		start = p.round(candidates, roundStart)
 	}
 }
 
-func (p *rotationPeer) nextScan(interrupted bool) ([]netip.AddrPort, bool) {
+// nextScan returns the committed candidates and turns a pending reset into a
+// retry of the applied endpoint.
+func (p *rotationPeer) nextScan(start roundStart) ([]netip.AddrPort, roundStart) {
 	p.requestMu.Lock()
 	defer p.requestMu.Unlock()
 	select {
 	case <-p.reset:
-		interrupted = true
+		start = retryApplied
 	default:
 	}
-	return p.candidates, interrupted
+	return p.candidates, start
+}
+
+// round probes candidates as start says and returns where the next round
+// starts. Only a round that failed every candidate and then waited out its
+// backoff starts the next one at the first candidate.
+func (p *rotationPeer) round(candidates []netip.AddrPort, start roundStart) roundStart {
+	s := p.session
+	first, count := 0, len(candidates)
+	if start == retryApplied {
+		if p.probeAddress() == scanInterrupted {
+			return retryApplied
+		}
+		p.failureReason = "probe failure"
+		if i := slices.Index(candidates, p.applied); i >= 0 {
+			first, count = i+1, count-1
+		}
+	}
+	if p.scan(candidates, first, count) == scanInterrupted || !p.ready() {
+		return retryApplied
+	}
+	if s.log.Warnf != nil {
+		s.log.Warnf("rotation peer %s failed a full candidate round", p.key)
+	}
+	if p.resolve && !p.awaitResolution() {
+		return retryApplied
+	}
+	p.backoff = min(maxBackoff, max(initialBackoff, 2*p.backoff))
+	if !p.waitUntil(s.clock.Now().Add(p.backoff)) {
+		return retryApplied
+	}
+	return startAtFirst
 }
 
 func (p *rotationPeer) ready() bool {
 	return !p.session.stopped() && len(p.reset) == 0
 }
 
-func (p *rotationPeer) scan(candidates []netip.AddrPort, start, count int) bool {
+func (p *rotationPeer) scan(candidates []netip.AddrPort, start, count int) scanEnd {
 	s := p.session
 	for step := range count {
 		if !p.ready() {
-			return false
+			return scanInterrupted
 		}
 		candidate := candidates[(start+step)%len(candidates)]
 		if candidate != p.applied {
@@ -104,28 +135,28 @@ func (p *rotationPeer) scan(candidates []netip.AddrPort, start, count int) bool 
 			p.applied = candidate
 			p.warnedProbeStart = false
 		}
-		if !p.probeAddress() {
-			return false
+		if p.probeAddress() == scanInterrupted {
+			return scanInterrupted
 		}
 		p.failureReason = "probe failure"
 	}
-	return true
+	return scanFailed
 }
 
 // The first trial probe has a 10s deadline followed by 5s confirmations.
 // A success returns to the healthy schedule; a miss starts confirmation without an idle gap.
-// The return value is true after three misses and false after a reset or stop.
-func (p *rotationPeer) probeAddress() bool {
+// It returns scanFailed after three consecutive misses.
+func (p *rotationPeer) probeAddress() scanEnd {
 	s := p.session
 	timeout := trialTimeout
 	for misses := 0; misses < maxMisses; {
 		if !p.ready() {
-			return false
+			return scanInterrupted
 		}
 		sent := s.clock.Now()
 		outcome := p.probeOnce(sent.Add(timeout))
 		if outcome == probeInterrupted || !p.ready() {
-			return false
+			return scanInterrupted
 		}
 		timeout = probeTimeout
 		if outcome == probeMissed {
@@ -135,12 +166,13 @@ func (p *rotationPeer) probeAddress() bool {
 		misses = 0
 		p.backoff = 0
 		if !p.waitUntil(sent.Add(healthyInterval)) {
-			return false
+			return scanInterrupted
 		}
 	}
-	return true
+	return scanFailed
 }
 
+// waitUntil reports whether deadline passed without a reset or stop.
 func (p *rotationPeer) waitUntil(deadline time.Time) bool {
 	s := p.session
 	timer := s.clock.NewTimer(deadline.Sub(s.clock.Now()))

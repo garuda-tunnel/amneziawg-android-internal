@@ -43,18 +43,10 @@ internal class TunnelOperations(private val backendDispatcher: CoroutineDispatch
         }
     }
 
-    suspend fun setStateLocked(
-        backend: Backend,
-        tunnel: Tunnel,
-        state: Tunnel.State,
-        selectConfig: suspend () -> Config?,
-        commitState: (Tunnel.State) -> Unit,
-    ): Tunnel.State {
-        val config = selectConfig()
+    /** Returns the state to publish: the in-memory snapshot when the backend has one. */
+    suspend fun setStateLocked(backend: Backend, tunnel: Tunnel, state: Tunnel.State, config: Config?): Tunnel.State {
         val result = withContext(backendDispatcher) { backend.setState(tunnel, state, config) }
-        val actualState = if (backend is Backend.InMemoryState) backend.getState(tunnel) else result
-        commitState(actualState)
-        return actualState
+        return if (backend is Backend.InMemoryState) backend.getState(tunnel) else result
     }
 
     suspend fun saveLocked(
