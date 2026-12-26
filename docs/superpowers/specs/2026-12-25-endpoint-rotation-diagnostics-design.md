@@ -4,9 +4,9 @@ Status: approved. Amends `2026-12-22-endpoint-rotation-design.md` (the base spec
 
 ## Why
 
-An owner report ("vrt keeps hammering and never connects") took an emulator session to diagnose. The client behaved as designed; the three `vrt` addresses were unreachable from the test network. Neither the log nor the UI could say so:
+An owner report ("example keeps hammering and never connects") took an emulator session to diagnose. The client behaved as designed; the three `example` addresses were unreachable from the test network. Neither the log nor the UI could say so:
 
-- rotation logs use the backend tag, a handle number and a 64-hex key, while the device log of the same peer uses the tunnel tag and `peer(Oh/z…51WQ)`, so the two cannot be correlated;
+- rotation logs use the backend tag, a handle number and a 64-hex key, while the device log of the same peer uses the tunnel tag and `peer(AAEC…dHh8)`, so the two cannot be correlated;
 - a successful re-resolution is silent, and a failed round does not say which round it was or how long the backoff is;
 - the details screen shows "Connecting…" and an unannotated candidate list for minutes.
 
@@ -15,8 +15,8 @@ Separately, every start shuffles the candidates, so a host with one good address
 ## Goals
 
 1. **Switch reason.** The INFO switch line names one of two reasons: `probes missed` (three consecutive probes missed on that address) or `endpoint update failed`.
-2. **One identity in logs.** Rotation lines, including the Java re-resolution lines, use the tunnel's own log tag (`AmneziaWG/<name>`) and the peer format amneziawg-go uses (`peer(Oh/z…51WQ)`).
-3. **Round and DNS lines.** A failed round logs its number within the current failure streak and the backoff before the next resolution. Each re-resolution logs its outcome: the address list it delivered, or "kept previous list" with the cause (empty, timeout, skipped or failed). A request that Go saw expire unanswered is logged by Go.
+2. **One identity in logs.** Rotation lines, including the Java re-resolution lines, use the tunnel's own log tag (`AmneziaWG/<name>`) and the peer format amneziawg-go uses (`peer(AAEC…dHh8)`).
+3. **Round and DNS lines.** A failed round logs its number within the current failure streak and the backoff before the next round. Each re-resolution logs its outcome: the address list it delivered, or "kept previous list" with the cause (empty, timeout, skipped or failed). A request that Go saw expire unanswered is logged by Go.
 4. **Candidate status in the details screen.** Each candidate of a rotating peer carries one marker:
    - `(ACTIVE)`: the applied address, and its last probe was answered;
    - `(TRYING)`: the applied address while it is in a trial or confirming after a miss;
@@ -61,11 +61,18 @@ Separately, every start shuffles the candidates, so a host with one good address
 - **Marker text** is in English, in the existing candidates row, from string resources.
 - The PR is a separate branch, `feat/endpoint-rotation-diagnostics`.
 
-## Left to the builder
+## Mechanism
 
-- How Go exposes per-candidate state and probe-pass events to Java. Candidates include the existing request poll, the status job and `awgGetConfig`. The constraint is that last-good persistence must not depend on the UI refresh.
-- How the switch reason detects "a handshake completed on this address": a handshake-time read at switch time, or a counter kept per trial.
-- Exact log wording, the file format and the directory name.
+- **Go to Java events.** The existing 1 s request poll (`awgPollRotationRequests`, read by the Java session from publication until retirement) returns typed `request` and `pass` rows. The poll runs whether or not the details screen is open, so last-good writes do not depend on the UI.
+- **Candidate list and states.** Go owns each rotating peer's committed list and one state per candidate (`untried`, `trying`, `active`, `dead`); Java reads them through `awgGetRotationStatus`. Java keeps no copy of the list.
+- **Last-good file.** Under `filesDir/rotation-last-good`, named by the lowercase hex SHA-256 of `<key hex>|<host>:<port>` (a raw name could exceed the 255-byte file-name limit). The content is the dotted IPv4 and a newline, written to a temp file in the same directory, fsynced, then renamed over the target.
+
+## Accepted limits
+
+- After a network reset during backoff, the applied address can be outside the latest list. Then no candidate is marked and "Active endpoint" still shows it.
+- A last-good write still in flight when a session is replaced may be lost or land late (see "Last-good write" above).
+- A record whose address is not among the 16 kept from a fresh resolution is forgotten.
+- A deleted tunnel leaves orphan records, at most one per peer and host.
 
 ## Testing
 

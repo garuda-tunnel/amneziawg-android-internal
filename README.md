@@ -16,7 +16,7 @@ macOS users may need [flock(1)](https://github.com/discoteq/flock).
 
 ## Endpoint rotation
 
-This fork lets a peer move between the public IPv4 addresses of its server when the current one stops working (ISP block, DPI cut, dead uplink), without bringing the VPN interface down, so TCP sessions inside the tunnel survive. Design: [docs/superpowers/specs/2026-12-22-endpoint-rotation-design.md](docs/superpowers/specs/2026-12-22-endpoint-rotation-design.md).
+This fork lets a peer move between the public IPv4 addresses of its server when the current one stops working (ISP block, DPI cut, dead uplink), without bringing the VPN interface down, so TCP sessions inside the tunnel survive. Design: [docs/superpowers/specs/2026-12-22-endpoint-rotation-design.md](docs/superpowers/specs/2026-12-22-endpoint-rotation-design.md), diagnostics: [docs/superpowers/specs/2026-12-25-endpoint-rotation-diagnostics-design.md](docs/superpowers/specs/2026-12-25-endpoint-rotation-diagnostics-design.md).
 
 ### Configuration
 
@@ -39,7 +39,7 @@ This fork lets a peer move between the public IPv4 addresses of its server when 
 - **Network change** (Wi-Fi to LTE, or to another Wi-Fi): a tunnel with a rotating peer stays up; the client resets the miss counts so the current address is probed afresh. The event is only a hint: if Android never sends it, ordinary probing still finds a dead path. There is no pause while offline; a peer simply cycles under the backoff cap and recovers on the next probe or reset. A tunnel without a rotating peer keeps the stock client's restart on network change.
 - **Failure modes:** an address whose probes fail is replaced; an address whose endpoint update fails counts as a failed trial. A failure that is shared by every candidate (the server's own egress to an external probe target, or the client's uplink) fails all addresses alike: the client cycles under the 60 s cap and the tunnel stays "connected", but rotation cannot help. Shared native work (for example an endpoint update waiting behind a stuck send, or `awgTurnOff` on the main thread) is outside both the per-peer independence and the bounded-teardown guarantees.
 - **Logs:** every per-peer rotation line, from the engine (round, and switch with its reason, `probes missed` or `endpoint update failed`) and from the client's DNS re-resolution (delivered, discarded, or which previous list is kept and why), is logged under the tunnel's own tag `AmneziaWG/<name>` and starts with the peer as the device prints it, `peer(XXXX…YYYY)`, so one peer's lines read together in logcat. Two JNI-boundary warnings (`awgStartRotation`, `awgSubmitRotationResolution`) stay under `AmneziaWG/GoBackend`.
-- **Status rows:** while the tunnel is up, the details screen shows each peer's **Active endpoint** (the address currently applied, read back from the backend; "Not available" if none is reported) and, for rotating peers only, the **Candidates** of the latest resolution, each marked (ACTIVE), (TRYING) or (DEAD); an unmarked address was not tried in the current round, and during backoff after a failed round every tried address shows (DEAD).
+- **Status rows:** while the tunnel is up, the details screen shows each peer's **Active endpoint** (the address currently applied, read back from the backend; "Not available" if none is reported) and, for rotating peers only, the **Candidates** of the latest resolution, each marked (ACTIVE), (TRYING) or (DEAD); an unmarked address was not tried in the current round, and during backoff after a failed round every tried address shows (DEAD). After a network reset during backoff the applied address can be outside the latest list; then no candidate is marked and **Active endpoint** still shows it.
 
 ### Server requirements
 
@@ -50,5 +50,5 @@ This fork lets a peer move between the public IPv4 addresses of its server when 
 ### Limits
 
 - Userspace (Go) backend only; IPv4 only (no AAAA rotation, no IPv6 probe targets).
-- No probe timing settings in the UI, no probe status display, no notifications, no per-address statistics, and no memory of good addresses across restarts.
+- No probe timing settings in the UI, no notifications and no per-address statistics.
 - Nothing here changes the host's cryptokey-routing behaviour: inbound packets are still accepted only from a peer's `AllowedIPs`.
