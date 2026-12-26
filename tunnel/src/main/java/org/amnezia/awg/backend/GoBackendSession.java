@@ -10,7 +10,6 @@ import org.amnezia.awg.util.NonNullForAll;
 
 import java.net.Inet4Address;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.List;
@@ -41,9 +40,9 @@ final class GoBackendSession {
 
     /**
      * Initial, already resolved rotation settings for a single peer. The ordered candidates are
-     * the one startup record: the UAPI starts on {@link #applied}, and the display and native
-     * start spec use {@link #endpoints}, so native rotation's assumption that its first candidate
-     * is applied holds.
+     * the one startup record: the UAPI starts on {@link #applied} and the native start spec uses
+     * {@link #endpoints}, so native rotation's assumption that its first candidate is applied
+     * holds. The display reads native rotation's list, which starts as this one.
      */
     static final class PeerPlan {
         private final InetEndpoint endpoint;
@@ -89,8 +88,10 @@ final class GoBackendSession {
         void turnOff(int handle);
         /** Starts native rotation from a {@code Control.Start} spec. */
         int startRotation(int handle, String spec);
-        /** Claims rotation request rows; ordinary live devices return empty, closed devices return null. */
+        /** Claims request and pass rows; ordinary live devices return empty, closed devices return null. */
         @Nullable String pollRotationRequests(int handle);
+        /** Reads candidate status rows; ordinary live devices return empty, closed devices return null. */
+        @Nullable String rotationStatus(int handle);
         /** Answers one request token with a comma-separated endpoint list. */
         int submitResolution(int handle, String publicKeyHex, long token, String endpoints);
         /** Retires pending tokens and restarts probing of the applied endpoints, if rotation is live. */
@@ -370,13 +371,11 @@ final class GoBackendSession {
 
     private static final class RotatingPeer {
         private final InetEndpoint endpoint;
-        private List<String> candidates;
         private long latestToken;
         @Nullable private Resolution request;
 
         private RotatingPeer(final PeerPlan plan) {
             endpoint = plan.endpoint();
-            candidates = plan.endpoints();
         }
     }
 
@@ -431,13 +430,18 @@ final class GoBackendSession {
         }
     }
 
-    /** Returns an immutable snapshot of each rotating peer's latest acknowledged candidates. */
-    Map<Key, List<String>> candidates() {
-        final Map<Key, List<String>> snapshot = new HashMap<>();
+    /**
+     * Returns each rotating peer's candidates with their states, read from native rotation, which
+     * alone owns the list. Empty, without a native call, when the session has no rotating peers,
+     * and empty when the handle is no longer live, such as during DOWN.
+     */
+    Map<Key, List<Statistics.Candidate>> candidateStatus() {
         synchronized (owner.lock) {
-            peers.forEach((key, peer) -> snapshot.put(key, peer.candidates));
+            if (peers.isEmpty())
+                return Map.of();
         }
-        return Collections.unmodifiableMap(snapshot);
+        final Map<Key, List<Statistics.Candidate>> status = owner.wire.status(handle);
+        return status == null ? Map.of() : status;
     }
 
     /** Starts native rotation for this pending handle after protection and before publication. */
@@ -509,12 +513,13 @@ final class GoBackendSession {
     private void pollRotation() {
         if (!owner.isCurrent(this))
             return;
-        final List<Request> requests = owner.wire.pollRequests(handle);
-        if (requests == null) {
+        final GoBackendWire.Poll poll = owner.wire.poll(handle);
+        if (poll == null) {
             owner.closeAndRequestServiceStop(this);
             return;
         }
-        requests.forEach(this::requestResolution);
+        // Probe passes have no consumer yet.
+        poll.requests().forEach(this::requestResolution);
     }
 
     private void requestResolution(final Request request) {
@@ -586,12 +591,6 @@ final class GoBackendSession {
         final GoBackendWire.Result result = owner.wire.submit(handle, job.request, endpoints);
         if (result == GoBackendWire.Result.REJECTED)
             owner.warn.log("Native rotation rejected a malformed resolution for peer " + job.request.key().toHex(), null);
-        if (result == GoBackendWire.Result.ACCEPTED && !endpoints.isEmpty()) {
-            synchronized (owner.lock) {
-                if (owner.active == this && job.peer.latestToken == job.request.token())
-                    job.peer.candidates = endpoints;
-            }
-        }
     }
 
     private void reportFailures(final String message, final Runnable task) {

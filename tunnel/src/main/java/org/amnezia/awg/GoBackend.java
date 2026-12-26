@@ -28,13 +28,24 @@ public class GoBackend {
     public static native int awgStartRotation(int handle, String spec);
 
     /**
-     * Claims pending requests as ASCII rows (see {@code rotation.Control.Poll}). An ordinary
-     * live device returns an empty string; a retired handle returns null.
+     * Claims pending resolution requests ({@code request} rows) and probe passes ({@code pass}
+     * rows) as ASCII; the exact grammar is documented in {@code rotation.Control.Poll} in
+     * libwg-go. An ordinary live device returns an empty string; a retired handle returns null.
      *
      * @return the claimed rows, empty if idle, or null if rotation is not live
      */
     @Nullable
     public static native String awgPollRotationRequests(int handle);
+
+    /**
+     * Reads each rotating peer's candidates with their states as ASCII rows; the exact grammar is
+     * documented in {@code rotation.Control.Status} in libwg-go. An ordinary live device returns an
+     * empty string; a retired handle returns null.
+     *
+     * @return the status rows, empty for an ordinary device, or null if rotation is not live
+     */
+    @Nullable
+    public static native String awgGetRotationStatus(int handle);
 
     /**
      * Acknowledges a request from {@link #awgPollRotationRequests(int)}. Pass

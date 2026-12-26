@@ -278,6 +278,28 @@ func awgPollRotationRequests(tunnelHandle int32) *C.char {
 	return C.CString(rows)
 }
 
+// awgGetRotationStatus returns caller-owned ASCII candidate status rows (see
+// rotation.Control.Status). An ordinary live device returns an empty string;
+// a retired handle or a stopped control returns nil.
+//
+//export awgGetRotationStatus
+func awgGetRotationStatus(tunnelHandle int32) *C.char {
+	tunnelHandlesMutex.RLock()
+	defer tunnelHandlesMutex.RUnlock()
+	handle, ok := tunnelHandles[tunnelHandle]
+	if !ok {
+		return nil
+	}
+	if handle.control == nil {
+		return C.CString("")
+	}
+	rows, live := handle.control.Status()
+	if !live {
+		return nil
+	}
+	return C.CString(rows)
+}
+
 // awgSubmitRotationResolution acknowledges a live token. It reports 1 for
 // a stale token, -1 without a live control, or -2 for malformed input.
 //

@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package org.amnezia.awg.fragment
 
+import org.amnezia.awg.backend.Statistics.Candidate
+import org.amnezia.awg.backend.Statistics.CandidateState.UNTRIED
 import org.amnezia.awg.backend.Statistics.PeerStats
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -14,7 +16,7 @@ class PeerStatsRowsTest {
      */
     @Test
     fun liveCandidatesShowEvenWhenTheSavedProfileHasNoProbe() {
-        val live = PeerStats(0, 0, 0, "192.0.2.2:51820", listOf("192.0.2.2:51820", "192.0.2.1:51820"))
+        val live = PeerStats(0, 0, 0, "192.0.2.2:51820", listOf(Candidate("192.0.2.2:51820", UNTRIED), Candidate("192.0.2.1:51820", UNTRIED)))
 
         assertEquals("192.0.2.2:51820, 192.0.2.1:51820", endpointCandidatesText(live))
     }

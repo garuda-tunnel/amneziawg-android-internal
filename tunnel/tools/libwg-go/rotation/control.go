@@ -75,15 +75,17 @@ func (c *Control) Start(spec string) error {
 	return nil
 }
 
-// Poll claims pending requests and reports liveness in the same snapshot.
-// Each ASCII row is:
+// Poll claims pending resolution requests and probe passes and reports
+// liveness in the same snapshot. Each ASCII row is one of:
 //
-//	<public key> TAB <request ID> LF
+//	request TAB <public key> TAB <request ID> LF
+//	pass TAB <public key> TAB <IPv4>:<port> LF
 //
-// The key is exactly 64 lowercase hexadecimal digits and the ID is a positive
-// decimal int64. The separators are literal TAB and LF, including a mandatory
-// LF after the last row. No rows yields "". JNI returns rows if live (including
-// "" when idle), or null if there is no live control.
+// The key is exactly 64 lowercase hexadecimal digits, the ID is a positive
+// decimal int64 and the pass endpoint is the numeric address that passed. The
+// separators are literal TAB and LF, including a mandatory LF after the last
+// row. No rows yields "". JNI returns rows if live (including "" when idle),
+// or null if there is no live control.
 func (c *Control) Poll() (rows string, live bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -92,7 +94,40 @@ func (c *Control) Poll() (rows string, live bool) {
 	}
 	var output strings.Builder
 	for _, request := range c.session.PollResolutionRequests() {
-		fmt.Fprintf(&output, "%s\t%d\n", request.PublicKeyHex, request.ID)
+		fmt.Fprintf(&output, "request\t%s\t%d\n", request.PublicKeyHex, request.ID)
+	}
+	for _, pass := range c.session.PollProbePasses() {
+		fmt.Fprintf(&output, "pass\t%s\t%s\n", pass.PublicKeyHex, pass.Endpoint)
+	}
+	return output.String(), true
+}
+
+// Status reports every peer's committed candidates with their states. Each
+// ASCII row is:
+//
+//	<public key> TAB <IPv4>:<port>=<state>[,<IPv4>:<port>=<state>...] LF
+//
+// Candidates keep the engine's list order and each <state> is a
+// [CandidateState] word. Peer rows come in no particular order. Liveness comes
+// from the control, not from the session, which keeps its last marks after
+// Stop. JNI returns rows if live, or null if there is no live control.
+func (c *Control) Status() (rows string, live bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.session == nil {
+		return "", false
+	}
+	var output strings.Builder
+	for key, candidates := range c.session.CandidateStatus() {
+		output.WriteString(key)
+		for i, candidate := range candidates {
+			separator := ","
+			if i == 0 {
+				separator = "\t"
+			}
+			fmt.Fprintf(&output, "%s%s=%s", separator, candidate.Endpoint, candidate.State)
+		}
+		output.WriteByte('\n')
 	}
 	return output.String(), true
 }

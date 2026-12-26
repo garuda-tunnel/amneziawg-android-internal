@@ -21,7 +21,7 @@ final class GoBackendStatistics {
     private GoBackendStatistics() { }
 
     /** Reads each public-key block independently; malformed keys are not peers. */
-    static Statistics parse(final String uapi, final Map<Key, List<String>> candidates,
+    static Statistics parse(final String uapi, final Map<Key, List<Statistics.Candidate>> candidates,
                             final LongSupplier elapsedMillis, final BooleanSupplier current) {
         final Statistics stats = new Statistics(elapsedMillis, current);
         Key key = null;

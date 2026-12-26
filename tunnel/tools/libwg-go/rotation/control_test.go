@@ -87,7 +87,7 @@ func startControlRequest(t *testing.T, c *Control, clock *engineClock) int64 {
 		clock.setTime(t, start.Add(elapsed))
 		synctest.Wait()
 	}
-	wantPrefix := controlKey + "\t"
+	wantPrefix := "request\t" + controlKey + "\t"
 	firstPoll, live := c.Poll()
 	idText, ok := strings.CutPrefix(firstPoll, wantPrefix)
 	idText, hasNewline := strings.CutSuffix(idText, "\n")
@@ -102,7 +102,7 @@ func startControlRequest(t *testing.T, c *Control, clock *engineClock) int64 {
 }
 
 // TestControlPollClaimsAndSubmitAcknowledgesOnlyLiveToken pins the ASCII
-// request shape, retry after malformed input, single use, and stale isolation.
+// request row, retry after malformed input, single use, and stale isolation.
 func TestControlPollClaimsAndSubmitAcknowledgesOnlyLiveToken(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clock := &engineClock{now: engineEpoch, timers: make(map[*engineTimer]time.Time)}
@@ -152,6 +152,67 @@ func TestControlPollClaimsAndSubmitAcknowledgesOnlyLiveToken(t *testing.T) {
 		replacement.Reset()
 		if accepted, err := replacement.Submit(controlKey, newID, ""); accepted || err != nil {
 			t.Fatalf("pre-reset token = (%t, %v), want (false, nil)", accepted, err)
+		}
+	})
+}
+
+// TestControlStatusListsEveryCandidateWithItsState: the UI depends on order
+// and on one state per candidate, and a stopped control must not offer the
+// frozen marks of its retired session as live status.
+func TestControlStatusListsEveryCandidateWithItsState(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clock := &engineClock{now: engineEpoch, timers: make(map[*engineTimer]time.Time)}
+		c := NewControl(clock, unusedProbe, func() error { return nil },
+			func(string, netip.AddrPort) error { return nil }, noHandshake, Log{})
+		defer c.Stop()
+		if rows, live := c.Status(); rows != "" || live {
+			t.Fatalf("status before start = (%q, %t), want empty and inactive", rows, live)
+		}
+		if err := c.Start(controlHeader + strings.Replace(controlRow, "192.0.2.1:51820", "192.0.2.1:51820,192.0.2.2:51820", 1)); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+
+		want := controlKey + "\t192.0.2.1:51820=trying,192.0.2.2:51820=untried\n"
+		if rows, live := c.Status(); rows != want || !live {
+			t.Fatalf("status = (%q, %t), want (%q, true)", rows, live, want)
+		}
+		if err := c.Stop(); err != nil {
+			t.Fatal(err)
+		}
+		if rows, live := c.Status(); rows != "" || live {
+			t.Fatalf("status after stop = (%q, %t), want empty and inactive", rows, live)
+		}
+	})
+}
+
+// TestControlPollCarriesProbePassRows: a pass must reach Java on the same poll
+// as requests, and only once, or Java would rewrite the last-good record on
+// every poll.
+func TestControlPollCarriesProbePassRows(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clock := &engineClock{now: engineEpoch, timers: make(map[*engineTimer]time.Time)}
+		replies := make(chan chan ProbeReply, 1)
+		c := NewControl(clock, func(netip.Addr, netip.Addr) (<-chan ProbeReply, func(), error) {
+			reply := make(chan ProbeReply, 1)
+			replies <- reply
+			return reply, func() {}, nil
+		}, func() error { return nil }, func(string, netip.AddrPort) error { return nil }, noHandshake, Log{})
+		defer c.Stop()
+		if err := c.Start(controlSpec); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+
+		(<-replies) <- ProbeReply{At: clock.Now()}
+		synctest.Wait()
+
+		want := "pass\t" + controlKey + "\t192.0.2.1:51820\n"
+		if rows, live := c.Poll(); rows != want || !live {
+			t.Fatalf("poll = (%q, %t), want (%q, true)", rows, live, want)
+		}
+		if rows, live := c.Poll(); rows != "" || !live {
+			t.Fatalf("second poll = (%q, %t), want empty and live", rows, live)
 		}
 	})
 }

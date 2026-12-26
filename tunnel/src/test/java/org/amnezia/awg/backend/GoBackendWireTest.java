@@ -2,8 +2,11 @@
 
 package org.amnezia.awg.backend;
 
+import org.amnezia.awg.backend.GoBackendWire.Poll;
+import org.amnezia.awg.backend.GoBackendWire.ProbePass;
 import org.amnezia.awg.backend.GoBackendWire.Request;
 import org.amnezia.awg.backend.GoBackendWire.Result;
+import org.amnezia.awg.backend.Statistics.Candidate;
 import org.amnezia.awg.config.InetEndpoint;
 import org.amnezia.awg.crypto.Key;
 import org.amnezia.awg.crypto.KeyFormatException;
@@ -19,6 +22,9 @@ import java.util.Map;
 
 import androidx.annotation.Nullable;
 
+import static org.amnezia.awg.backend.Statistics.CandidateState.ACTIVE;
+import static org.amnezia.awg.backend.Statistics.CandidateState.DEAD;
+import static org.amnezia.awg.backend.Statistics.CandidateState.UNTRIED;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
@@ -59,17 +65,42 @@ public class GoBackendWireTest {
     public void pollDecodesRowsAndReportsEveryMalformedOne() {
         final RecordingNative jni = new RecordingNative();
         final List<String> warnings = new ArrayList<>();
-        final List<String> valid = List.of(peerA.toHex() + "\t3", peerB.toHex() + "\t5");
-        final List<String> malformed = List.of("not-a-key\t4", peerB.toHex() + "\tnan", "no-separator");
+        final List<String> valid = List.of("request\t" + peerA.toHex() + "\t3", "request\t" + peerB.toHex() + "\t5");
+        final List<String> malformed = List.of("request\tnot-a-key\t4", "request\t" + peerB.toHex() + "\tnan",
+                "request\t" + peerB.toHex(), "request\t" + peerB.toHex() + "\t6\textra", "no-separator",
+                "pass\t" + peerA.toHex() + "\tnot-an-address:51820");
         jni.rows = valid.get(0) + '\n' + String.join("\n", malformed) + '\n' + valid.get(1) + '\n';
 
-        final List<Request> requests = new GoBackendWire(jni, (message, cause) -> warnings.add(message)).pollRequests(7);
+        final Poll poll = new GoBackendWire(jni, (message, cause) -> warnings.add(message)).poll(7);
 
-        assertEquals(List.of(new Request(peerA, 3), new Request(peerB, 5)), requests);
+        assertEquals(List.of(new Request(peerA, 3), new Request(peerB, 5)), poll.requests());
+        assertEquals(List.of(), poll.passes());
         for (final String row : malformed)
             assertTrue(row, warnings.stream().anyMatch(warning -> warning.contains(row)));
         for (final String row : valid)
             assertTrue(row, warnings.stream().noneMatch(warning -> warning.contains(row)));
+    }
+
+    /**
+     * Both row types decode; a malformed row is reported with its text and the others still count.
+     * A row type a newer native library adds must not cost Java the rows it does understand.
+     */
+    @Test
+    public void pollSkipsUnknownRowTypeAndKeepsOthers() throws Exception {
+        final RecordingNative jni = new RecordingNative();
+        final List<String> warnings = new ArrayList<>();
+        final String future = "future\t" + peerA.toHex() + "\tx";
+        final String ipv6Pass = "pass\t" + peerB.toHex() + "\t[2001:db8::1]:51820";
+        jni.rows = "request\t" + peerA.toHex() + "\t7\n" + future + '\n'
+                + "pass\t" + peerB.toHex() + "\t192.0.2.9:51820\n" + ipv6Pass + '\n';
+
+        final Poll poll = new GoBackendWire(jni, (message, cause) -> warnings.add(message)).poll(1);
+
+        assertEquals(List.of(new Request(peerA, 7)), poll.requests());
+        assertEquals(List.of(new ProbePass(peerB, (Inet4Address) InetAddress.getByName("192.0.2.9"))), poll.passes());
+        assertEquals(2, warnings.size());
+        assertTrue(warnings.get(0), warnings.get(0).contains(future));
+        assertTrue(warnings.get(1), warnings.get(1).contains(ipv6Pass));
     }
 
     /** An idle live handle claims nothing; a retired one reports that rotation is no longer live. */
@@ -77,9 +108,50 @@ public class GoBackendWireTest {
     public void pollDistinguishesIdleFromRetired() {
         final RecordingNative jni = new RecordingNative();
         jni.rows = "";
-        assertEquals(List.of(), wire(jni).pollRequests(7));
+        assertEquals(new Poll(List.of(), List.of()), wire(jni).poll(7));
         jni.rows = null;
-        assertNull(wire(jni).pollRequests(7));
+        assertNull(wire(jni).poll(7));
+    }
+
+    /** Status keeps engine order and maps each state word, because the details screen shows it as is. */
+    @Test
+    public void statusDecodesOrderedCandidatesWithStates() {
+        final RecordingNative jni = new RecordingNative();
+        jni.status = peerA.toHex() + "\t192.0.2.2:51820=active,192.0.2.1:51820=dead,192.0.2.3:51820=untried\n";
+
+        assertEquals(List.of(new Candidate("192.0.2.2:51820", ACTIVE), new Candidate("192.0.2.1:51820", DEAD),
+                new Candidate("192.0.2.3:51820", UNTRIED)), wire(jni).status(1).get(peerA));
+    }
+
+    /**
+     * A status row with an unknown state word or a bad key is reported with its text and skipped;
+     * the other peers' rows still decode. Showing part of a row would misstate the engine's list.
+     */
+    @Test
+    public void statusSkipsMalformedRowsAndKeepsOthers() {
+        final RecordingNative jni = new RecordingNative();
+        final List<String> warnings = new ArrayList<>();
+        final List<String> malformed = List.of(peerA.toHex() + "\t192.0.2.1:51820=active,192.0.2.2:51820=probing",
+                "not-a-key\t192.0.2.1:51820=dead", peerA.toHex() + "\t192.0.2.1:51820", peerA.toHex());
+        jni.status = String.join("\n", malformed) + '\n' + peerB.toHex() + "\t192.0.2.9:51820=trying\n";
+
+        final Map<Key, List<Candidate>> status =
+                new GoBackendWire(jni, (message, cause) -> warnings.add(message)).status(1);
+
+        assertEquals(Map.of(peerB, List.of(new Candidate("192.0.2.9:51820", Statistics.CandidateState.TRYING))), status);
+        assertEquals(malformed.size(), warnings.size());
+        for (final String row : malformed)
+            assertTrue(row, warnings.stream().anyMatch(warning -> warning.contains(row)));
+    }
+
+    /** Review Focus 4: a status read that races DOWN hits a retired handle and yields null, not a throw. */
+    @Test
+    public void statusOfRetiredHandleIsEmpty() {
+        final RecordingNative jni = new RecordingNative();
+        jni.status = null;
+        assertNull(wire(jni).status(1));
+        jni.status = "";
+        assertEquals(Map.of(), wire(jni).status(1));
     }
 
     /** A resolution is the comma-joined list for the request's key and token. */
@@ -121,12 +193,14 @@ public class GoBackendWireTest {
         private final List<String> submissions = new ArrayList<>();
         private String spec = "";
         @Nullable private String rows = "";
+        @Nullable private String status = "";
         private int result;
 
         @Override public void turnOff(final int handle) { throw new AssertionError("not a wire call"); }
         @Override @Nullable public String getConfig(final int handle) { throw new AssertionError("not a wire call"); }
         @Override public int startRotation(final int handle, final String spec) { this.spec = spec; return result; }
         @Override @Nullable public String pollRotationRequests(final int handle) { return rows; }
+        @Override @Nullable public String rotationStatus(final int handle) { return status; }
         @Override public void resetRotation(final int handle) { throw new AssertionError("not a wire call"); }
 
         @Override

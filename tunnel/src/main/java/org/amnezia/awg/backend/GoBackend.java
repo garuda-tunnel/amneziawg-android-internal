@@ -160,7 +160,7 @@ public final class GoBackend implements Backend.LiveConfig {
         if (session == null)
             return new Statistics(platform::elapsedRealtime, () -> false);
         final String uapi = awgGetConfig(session.handle());
-        return GoBackendStatistics.parse(uapi == null ? "" : uapi, session.candidates(),
+        return GoBackendStatistics.parse(uapi == null ? "" : uapi, session.candidateStatus(),
                 platform::elapsedRealtime, () -> sessions.isCurrent(session));
     }
 
@@ -490,6 +490,7 @@ public final class GoBackend implements Backend.LiveConfig {
         @Override public void turnOff(final int handle) { awgTurnOff(handle); }
         @Override public int startRotation(final int handle, final String spec) { return awgStartRotation(handle, spec); }
         @Override @Nullable public String pollRotationRequests(final int handle) { return awgPollRotationRequests(handle); }
+        @Override @Nullable public String rotationStatus(final int handle) { return awgGetRotationStatus(handle); }
         @Override public int submitResolution(final int handle, final String key, final long token, final String endpoints) {
             return awgSubmitRotationResolution(handle, key, token, endpoints);
         }

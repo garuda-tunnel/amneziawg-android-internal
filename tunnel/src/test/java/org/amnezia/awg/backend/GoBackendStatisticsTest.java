@@ -2,6 +2,7 @@
 
 package org.amnezia.awg.backend;
 
+import org.amnezia.awg.backend.Statistics.Candidate;
 import org.amnezia.awg.crypto.Key;
 
 import org.junit.Test;
@@ -12,6 +13,8 @@ import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
+import static org.amnezia.awg.backend.Statistics.CandidateState.ACTIVE;
+import static org.amnezia.awg.backend.Statistics.CandidateState.DEAD;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
@@ -26,7 +29,8 @@ public class GoBackendStatisticsTest {
         final Key rotatingKey = Key.fromHex("01".repeat(32));
         final Key ordinaryKey = Key.fromHex("02".repeat(32));
         final Key noEndpointKey = Key.fromHex("03".repeat(32));
-        final List<String> candidates = new ArrayList<>(List.of("198.51.100.4:51820", "198.51.100.3:51820"));
+        final List<Candidate> candidates = new ArrayList<>(List.of(
+                new Candidate("198.51.100.4:51820", DEAD), new Candidate("198.51.100.3:51820", ACTIVE)));
         final Statistics parsed = GoBackendStatistics.parse(
                 "public_key=" + rotatingKey.toHex() + "\nendpoint=198.51.100.3:51820\n"
                         + "rx_bytes=10\ntx_bytes=20\nlast_handshake_time_sec=123\nlast_handshake_time_nsec=456789000\n"
@@ -40,7 +44,8 @@ public class GoBackendStatisticsTest {
         assertEquals("[2001:db8::1]:51820", parsed.peer(ordinaryKey).appliedEndpoint());
         assertNull(parsed.peer(noEndpointKey).appliedEndpoint());
         assertEquals(List.of(), parsed.peer(ordinaryKey).endpointCandidates());
-        assertEquals(List.of("198.51.100.4:51820", "198.51.100.3:51820"), parsed.peer(rotatingKey).endpointCandidates());
+        assertEquals(List.of(new Candidate("198.51.100.4:51820", DEAD), new Candidate("198.51.100.3:51820", ACTIVE)),
+                parsed.peer(rotatingKey).endpointCandidates());
         assertThrows(UnsupportedOperationException.class, parsed.peer(rotatingKey).endpointCandidates()::clear);
         assertEquals(3, parsed.peers().length);
         assertEquals(10, parsed.totalRx());

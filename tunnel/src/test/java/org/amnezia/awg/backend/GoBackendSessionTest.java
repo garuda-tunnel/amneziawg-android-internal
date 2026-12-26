@@ -3,6 +3,7 @@
 package org.amnezia.awg.backend;
 
 import org.amnezia.awg.backend.GoBackendSession.DnsAdmission;
+import org.amnezia.awg.backend.Statistics.Candidate;
 import org.amnezia.awg.config.Config;
 import org.amnezia.awg.config.InetEndpoint;
 import org.amnezia.awg.crypto.Key;
@@ -37,6 +38,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
+
+import androidx.annotation.Nullable;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -278,7 +281,6 @@ public class GoBackendSessionTest {
             for (int i = 1; i <= GoBackendSession.MAX_CANDIDATES; ++i)
                 firstAnswer.add("192.0.2." + i + ":51820");
             assertEquals(firstAnswer, new HashSet<>(nativeCandidates));
-            assertEquals(nativeCandidates, owner.current().candidates().get(f.peerA));
             assertEquals(List.of("endpoint=" + nativeCandidates.get(0)), f.activatedUapis.get(0).lines()
                     .filter(line -> line.startsWith("endpoint=")).toList());
         } finally {
@@ -326,7 +328,7 @@ public class GoBackendSessionTest {
         assertEquals(List.of(true), f.activatedRotating);
         assertEquals(List.of("endpoint=192.0.2.1:51820"), f.activatedUapis.get(0).lines()
                 .filter(line -> line.startsWith("endpoint=")).toList());
-        assertEquals(List.of(OLD_A), f.owner.current().candidates().get(f.peerA));
+        assertEquals(f.peerA.toHex() + "\t10.0.0.2\t0\t" + OLD_A, f.nativeCalls.spec.split("\n")[1]);
     }
 
     /**
@@ -718,7 +720,6 @@ public class GoBackendSessionTest {
         final List<Submission> beforeTimeout = new ArrayList<>();
         final List<Submission> afterTimeout = new ArrayList<>();
         final List<Boolean> pendingWork = new ArrayList<>();
-        final Map<Key, List<String>> currentCandidates = new HashMap<>();
         final List<Long> timeoutTimes = new ArrayList<>();
 
         f.resolver = (endpoint, cancelled) -> {
@@ -731,7 +732,6 @@ public class GoBackendSessionTest {
                 f.scheduler.advance(1);
                 afterTimeout.addAll(f.nativeCalls.submissions);
                 timeoutTimes.add(f.scheduler.now - startedAt);
-                currentCandidates.putAll(old.candidates());
 
                 f.nativeCalls.request(f.peerA, 3);
                 f.scheduler.advance(1000);
@@ -752,14 +752,11 @@ public class GoBackendSessionTest {
         assertEquals(List.of(resolvedB), beforeTimeout);
         assertEquals(List.of(resolvedB, new Submission(OLD_HANDLE, f.peerA.toHex(), 1, "")), afterTimeout);
         assertEquals(List.of(5000L), timeoutTimes);
-        assertEquals(List.of(NEW_B), currentCandidates.get(f.peerB));
-        assertEquals(List.of(OLD_A), currentCandidates.get(f.peerA));
         assertEquals(List.of(false), pendingWork);
         assertEquals(new Submission(OLD_HANDLE, f.peerA.toHex(), 3, ""), f.nativeCalls.submissions.get(2));
         final List<Submission> lateSubmissionsToReplacement = new ArrayList<>(f.nativeCalls.submissions.subList(3, f.nativeCalls.submissions.size()));
         assertEquals(List.of(), lateSubmissionsToReplacement);
         assertEquals(NEW_HANDLE, f.owner.current().handle());
-        assertEquals(List.of(OLD_A), f.owner.current().candidates().get(f.peerA));
         assertEquals(2, f.warnings.size());
     }
 
@@ -925,27 +922,30 @@ public class GoBackendSessionTest {
         f.deliver();
 
         assertEquals(List.of(session.tunnel()), f.deliveredConnectedCallbacks);
-        assertEquals(List.of(NEW_A), session.candidates().get(f.peerA));
+        assertEquals(List.of(new Submission(OLD_HANDLE, f.peerA.toHex(), 1, NEW_A)), f.nativeCalls.submissions);
     }
 
     /** A malformed submission is a Java/native contract bug, not a stale token. */
     @Test
     public void warnsWhenNativeRejectsTheResolutionFormat() throws Exception {
         final Fixture f = new Fixture();
-        final GoBackendSession session = f.rotating(OLD_HANDLE);
+        f.rotating(OLD_HANDLE);
         f.nativeCalls.result = -2;
         f.resolver = (endpoint, cancelled) -> List.of(ip(198, 51, 100, 1));
         f.resolve(f.peerA, 1);
 
         assertEquals(1, f.warnings.size());
-        assertEquals(List.of(OLD_A), session.candidates().get(f.peerA));
     }
 
-    /** The display changes only for accepted nonempty results and never shares mutable lists. */
+    /**
+     * Native rotation receives the distinct DNS answer capped at its limit, and an empty answer
+     * submits an empty list, which keeps the native candidates. Go owns the displayed list, so
+     * what Go receives is what the details screen later shows.
+     */
     @Test
-    public void onlyAcceptedNonemptyResultsReplaceImmutableCandidates() throws Exception {
+    public void resolutionSubmitsTheCappedDistinctAnswer() throws Exception {
         final Fixture f = new Fixture();
-        final GoBackendSession session = f.rotating(OLD_HANDLE);
+        f.rotating(OLD_HANDLE);
         final List<InetAddress> answer = new ArrayList<>(List.of(ip(198, 51, 100, 1)));
         final Set<String> firstSixteen = new HashSet<>();
         for (int i = 1; i <= 17; ++i) {
@@ -959,30 +959,63 @@ public class GoBackendSessionTest {
                 f.scheduler::now, f.scheduler, cancelled);
         f.resolve(f.peerA, 1);
 
-        final Map<Key, List<String>> beforeRejectedToken = session.candidates();
-        final List<String> acceptedCandidates = beforeRejectedToken.get(f.peerA);
-        assertEquals(GoBackendSession.MAX_CANDIDATES, acceptedCandidates.size());
-        assertEquals(firstSixteen, new HashSet<>(acceptedCandidates));
-        assertThrows(UnsupportedOperationException.class, beforeRejectedToken::clear);
-        assertThrows(UnsupportedOperationException.class, acceptedCandidates::clear);
+        final List<String> submitted = List.of(f.nativeCalls.submissions.get(0).endpoints().split(","));
+        assertEquals(GoBackendSession.MAX_CANDIDATES, submitted.size());
+        assertEquals(firstSixteen, new HashSet<>(submitted));
         f.nativeCalls.result = 1;
         f.resolver = (endpoint, cancelled) -> List.of(ip(203, 0, 113, 1));
         f.resolve(f.peerA, 2);
-        final Map<Key, List<String>> afterRejectedToken = session.candidates();
-        assertEquals(beforeRejectedToken, afterRejectedToken);
+        assertEquals(new Submission(OLD_HANDLE, f.peerA.toHex(), 2, "203.0.113.1:51820"), f.nativeCalls.submissions.get(1));
 
         f.nativeCalls.result = 0;
         f.resolver = (endpoint, cancelled) -> List.of();
         f.resolve(f.peerA, 3);
-        assertEquals(beforeRejectedToken, session.candidates());
         assertEquals(new Submission(OLD_HANDLE, f.peerA.toHex(), 3, ""), f.nativeCalls.submissions.get(2));
+    }
+
+    /**
+     * The details screen reads candidates and their states from native rotation, the only owner
+     * of the list; a Java copy could drift from what the engine actually probes.
+     */
+    @Test
+    public void statisticsCandidatesComeFromNativeStatus() throws Exception {
+        final Fixture f = new Fixture();
+        final GoBackendSession session = f.rotating(OLD_HANDLE);
+        f.nativeCalls.rotationStatus = f.peerA.toHex() + "\t" + NEW_A + "=active," + OLD_A + "=dead\n";
+
+        assertEquals(List.of(new Candidate(NEW_A, Statistics.CandidateState.ACTIVE),
+                new Candidate(OLD_A, Statistics.CandidateState.DEAD)), session.candidateStatus().get(f.peerA));
+    }
+
+    /**
+     * Review Focus 4: a statistics refresh that races DOWN reads a retired handle. Native returns
+     * null, and the session reports no candidates instead of throwing into the UI refresh.
+     */
+    @Test
+    public void statusOfRetiredHandleIsEmpty() throws Exception {
+        final Fixture f = new Fixture();
+        final GoBackendSession session = f.rotating(OLD_HANDLE);
+        f.nativeCalls.rotationStatus = null;
+
+        assertEquals(Map.of(), session.candidateStatus());
+    }
+
+    /** A session without rotating peers has no candidates and makes no native status call. */
+    @Test
+    public void nonrotatingSessionHasNoCandidatesWithoutNativeCall() throws Exception {
+        final Fixture f = new Fixture();
+        final GoBackendSession session = f.publish(new Object(), new TestTunnel(), OLD_HANDLE);
+        f.nativeCalls.rotationStatus = f.peerA.toHex() + "\t" + OLD_A + "=active\n";
+
+        assertEquals(Map.of(), session.candidateStatus());
+        assertEquals(0, f.nativeCalls.statusReads);
     }
 
     /** A newer request supersedes a queued worker, and a duplicate or older token cannot revive it. */
     @Test
     public void newerTokenCancelsOlderQueuedWork() throws Exception {
         final Fixture f = new Fixture();
-        final GoBackendSession session = f.rotating(OLD_HANDLE);
+        f.rotating(OLD_HANDLE);
         f.nativeCalls.request(f.peerA, 1);
         f.scheduler.advance(1000);
         f.nativeCalls.request(f.peerA, 2);
@@ -995,7 +1028,6 @@ public class GoBackendSessionTest {
             f.work.remove().run();
 
         assertEquals(List.of(new Submission(OLD_HANDLE, f.peerA.toHex(), 2, NEW_A)), f.nativeCalls.submissions);
-        assertEquals(List.of(NEW_A), session.candidates().get(f.peerA));
     }
 
     /** A network-change hint reaches native rotation only once the rotating session is published. */
@@ -1221,6 +1253,9 @@ public class GoBackendSessionTest {
         private final List<Submission> submissions = new ArrayList<>();
         private final List<Integer> resets = new ArrayList<>();
         private final Map<Key, Long> requests = new HashMap<>();
+        private final List<String> passes = new ArrayList<>();
+        @Nullable private String rotationStatus = "";
+        private int statusReads;
         private int result;
         private Runnable onReset = () -> { };
         private String spec = "";
@@ -1236,6 +1271,10 @@ public class GoBackendSessionTest {
             requests.put(key, token);
         }
 
+        private void pass(final Key key, final String endpoint) {
+            passes.add("pass\t" + key.toHex() + '\t' + endpoint + '\n');
+        }
+
         @Override public void turnOff(final int handle) { handlesClosed.add(handle); }
         @Override public String getConfig(final int handle) { return readConfig.get(); }
         @Override public int startRotation(final int handle, final String spec) { this.spec = spec; return result; }
@@ -1247,9 +1286,18 @@ public class GoBackendSessionTest {
             if (closed)
                 return null;
             final StringBuilder rows = new StringBuilder();
-            requests.forEach((key, token) -> rows.append(key.toHex()).append('\t').append(token).append('\n'));
+            requests.forEach((key, token) -> rows.append("request\t").append(key.toHex()).append('\t').append(token).append('\n'));
             requests.clear();
+            passes.forEach(rows::append);
+            passes.clear();
             return rows.toString();
+        }
+
+        @Override
+        @Nullable
+        public String rotationStatus(final int handle) {
+            statusReads++;
+            return rotationStatus;
         }
 
         @Override

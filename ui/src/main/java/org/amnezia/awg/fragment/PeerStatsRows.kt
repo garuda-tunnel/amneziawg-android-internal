@@ -9,4 +9,4 @@ import org.amnezia.awg.backend.Statistics
  * input, because after a failed save it can lag behind the config the session runs.
  */
 internal fun endpointCandidatesText(stats: Statistics.PeerStats?): String? =
-    stats?.endpointCandidates?.takeIf { it.isNotEmpty() }?.joinToString(", ")
+    stats?.endpointCandidates?.takeIf { it.isNotEmpty() }?.joinToString(", ") { it.endpoint }
