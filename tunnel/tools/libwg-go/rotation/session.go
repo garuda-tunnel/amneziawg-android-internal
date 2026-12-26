@@ -156,8 +156,7 @@ func Start(clock Clock, source netip.Addr, peers []PeerConfig, probe ProbeFunc, 
 		s.peers[p.PublicKeyHex] = &rotationPeer{
 			session: s, key: p.PublicKeyHex, name: peerName(p.PublicKeyHex), target: p.Target, resolve: p.Resolve,
 			applied: p.Candidates[0], candidates: copyCandidates(p.Candidates), reset: make(chan struct{}, 1),
-			// The applied endpoint is on trial from the first probe, so no
-			// previous session's verdict can leak into this one.
+			// The applied candidate starts on trial.
 			marks: map[netip.AddrPort]CandidateState{p.Candidates[0]: Trying},
 		}
 	}
@@ -224,8 +223,8 @@ func (s *Session) CandidateStatus() map[string][]CandidateStatus {
 }
 
 // PollProbePasses claims each peer's pending pass, at most one per peer: the
-// latest address to pass while unclaimed. It returns nil after Stop, so a
-// retired session cannot offer a record to write. It never waits on peer I/O.
+// latest address to pass while unclaimed. It returns nil whenever no pass is
+// pending, which is always the case after Stop; nil does not report liveness.
 func (s *Session) PollProbePasses() []ProbePass {
 	var passes []ProbePass
 	for key, p := range s.peers {
@@ -286,7 +285,7 @@ type peerResolution struct {
 
 // awaitResolution reports whether the request was answered or expired without
 // a reset or stop. requestMu protects token publication, claiming and list
-// commits, the candidate marks and the pending pass. The timer and every
+// commits (see rotationPeer for the lock's scope). The timer and every
 // blocking operation run without the lock.
 func (p *rotationPeer) awaitResolution() bool {
 	s := p.session

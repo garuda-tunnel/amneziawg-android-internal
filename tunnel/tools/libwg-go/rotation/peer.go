@@ -46,18 +46,18 @@ type rotationPeer struct {
 	resolve bool
 	reset   chan struct{}
 
-	// The worker owns its scan and applied endpoint. Candidate lists shared
-	// with request methods are immutable once committed under requestMu.
+	// The worker owns its scan, applied endpoint and candidate list: a list
+	// is immutable once committed, so the worker reads it without a lock.
 	applied          netip.AddrPort
 	backoff          time.Duration
 	failedRounds     int
 	failureReason    switchReason
 	warnedProbeStart bool
-	// The worker owns the fields above and its committed candidate list: a
-	// list is immutable once committed, so the worker reads it without the
-	// lock. requestMu guards the fields below against CandidateStatus and
-	// PollProbePasses, which never wait on peer I/O: it is held only to copy
-	// or write them, never across apply, a probe or a handshake read.
+	// requestMu guards the fields below, the per-peer state shared with the
+	// request methods PollResolutionRequests, SubmitResolution, Reset,
+	// CandidateStatus and PollProbePasses. None of them waits on peer I/O,
+	// so the lock is held only to copy or write these fields, never across
+	// apply, a probe or a handshake read.
 	requestMu   sync.Mutex
 	candidates  []netip.AddrPort
 	pending     *peerResolution
@@ -187,18 +187,17 @@ func (p *rotationPeer) clearMarks() {
 
 // mark records a verdict-bearing state for address: Trying, Active or Dead.
 // Only a new round forgets marks; none is ever written back to Untried.
+// Start allocates the map, so it is never nil here.
 func (p *rotationPeer) mark(address netip.AddrPort, state CandidateState) {
 	p.requestMu.Lock()
-	if p.marks == nil {
-		p.marks = make(map[netip.AddrPort]CandidateState)
-	}
 	p.marks[address] = state
 	p.requestMu.Unlock()
 }
 
-// passed records a replied probe on address and raises the pass flag when the
-// address changed since the peer's last pass.
-func (p *rotationPeer) passed(address netip.AddrPort) {
+// recordPass notes a replied probe on address and raises the pass flag when
+// the address changed since the peer's last pass, so an unclaimed pass on the
+// same address stays one event however many healthy probes follow it.
+func (p *rotationPeer) recordPass(address netip.AddrPort) {
 	p.requestMu.Lock()
 	if address != p.lastPassed {
 		p.lastPassed = address
@@ -241,7 +240,8 @@ func (p *rotationPeer) scan(candidates []netip.AddrPort, start, count int) scanE
 // without an idle gap. It returns scanFailed after three consecutive misses
 // and records why in failureReason, from one read of the handshake time: a
 // handshake completed on this address since its trial began means the path
-// carried WireGuard. The address is Trying for the trial and Dead at the verdict.
+// carried WireGuard. The address is Trying for the trial, Active on a reply,
+// Trying again on a miss, and Dead at the verdict.
 func (p *rotationPeer) probeAddress() scanEnd {
 	s := p.session
 	applied := p.applied
@@ -267,7 +267,7 @@ func (p *rotationPeer) probeAddress() scanEnd {
 		p.backoff = 0
 		p.failedRounds = 0
 		p.mark(applied, Active)
-		p.passed(applied)
+		p.recordPass(applied)
 		if !p.waitUntil(sent.Add(healthyInterval)) {
 			return scanInterrupted
 		}
