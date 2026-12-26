@@ -59,16 +59,21 @@ public class GoBackendLastGoodTest {
         assertFalse(record().exists());
     }
 
-    /** Spec: a pass of the stored address is not rewritten, so a healthy peer costs no flash writes. */
+    /**
+     * Spec: a pass of the stored address is not rewritten, so a healthy peer costs no flash writes.
+     * The record's modification time is the observable proof that no write happened.
+     */
     @Test
     public void unchangedAddressIsNotRewritten() throws Exception {
         final GoBackendLastGood store = new GoBackendLastGood(tmp.getRoot());
         store.remember(key, endpoint, ip(3));
-        write(record(), "192.0.2.99\n");
+        final long old = 1_000_000_000_000L;
+        assertTrue(record().setLastModified(old));
 
         store.remember(key, endpoint, ip(3));
 
-        assertEquals("192.0.2.99\n", read(record()));
+        assertEquals(old, record().lastModified());
+        assertEquals("192.0.2.3\n", read(record()));
     }
 
     /** A port change is a different record, so the old port's address is not applied. */
