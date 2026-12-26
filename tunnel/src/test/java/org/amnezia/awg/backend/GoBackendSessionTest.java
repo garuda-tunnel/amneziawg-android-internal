@@ -988,8 +988,8 @@ public class GoBackendSessionTest {
     }
 
     /**
-     * Review Focus 4: a statistics refresh that races DOWN reads a retired handle. Native returns
-     * null, and the session reports no candidates instead of throwing into the UI refresh.
+     * A statistics refresh that races DOWN reads a retired handle. Native returns null, and the
+     * session reports no candidates instead of throwing into the UI refresh.
      */
     @Test
     public void statusOfRetiredHandleIsEmpty() throws Exception {

@@ -81,8 +81,8 @@ final class GoBackendWire {
 
     /**
      * Claims pending requests and probe passes. Returns null once the handle is not live; each
-     * malformed row, including a row type this version does not know, is reported with its text
-     * and skipped.
+     * malformed row, including a row type this version does not know or a nonpositive request ID,
+     * is reported with its text and skipped.
      */
     @Nullable Poll poll(final int handle) {
         final String rows = jni.pollRotationRequests(handle);
@@ -93,9 +93,13 @@ final class GoBackendWire {
         for (final String row : rows(rows)) {
             final String[] fields = row.split("\t", -1);
             try {
-                if (fields.length == 3 && fields[0].equals("request"))
-                    requests.add(new Request(Key.fromHex(fields[1]), Long.parseLong(fields[2])));
-                else if (fields.length == 3 && fields[0].equals("pass"))
+                if (fields.length == 3 && fields[0].equals("request")) {
+                    final long token = Long.parseLong(fields[2]);
+                    if (token > 0)
+                        requests.add(new Request(Key.fromHex(fields[1]), token));
+                    else
+                        malformed(row, null);
+                } else if (fields.length == 3 && fields[0].equals("pass"))
                     passes.add(new ProbePass(Key.fromHex(fields[1]), ipv4(fields[2])));
                 else
                     malformed(row, null);

@@ -58,8 +58,8 @@ public class GoBackendWireTest {
     }
 
     /**
-     * Request rows decode to typed requests; every malformed row is reported and skipped, not fatal.
-     * Only which rows are reported is pinned, not the wording or the number of warnings.
+     * Request rows decode to typed requests; every malformed row, including a nonpositive ID, is
+     * reported once and skipped, not fatal. The wording of the warnings is not pinned.
      */
     @Test
     public void pollDecodesRowsAndReportsEveryMalformedOne() {
@@ -67,14 +67,16 @@ public class GoBackendWireTest {
         final List<String> warnings = new ArrayList<>();
         final List<String> valid = List.of("request\t" + peerA.toHex() + "\t3", "request\t" + peerB.toHex() + "\t5");
         final List<String> malformed = List.of("request\tnot-a-key\t4", "request\t" + peerB.toHex() + "\tnan",
-                "request\t" + peerB.toHex(), "request\t" + peerB.toHex() + "\t6\textra", "no-separator",
-                "pass\t" + peerA.toHex() + "\tnot-an-address:51820");
+                "request\t" + "03".repeat(32), "request\t" + peerB.toHex() + "\t6\textra", "no-separator",
+                "pass\t" + peerA.toHex() + "\tnot-an-address:51820", "request\t" + peerA.toHex() + "\t0",
+                "request\t" + peerB.toHex() + "\t-3");
         jni.rows = valid.get(0) + '\n' + String.join("\n", malformed) + '\n' + valid.get(1) + '\n';
 
         final Poll poll = new GoBackendWire(jni, (message, cause) -> warnings.add(message)).poll(7);
 
         assertEquals(List.of(new Request(peerA, 3), new Request(peerB, 5)), poll.requests());
         assertEquals(List.of(), poll.passes());
+        assertEquals(malformed.size(), warnings.size());
         for (final String row : malformed)
             assertTrue(row, warnings.stream().anyMatch(warning -> warning.contains(row)));
         for (final String row : valid)
@@ -144,7 +146,7 @@ public class GoBackendWireTest {
             assertTrue(row, warnings.stream().anyMatch(warning -> warning.contains(row)));
     }
 
-    /** Review Focus 4: a status read that races DOWN hits a retired handle and yields null, not a throw. */
+    /** A status read that races DOWN hits a retired handle and yields null, not a throw. */
     @Test
     public void statusOfRetiredHandleIsEmpty() {
         final RecordingNative jni = new RecordingNative();
