@@ -58,7 +58,7 @@ func SetEndpoint(dev *device.Device, publicKeyHex string, endpoint string) error
 		return ErrUnknownPeer
 	}
 	if err := dev.IpcSet("public_key=" + publicKeyHex + "\nupdate_only=true\nendpoint=" + endpoint + "\n"); err != nil {
-		return fmt.Errorf("setting endpoint of peer %s to %q: %w", publicKeyHex, endpoint, err)
+		return fmt.Errorf("setting endpoint: %w", err)
 	}
 	return nil
 }

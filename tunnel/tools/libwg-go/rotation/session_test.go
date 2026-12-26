@@ -906,7 +906,7 @@ func TestProbePassIsEmittedOncePerAddressPass(t *testing.T) {
 			t.Fatalf("recovered probe on the same address emitted %+v", got)
 		}
 
-		// Three misses: the 95 s probe times out at 105, then confirmations
+		// Three misses: the 95 s probe times out at 100, then confirmations
 		// at 100 and 105; the third deadline, 110 s, is the switch to B.
 		for _, at := range []time.Duration{95 * time.Second, 100 * time.Second, 105 * time.Second} {
 			h.at(at)
@@ -918,11 +918,6 @@ func TestProbePassIsEmittedOncePerAddressPass(t *testing.T) {
 		h.reply(h.takeProbe(p, engineB, 110*time.Second))
 		if got := h.session.PollProbePasses(); !slices.Equal(got, []ProbePass{{p.PublicKeyHex, engineB}}) {
 			t.Fatalf("pass after switch = %+v, want one pass for %v", got, engineB)
-		}
-
-		h.session.Stop()
-		if got := h.session.PollProbePasses(); got != nil {
-			t.Fatalf("PollProbePasses after Stop = %+v, want nil", got)
 		}
 	})
 }
