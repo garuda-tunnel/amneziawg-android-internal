@@ -14,6 +14,7 @@ import org.junit.rules.TemporaryFolder;
 
 import java.io.BufferedReader;
 import java.io.File;
+import java.io.FileDescriptor;
 import java.io.StringReader;
 import java.net.Inet4Address;
 import java.net.InetAddress;
@@ -32,6 +33,9 @@ import java.util.concurrent.AbstractExecutorService;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Delayed;
+import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
@@ -1204,6 +1208,41 @@ public class GoBackendSessionTest {
         }
     }
 
+    /**
+     * The rotation poll is the one task that picks up every peer's DNS request, so a pass whose
+     * write is stuck in its sync must not delay it: peer B would lose its 8 s request window.
+     */
+    @Test(timeout = 10_000)
+    public void blockedLastGoodWriteDoesNotDelayAnotherPeersDnsRequest() throws Exception {
+        final Fixture f = new Fixture();
+        final CountDownLatch inSync = new CountDownLatch(1);
+        final CountDownLatch release = new CountDownLatch(1);
+        final ExecutorService writer = Executors.newSingleThreadExecutor();
+        f.lastGoodWriter = writer;
+        f.lastGoodSync = fd -> {
+            inSync.countDown();
+            try {
+                release.await();
+            } catch (final InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        };
+        try {
+            f.rotating(OLD_HANDLE);
+            f.nativeCalls.pass(f.peerA, "192.0.2.5:51820");
+            f.scheduler.advance(1000);
+            inSync.await();
+
+            f.nativeCalls.request(f.peerB, 1);
+            f.scheduler.advance(1000);
+
+            assertFalse("peer B's DNS request was not picked up", f.work.isEmpty());
+        } finally {
+            release.countDown();
+            writer.shutdown();
+        }
+    }
+
     /** A network-change hint reaches native rotation only once the rotating session is published. */
     @Test
     public void resetRotationWaitsForPublication() throws Exception {
@@ -1309,6 +1348,8 @@ public class GoBackendSessionTest {
         private long now;
         private long clockStep;
         private File lastGoodDir = new File(tmp.getRoot(), "last-good");
+        private Executor lastGoodWriter = Runnable::run;
+        private GoBackendLastGood.Sync lastGoodSync = FileDescriptor::sync;
         private InetEndpoint.Resolver startupDns = host -> {
             throw new java.net.UnknownHostException(host);
         };
@@ -1340,7 +1381,7 @@ public class GoBackendSessionTest {
 
         /** A store over {@link #lastGoodDir}, as the backend builds it from its platform. */
         private GoBackendLastGood lastGood() {
-            return new GoBackendLastGood(lastGoodDir);
+            return new GoBackendLastGood(lastGoodDir, lastGoodWriter, lastGoodSync);
         }
 
         /** Records rotation lines with their level, as logcat shows them. */
@@ -1400,7 +1441,7 @@ public class GoBackendSessionTest {
                     return startupDns.resolve(host);
                 }
                 @Override public File lastGoodDirectory() { return lastGoodDir; }
-            });
+            }, lastGoodWriter);
         }
 
         private GoBackendServices<Object>.Generation generation(final Object service) {

@@ -10,13 +10,19 @@ import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
 import java.io.File;
+import java.io.FileDescriptor;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
@@ -43,7 +49,7 @@ public class GoBackendLastGoodTest {
      */
     @Test
     public void rememberedAddressMovesFrontWhenResolutionStillHasIt() throws Exception {
-        final GoBackendLastGood store = new GoBackendLastGood(tmp.getRoot());
+        final GoBackendLastGood store = store(tmp.getRoot());
         store.remember(key, endpoint, ip(3));
 
         assertEquals(List.of(ip(3), ip(1), ip(2)), store.orderAtStartup(key, endpoint, List.of(ip(1), ip(3), ip(2))));
@@ -52,7 +58,7 @@ public class GoBackendLastGoodTest {
     /** Anti-goal: never connect to an address current DNS no longer returns; the record is forgotten. */
     @Test
     public void recordIsDeletedWhenResolutionDropsIt() throws Exception {
-        final GoBackendLastGood store = new GoBackendLastGood(tmp.getRoot());
+        final GoBackendLastGood store = store(tmp.getRoot());
         store.remember(key, endpoint, ip(9));
 
         assertEquals(List.of(ip(1), ip(2)), store.orderAtStartup(key, endpoint, List.of(ip(1), ip(2))));
@@ -65,7 +71,7 @@ public class GoBackendLastGoodTest {
      */
     @Test
     public void unchangedAddressIsNotRewritten() throws Exception {
-        final GoBackendLastGood store = new GoBackendLastGood(tmp.getRoot());
+        final GoBackendLastGood store = store(tmp.getRoot());
         store.remember(key, endpoint, ip(3));
         final long old = 1_000_000_000_000L;
         assertTrue(record().setLastModified(old));
@@ -79,7 +85,7 @@ public class GoBackendLastGoodTest {
     /** A port change is a different record, so the old port's address is not applied. */
     @Test
     public void recordIsKeyedByHostAndPort() throws Exception {
-        final GoBackendLastGood store = new GoBackendLastGood(tmp.getRoot());
+        final GoBackendLastGood store = store(tmp.getRoot());
         store.remember(key, endpoint, ip(3));
 
         assertEquals(List.of(ip(1), ip(3)),
@@ -92,7 +98,7 @@ public class GoBackendLastGoodTest {
         write(record(), "not-an-ip\n");
 
         assertEquals(List.of(ip(1), ip(2)),
-                new GoBackendLastGood(tmp.getRoot()).orderAtStartup(key, endpoint, List.of(ip(1), ip(2))));
+                store(tmp.getRoot()).orderAtStartup(key, endpoint, List.of(ip(1), ip(2))));
         assertFalse(record().exists());
     }
 
@@ -103,7 +109,7 @@ public class GoBackendLastGoodTest {
     @Test
     public void writeCreatesTheDirectoryAtomically() throws Exception {
         final File directory = new File(tmp.getRoot(), "d");
-        new GoBackendLastGood(directory).remember(key, endpoint, ip(3));
+        store(directory).remember(key, endpoint, ip(3));
 
         assertArrayEquals(new String[]{GoBackendLastGood.fileName(key, endpoint)}, directory.list());
         assertEquals("192.0.2.3\n", read(new File(directory, GoBackendLastGood.fileName(key, endpoint))));
@@ -115,7 +121,7 @@ public class GoBackendLastGoodTest {
      */
     @Test
     public void recordsOfOtherKeysAndHostsAreIndependent() throws Exception {
-        final GoBackendLastGood store = new GoBackendLastGood(tmp.getRoot());
+        final GoBackendLastGood store = store(tmp.getRoot());
         final Key otherKey = Key.fromHex("02".repeat(32));
         final InetEndpoint otherHost = InetEndpoint.parse("other.example.com:51820");
         store.remember(key, endpoint, ip(3));
@@ -132,7 +138,7 @@ public class GoBackendLastGoodTest {
     /** A pass of a different address replaces the record, so the next UP starts on the newer one. */
     @Test
     public void changedAddressReplacesTheRecord() throws Exception {
-        final GoBackendLastGood store = new GoBackendLastGood(tmp.getRoot());
+        final GoBackendLastGood store = store(tmp.getRoot());
         store.remember(key, endpoint, ip(3));
 
         store.remember(key, endpoint, ip(4));
@@ -148,7 +154,7 @@ public class GoBackendLastGoodTest {
      */
     @Test
     public void failedReplaceLeavesNoTempFile() throws Exception {
-        final GoBackendLastGood store = new GoBackendLastGood(tmp.getRoot());
+        final GoBackendLastGood store = store(tmp.getRoot());
         assertTrue(record().mkdirs());
 
         assertThrows(IOException.class, () -> store.remember(key, endpoint, ip(3)));
@@ -162,13 +168,87 @@ public class GoBackendLastGoodTest {
      */
     @Test
     public void deletedRecordIsRewrittenByTheNextPass() throws Exception {
-        final GoBackendLastGood store = new GoBackendLastGood(tmp.getRoot());
+        final GoBackendLastGood store = store(tmp.getRoot());
         store.remember(key, endpoint, ip(9));
         store.orderAtStartup(key, endpoint, List.of(ip(1), ip(2)));
 
         store.remember(key, endpoint, ip(9));
 
         assertEquals("192.0.2.9\n", read(record()));
+    }
+
+    /**
+     * A write blocked in its sync holds only its own record: startup ordering of another record
+     * completes meanwhile, so a slow disk for one peer cannot delay another peer's UP.
+     */
+    @Test(timeout = 10_000)
+    public void blockedWriteDoesNotDelayAnotherRecordsStartup() throws Exception {
+        final CountDownLatch inSync = new CountDownLatch(1);
+        final CountDownLatch release = new CountDownLatch(1);
+        final ExecutorService writer = Executors.newSingleThreadExecutor();
+        try {
+            final GoBackendLastGood store = new GoBackendLastGood(tmp.getRoot(), writer, fd -> {
+                inSync.countDown();
+                awaitUninterruptibly(release);
+                fd.sync();
+            });
+            store.save(key, endpoint, ip(3), failure -> { throw new AssertionError(failure); });
+            inSync.await();
+
+            assertEquals(List.of(ip(1)), store.orderAtStartup(Key.fromHex("02".repeat(32)), endpoint, List.of(ip(1))));
+        } finally {
+            release.countDown();
+            writer.shutdown();
+        }
+        assertTrue(writer.awaitTermination(5, TimeUnit.SECONDS));
+        assertEquals("192.0.2.3\n", read(record()));
+    }
+
+    /**
+     * A pass still queued when the next UP reads its record is written first, so a quick
+     * reconnect starts on the address the last session saw pass instead of an older record.
+     */
+    @Test
+    public void startupWritesItsRecordsQueuedPassBeforeReading() throws Exception {
+        final List<Runnable> queued = new ArrayList<>();
+        final GoBackendLastGood store = new GoBackendLastGood(tmp.getRoot(), queued::add, FileDescriptor::sync);
+        store.remember(key, endpoint, ip(2));
+        store.save(key, endpoint, ip(9), failure -> { throw new AssertionError(failure); });
+        store.save(key, endpoint, ip(3), failure -> { throw new AssertionError(failure); });
+
+        assertEquals(List.of(ip(3), ip(1), ip(2)), store.orderAtStartup(key, endpoint, List.of(ip(1), ip(2), ip(3))));
+        assertEquals("only the latest pass per record is queued", 1, queued.size());
+        queued.get(0).run();
+        assertEquals("192.0.2.3\n", read(record()));
+    }
+
+    /** The write failure goes to the pass's own callback, so the session that saw it can warn. */
+    @Test
+    public void failedQueuedWriteReachesItsCallback() throws Exception {
+        final GoBackendLastGood store = store(tmp.newFile());
+        final List<IOException> failures = new ArrayList<>();
+
+        store.save(key, endpoint, ip(3), failures::add);
+
+        assertEquals(1, failures.size());
+    }
+
+    private static GoBackendLastGood store(final File directory) {
+        return new GoBackendLastGood(directory, Runnable::run, FileDescriptor::sync);
+    }
+
+    private static void awaitUninterruptibly(final CountDownLatch latch) {
+        boolean interrupted = false;
+        while (true) {
+            try {
+                latch.await();
+                break;
+            } catch (final InterruptedException e) {
+                interrupted = true;
+            }
+        }
+        if (interrupted)
+            Thread.currentThread().interrupt();
     }
 
     private File record() {

@@ -8,7 +8,6 @@ import org.amnezia.awg.config.InetEndpoint;
 import org.amnezia.awg.crypto.Key;
 import org.amnezia.awg.util.NonNullForAll;
 
-import java.io.IOException;
 import java.net.Inet4Address;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -25,6 +24,7 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiConsumer;
 import java.util.function.BooleanSupplier;
 
@@ -410,8 +410,8 @@ final class GoBackendSession {
     @Nullable private Future<?> rotationPoll;
     private Map<Key, RotatingPeer> peers = Map.of();
     @Nullable private GoBackendLastGood lastGood;
-    // Touched only by the rotation poll task, which never runs concurrently with itself.
-    private boolean lastGoodWarned;
+    // Set by the thread that writes a failed pass: the store's writer, or a later startup.
+    private final AtomicBoolean lastGoodWarned = new AtomicBoolean();
 
     private GoBackendSession(final Owner owner, final Object serviceToken, final Tunnel tunnel, final Config config) {
         this.owner = owner;
@@ -539,8 +539,9 @@ final class GoBackendSession {
     }
 
     /**
-     * Saves a current session's pass of a hostname peer as its last-good address. The file I/O runs
-     * outside the owner lock, and a failure never touches the tunnel: it is warned once per session.
+     * Queues a current session's pass of a hostname peer as its last-good address. It never waits
+     * on file I/O, which runs on the store's writer, and a failed write never touches the tunnel:
+     * it is warned once per session under this session's tag.
      */
     private void rememberPass(final GoBackendWire.ProbePass pass) {
         final InetEndpoint endpoint;
@@ -552,15 +553,11 @@ final class GoBackendSession {
             endpoint = peer.endpoint;
             store = lastGood;
         }
-        try {
-            store.remember(pass.key(), endpoint, pass.address());
-        } catch (final IOException e) {
-            if (!lastGoodWarned) {
-                lastGoodWarned = true;
+        store.save(pass.key(), endpoint, pass.address(), failure -> {
+            if (lastGoodWarned.compareAndSet(false, true))
                 owner.rotationLog.warn(logTag, GoBackendLog.peer(pass.key())
-                        + " - Rotation: could not save the last good endpoint", e);
-            }
-        }
+                        + " - Rotation: could not save the last good endpoint", failure);
+        });
     }
 
     private void requestResolution(final Request request) {

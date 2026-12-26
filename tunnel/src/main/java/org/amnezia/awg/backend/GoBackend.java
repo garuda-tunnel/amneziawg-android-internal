@@ -31,6 +31,7 @@ import org.amnezia.awg.util.NonNullForAll;
 import org.amnezia.awg.util.SharedLibraryLoader;
 
 import java.io.File;
+import java.io.FileDescriptor;
 import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.net.UnknownHostException;
@@ -43,6 +44,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
+import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeoutException;
@@ -110,18 +112,25 @@ public final class GoBackend implements Backend.LiveConfig {
         File lastGoodDirectory();
     }
 
-    /** Composes the backend from its session owner and the Android and JNI boundary it drives. */
-    GoBackend(final GoBackendSession.Owner sessions, final Platform platform) {
+    /**
+     * Composes the backend from its session owner, the Android and JNI boundary it drives, and the
+     * single-threaded executor that writes last-good records.
+     */
+    GoBackend(final GoBackendSession.Owner sessions, final Platform platform, final Executor lastGoodWriter) {
         this.sessions = sessions;
         this.platform = platform;
-        lastGood = new GoBackendLastGood(platform.lastGoodDirectory());
+        lastGood = new GoBackendLastGood(platform.lastGoodDirectory(), lastGoodWriter, FileDescriptor::sync);
     }
 
-    /** Creates a backend which owns the shared poll scheduler and DNS workers. */
+    /** Creates a backend which owns the shared poll scheduler, DNS workers and last-good writer. */
     public GoBackend(final Context context) {
         SharedLibraryLoader.loadSharedLibrary(context, "wg-go");
         platform = new AndroidPlatform(context);
-        lastGood = new GoBackendLastGood(platform.lastGoodDirectory());
+        lastGood = new GoBackendLastGood(platform.lastGoodDirectory(), Executors.newSingleThreadExecutor(task -> {
+            final Thread thread = new Thread(task, "AmneziaWG last-good writer");
+            thread.setDaemon(true);
+            return thread;
+        }), FileDescriptor::sync);
         scheduler.setRemoveOnCancelPolicy(true);
         final Handler main = new Handler(Looper.getMainLooper());
         sessions = new GoBackendSession.Owner(new NativeCalls(),
