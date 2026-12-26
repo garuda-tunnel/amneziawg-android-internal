@@ -275,7 +275,8 @@ func awgPollRotationRequests(tunnelHandle int32) *C.char {
 	return C.CString(rows)
 }
 
-// awgGetRotationStatus returns caller-owned ASCII candidate status rows (see
+// awgGetRotationStatus returns caller-owned ASCII status rows carrying each
+// rotating peer's applied endpoint and candidate states (see
 // rotation.Control.Status). An ordinary live device returns an empty string;
 // a retired handle or a stopped control returns nil.
 //

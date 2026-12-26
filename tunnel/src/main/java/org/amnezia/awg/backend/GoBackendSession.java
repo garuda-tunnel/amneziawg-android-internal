@@ -91,7 +91,10 @@ final class GoBackendSession {
         int startRotation(int handle, String spec);
         /** Claims request and pass rows; ordinary live devices return empty, closed devices return null. */
         @Nullable String pollRotationRequests(int handle);
-        /** Reads candidate status rows; ordinary live devices return empty, closed devices return null. */
+        /**
+         * Reads status rows carrying the applied endpoint and candidate states; ordinary live devices
+         * return empty, closed devices return null.
+         */
         @Nullable String rotationStatus(int handle);
         /** Answers one request token with a comma-separated endpoint list. */
         int submitResolution(int handle, String publicKeyHex, long token, String endpoints);
