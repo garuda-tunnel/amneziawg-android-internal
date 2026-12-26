@@ -107,7 +107,10 @@ final class GoBackendSession {
         List<Inet4Address> resolve(InetEndpoint endpoint, BooleanSupplier cancelled);
     }
 
-    /** Reports backend warnings with the original cause when there is one. */
+    /**
+     * Reports backend warnings that are not about one peer's re-resolution, with the original
+     * cause when there is one. Peer re-resolution lines go through {@link GoBackendLog.RotationLog}.
+     */
     interface Warning {
         /** Records a warning; {@code cause} is null when there is no exception. */
         void log(String message, @Nullable Throwable cause);
@@ -128,6 +131,7 @@ final class GoBackendSession {
         private final StatusCallback statusCallback;
         private final BiConsumer<Object, BooleanSupplier> serviceStopper;
         private final Warning warn;
+        private final GoBackendLog.RotationLog rotationLog;
         private final Map<Key, DnsJob<?>> dnsJobs = new HashMap<>();
         // Keep a published generation only while it is current or its DOWN is awaiting delivery.
         private final Map<Tunnel, GoBackendSession> latestPublished = new IdentityHashMap<>();
@@ -140,7 +144,7 @@ final class GoBackendSession {
         Owner(final Native nativeCalls, final Resolver resolver, final ScheduledExecutorService scheduler,
               final ExecutorService dnsExecutor, final Executor callbackExecutor,
               final StatusCallback statusCallback, final BiConsumer<Object, BooleanSupplier> serviceStopper,
-              final Warning warn) {
+              final Warning warn, final GoBackendLog.RotationLog rotationLog) {
             this.nativeCalls = nativeCalls;
             wire = new GoBackendWire(nativeCalls, warn);
             this.resolver = resolver;
@@ -150,6 +154,7 @@ final class GoBackendSession {
             this.statusCallback = statusCallback;
             this.serviceStopper = serviceStopper;
             this.warn = warn;
+            this.rotationLog = rotationLog;
         }
 
         /** Shares a capped, zero-queue pool between startup and re-resolution. */
@@ -570,8 +575,10 @@ final class GoBackendSession {
 
     private void finishResolution(final Resolution job, final List<String> endpoints, final boolean timedOut,
                                   @Nullable final Throwable failure) {
+        final String tag = GoBackendLog.tag(tunnel.getName());
+        final String line = GoBackendLog.peer(job.request.key()) + " - Rotation DNS: ";
         if (failure != null)
-            owner.warn.log("Rotation DNS failed for peer " + job.request.key().toHex(), failure);
+            owner.rotationLog.warn(tag, line + "kept previous list: failed", failure);
         synchronized (owner.lock) {
             if (owner.active != this || job.peer.request != job)
                 return;
@@ -581,16 +588,18 @@ final class GoBackendSession {
             cancel(job.task, true);
         else
             cancel(job.deadline, false);
-        if (endpoints.isEmpty() && failure == null) {
-            final String message = "Rotation DNS for peer " + job.request.key().toHex();
-            if (job.task == null)
-                owner.warn.log(message + ": lookup skipped: slot busy or pool saturated", null);
-            else
-                owner.warn.log(message + (timedOut ? " timed out" : " yielded no usable IPv4 addresses"), null);
-        }
         final GoBackendWire.Result result = owner.wire.submit(handle, job.request, endpoints);
-        if (result == GoBackendWire.Result.REJECTED)
-            owner.warn.log("Native rotation rejected a malformed resolution for peer " + job.request.key().toHex(), null);
+        if (failure == null) {
+            if (result == GoBackendWire.Result.REJECTED)
+                owner.rotationLog.warn(tag, line + "native rotation rejected the list as malformed", null);
+            else if (!endpoints.isEmpty())
+                owner.rotationLog.info(tag, line + (result == GoBackendWire.Result.ACCEPTED
+                        ? "delivered " + String.join(", ", endpoints)
+                        : "answer discarded, request no longer live"));
+            else
+                owner.rotationLog.warn(tag, line + "kept previous list: " + (job.task == null
+                        ? "skipped (slot busy or pool saturated)" : timedOut ? "timeout" : "empty"), null);
+        }
     }
 
     private void reportFailures(final String message, final Runnable task) {

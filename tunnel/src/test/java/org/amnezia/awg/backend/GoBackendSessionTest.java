@@ -266,7 +266,7 @@ public class GoBackendSessionTest {
         final ThreadPoolExecutor pool = GoBackendSession.Owner.newDnsExecutor();
         final GoBackendSession.Owner owner = new GoBackendSession.Owner(f.nativeCalls, f.resolver,
                 f.scheduler, pool, f.callbacks::add, (tunnel, connected) -> { }, (service, idle) -> { },
-                (message, cause) -> f.warnings.add(message));
+                (message, cause) -> f.warnings.add(message), f.rotationLog());
         try {
             final GoBackend backend = f.backend(owner, new ArrayList<>(), (service, config) -> NEW_HANDLE);
 
@@ -757,7 +757,10 @@ public class GoBackendSessionTest {
         final List<Submission> lateSubmissionsToReplacement = new ArrayList<>(f.nativeCalls.submissions.subList(3, f.nativeCalls.submissions.size()));
         assertEquals(List.of(), lateSubmissionsToReplacement);
         assertEquals(NEW_HANDLE, f.owner.current().handle());
-        assertEquals(2, f.warnings.size());
+        assertEquals(List.of("I AmneziaWG/test peer(AgIC…CAgI) - Rotation DNS: delivered 198.51.100.2:51820",
+                "W AmneziaWG/test peer(AQEB…BAQE) - Rotation DNS: kept previous list: timeout",
+                "W AmneziaWG/test peer(AQEB…BAQE) - Rotation DNS: kept previous list: "
+                        + "skipped (slot busy or pool saturated)"), f.rotationLines);
     }
 
     /** A replacement must not submit another physical lookup for a key that is still blocked. */
@@ -785,8 +788,8 @@ public class GoBackendSessionTest {
 
         assertEquals(List.of(false), replacementQueuedWork);
         assertEquals(List.of(new Submission(NEW_HANDLE, f.peerA.toHex(), 1, "")), f.nativeCalls.submissions);
-        assertEquals(List.of("Rotation DNS for peer " + f.peerA.toHex()
-                + ": lookup skipped: slot busy or pool saturated"), f.warnings);
+        assertEquals(List.of("W AmneziaWG/test peer(AQEB…BAQE) - Rotation DNS: kept previous list: "
+                + "skipped (slot busy or pool saturated)"), f.rotationLines);
         f.resolver = (endpoint, cancelled) -> List.of(ip(198, 51, 100, 1));
         f.resolve(f.peerA, 2);
         assertEquals(new Submission(NEW_HANDLE, f.peerA.toHex(), 2, NEW_A), f.nativeCalls.submissions.get(1));
@@ -800,7 +803,7 @@ public class GoBackendSessionTest {
         final GoBackendSession.Owner owner = new GoBackendSession.Owner(f.nativeCalls, f.resolver,
                 f.scheduler, pool, f.callbacks::add, (tunnel, connected) -> { },
                 (service, idle) -> { },
-                (message, cause) -> f.warnings.add(message));
+                (message, cause) -> f.warnings.add(message), f.rotationLog());
         final CountDownLatch started = new CountDownLatch(32);
         final CountDownLatch release = new CountDownLatch(1);
         try {
@@ -863,8 +866,8 @@ public class GoBackendSessionTest {
 
         assertTrue(f.work.isEmpty());
         assertEquals(List.of(new Submission(OLD_HANDLE, f.peerA.toHex(), 1, "")), f.nativeCalls.submissions);
-        assertEquals(List.of("Rotation DNS for peer " + f.peerA.toHex()
-                + ": lookup skipped: slot busy or pool saturated"), f.warnings);
+        assertEquals(List.of("W AmneziaWG/test peer(AQEB…BAQE) - Rotation DNS: kept previous list: "
+                + "skipped (slot busy or pool saturated)"), f.rotationLines);
         assertTrue(f.causes.isEmpty());
     }
 
@@ -934,7 +937,33 @@ public class GoBackendSessionTest {
         f.resolver = (endpoint, cancelled) -> List.of(ip(198, 51, 100, 1));
         f.resolve(f.peerA, 1);
 
-        assertEquals(1, f.warnings.size());
+        assertEquals(List.of("W AmneziaWG/test peer(AQEB…BAQE) - Rotation DNS: "
+                + "native rotation rejected the list as malformed"), f.rotationLines);
+    }
+
+    /**
+     * Each re-resolution says what it delivered or why the old list stays, under the tunnel's tag.
+     * Java and Go lines for one peer must be readable together, so the lines use the device's
+     * peer name; without them an operator cannot tell a stale answer from an empty one.
+     */
+    @Test
+    public void reResolutionLogsItsOutcomeUnderTheTunnelTag() throws Exception {
+        final Fixture f = new Fixture();
+        f.rotating(OLD_HANDLE);
+        f.resolver = (endpoint, cancelled) -> List.of(ip(198, 51, 100, 1));
+        f.resolve(f.peerA, 1);
+        assertEquals(List.of("I AmneziaWG/test peer(AQEB…BAQE) - Rotation DNS: delivered 198.51.100.1:51820"),
+                f.rotationLines);
+
+        f.resolver = (endpoint, cancelled) -> List.of();
+        f.resolve(f.peerA, 2);
+        assertEquals("W AmneziaWG/test peer(AQEB…BAQE) - Rotation DNS: kept previous list: empty",
+                f.rotationLines.get(f.rotationLines.size() - 1));
+
+        f.nativeCalls.result = 1;
+        f.resolver = (endpoint, cancelled) -> List.of(ip(198, 51, 100, 2));
+        f.resolve(f.peerA, 3);
+        assertTrue(f.rotationLines.get(f.rotationLines.size() - 1).endsWith("answer discarded, request no longer live"));
     }
 
     /**
@@ -1120,6 +1149,7 @@ public class GoBackendSessionTest {
         private final GoBackendServices<Object> services = new GoBackendServices<>();
         private final Map<Object, GoBackendServices<Object>.Generation> generations = new IdentityHashMap<>();
         private final List<String> warnings = new ArrayList<>();
+        private final List<String> rotationLines = new ArrayList<>();
         private final List<Throwable> causes = new ArrayList<>();
         private final FakeNative nativeCalls = new FakeNative(scheduler);
         private final Config config = Config.parse(new BufferedReader(
@@ -1154,13 +1184,28 @@ public class GoBackendSessionTest {
                     warnings.add(message);
                     if (cause != null)
                         causes.add(cause);
-                });
+                }, rotationLog());
 
         private final GoBackend downOnly = backend(new ArrayList<>(), (service, activated) -> {
             throw new AssertionError("DOWN activated a tunnel");
         });
 
         private Fixture() throws Exception { }
+
+        /** Records rotation lines with their level, as logcat shows them. */
+        private GoBackendLog.RotationLog rotationLog() {
+            return new GoBackendLog.RotationLog() {
+                @Override public void info(final String tag, final String message) {
+                    rotationLines.add("I " + tag + ' ' + message);
+                }
+
+                @Override public void warn(final String tag, final String message, @Nullable final Throwable cause) {
+                    rotationLines.add("W " + tag + ' ' + message);
+                    if (cause != null)
+                        causes.add(cause);
+                }
+            };
+        }
 
         private Config rotatingConfig(final String endpoint) throws Exception {
             return Config.parse(new BufferedReader(new StringReader("[Interface]\n"

@@ -124,7 +124,14 @@ public final class GoBackend implements Backend.LiveConfig {
                     if (callback != null)
                         callback.onStatusChanged(tunnel, connected);
                 }, (service, idle) -> ((VpnService) service).scheduleStopIfIdle(scheduler, main::post, idle),
-                (message, cause) -> Log.w(TAG, message, cause));
+                (message, cause) -> Log.w(TAG, message, cause),
+                new GoBackendLog.RotationLog() {
+                    @Override public void info(final String tag, final String message) { Log.i(tag, message); }
+
+                    @Override public void warn(final String tag, final String message, @Nullable final Throwable cause) {
+                        Log.w(tag, message, cause);
+                    }
+                });
     }
 
     /** Registers a callback for service starts initiated by the system's Always-on VPN mode. */
