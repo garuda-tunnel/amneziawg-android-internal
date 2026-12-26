@@ -25,7 +25,6 @@ import (
 	"runtime/debug"
 	"strings"
 	"sync"
-	"time"
 	"unsafe"
 
 	"github.com/amnezia-vpn/amneziawg-go/v3/conn"
@@ -144,8 +143,6 @@ func awgTurnOn(interfaceName string, tunFd int32, settings string, rotating bool
 		warn := AndroidLogger{level: C.ANDROID_LOG_WARN, tag: tag}
 		handle.control = rotation.NewControl(clock, probeTUN.Probe, probeTUN.StopPump, func(key string, endpoint netip.AddrPort) error {
 			return rotation.SetEndpoint(dev, key, endpoint.String())
-		}, func(key string) (time.Time, error) {
-			return rotation.LastHandshake(dev, key)
 		}, rotation.Log{
 			Infof: info.Printf,
 			Warnf: warn.Printf,

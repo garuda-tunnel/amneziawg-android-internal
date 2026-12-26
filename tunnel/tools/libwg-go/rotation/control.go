@@ -16,12 +16,11 @@ var ErrControlNotLive = errors.New("rotation control is not live")
 // Control owns one handle's rotation session and TUN pump. Its methods are
 // safe for concurrent use. A stopped Control cannot be restarted.
 type Control struct {
-	clock     Clock
-	probe     ProbeFunc
-	stopPump  func() error
-	apply     ApplyEndpoint
-	handshake HandshakeTime
-	log       Log
+	clock    Clock
+	probe    ProbeFunc
+	stopPump func() error
+	apply    ApplyEndpoint
+	log      Log
 
 	mu      sync.Mutex
 	session *Session
@@ -32,8 +31,8 @@ type Control struct {
 
 // NewControl takes ownership of stopping the pump, even if Start is never
 // called. The device owner must call Stop before closing the device.
-func NewControl(clock Clock, probe ProbeFunc, stopPump func() error, apply ApplyEndpoint, handshake HandshakeTime, log Log) *Control {
-	return &Control{clock: clock, probe: probe, stopPump: stopPump, apply: apply, handshake: handshake, log: log}
+func NewControl(clock Clock, probe ProbeFunc, stopPump func() error, apply ApplyEndpoint, log Log) *Control {
+	return &Control{clock: clock, probe: probe, stopPump: stopPump, apply: apply, log: log}
 }
 
 // Start validates the entire ASCII spec before starting any peer. The wire
@@ -63,7 +62,7 @@ func (c *Control) Start(spec string) error {
 	if err != nil {
 		return err
 	}
-	session, err := Start(c.clock, source, peers, c.probe, c.apply, c.handshake, c.log)
+	session, err := Start(c.clock, source, peers, c.probe, c.apply, c.log)
 	if err != nil {
 		return err
 	}

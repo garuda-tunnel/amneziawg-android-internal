@@ -18,14 +18,6 @@ const MaxCandidates = 16
 // endpoint must remain applied. Calls for different peers may run concurrently.
 type ApplyEndpoint func(publicKeyHex string, endpoint netip.AddrPort) error
 
-// HandshakeTime reports when the device last completed a handshake with the
-// peer. A zero time.Time means no handshake yet. Calls for different peers may
-// run concurrently. Returned times must use the session Clock's time base, the
-// same requirement ProbeReply timestamps have, since the worker compares them
-// with the trial start. The device's stamp has no monotonic reading, so in
-// production that comparison uses the wall clock.
-type HandshakeTime func(publicKeyHex string) (time.Time, error)
-
 // PeerConfig describes one rotating peer. The first candidate must already be
 // applied. Start snapshots Candidates; callers may reuse the slice after Start.
 type PeerConfig struct {
@@ -119,29 +111,28 @@ type Log struct{ Infof, Warnf func(string, ...any) }
 
 // Session owns the workers for one tunnel. Its methods are safe for concurrent use.
 type Session struct {
-	clock     Clock
-	source    netip.Addr
-	probe     ProbeFunc
-	apply     ApplyEndpoint
-	handshake HandshakeTime
-	log       Log
-	peers     map[string]*rotationPeer
-	stop      chan struct{}
-	stopOnce  sync.Once
-	workers   sync.WaitGroup
+	clock    Clock
+	source   netip.Addr
+	probe    ProbeFunc
+	apply    ApplyEndpoint
+	log      Log
+	peers    map[string]*rotationPeer
+	stop     chan struct{}
+	stopOnce sync.Once
+	workers  sync.WaitGroup
 }
 
-// Start validates the configuration and starts one worker per peer. Probe,
-// apply and handshake must support concurrent calls across peers. The caller
+// Start validates the configuration and starts one worker per peer. Probe
+// and apply must support concurrent calls across peers. The caller
 // must stop the returned session before shutting down the underlying TUN or
 // device. On error, no worker is started.
-func Start(clock Clock, source netip.Addr, peers []PeerConfig, probe ProbeFunc, apply ApplyEndpoint, handshake HandshakeTime, log Log) (*Session, error) {
-	if clock == nil || probe == nil || apply == nil || handshake == nil || !source.Is4() {
-		return nil, errors.New("rotation requires a clock, IPv4 source, probe, endpoint updater and handshake reader")
+func Start(clock Clock, source netip.Addr, peers []PeerConfig, probe ProbeFunc, apply ApplyEndpoint, log Log) (*Session, error) {
+	if clock == nil || probe == nil || apply == nil || !source.Is4() {
+		return nil, errors.New("rotation requires a clock, IPv4 source, probe and endpoint updater")
 	}
 	s := &Session{
 		clock: clock, source: source,
-		probe: probe, apply: apply, handshake: handshake, log: log, stop: make(chan struct{}),
+		probe: probe, apply: apply, log: log, stop: make(chan struct{}),
 		peers: make(map[string]*rotationPeer, len(peers)),
 	}
 	targets := make(map[netip.Addr]bool, len(peers))
@@ -256,7 +247,7 @@ func (s *Session) Reset() {
 }
 
 // Stop signals every worker before joining any of them. It is idempotent.
-// An in-flight endpoint update or handshake read may delay the join.
+// An in-flight endpoint update may delay the join.
 func (s *Session) Stop() {
 	s.stopOnce.Do(func() { close(s.stop) })
 	s.workers.Wait()

@@ -5,7 +5,7 @@
 
 // Host integration tests for in-place ICMP rotation. The real devices exchange
 // authenticated traffic over channel binds; neither JNI nor real UDP/NAT is used.
-// Run: go test -race ./rotation -run 'TestRotation|TestSetEndpoint|TestPeerName|TestLastHandshake'
+// Run: go test -race ./rotation -run 'TestRotation|TestSetEndpoint|TestPeerName'
 package rotation
 
 import (
@@ -283,7 +283,7 @@ func (p *testPair) start(t *testing.T, probe ProbeFunc) *Session {
 		p.path.selected = addr
 		p.path.mu.Unlock()
 		return nil
-	}, noHandshake, Log{})
+	}, Log{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -444,33 +444,6 @@ func TestPeerNameMatchesDevicePeerString(t *testing.T) {
 		if got := peerName(short); got != short {
 			t.Fatalf("short key %q became %q", short, got)
 		}
-	}
-}
-
-// TestLastHandshakeReadsTheDevice pins the UAPI fields the switch reason relies
-// on: "no handshake" must read as the zero time, never as the Unix epoch.
-func TestLastHandshakeReadsTheDevice(t *testing.T) {
-	p := genTestPair(t)
-	dev, key := p.client.dev, p.responder.key
-	if got, err := LastHandshake(dev, key); err != nil || !got.IsZero() {
-		t.Fatalf("before any traffic LastHandshake = (%v, %v), want (zero, nil)", got, err)
-	}
-	start := time.Now()
-	ping(t, p.client, p.responder)
-	latest, err := LastHandshake(dev, key)
-	if err != nil || latest.IsZero() || latest.Before(start) {
-		t.Fatalf("after a handshake LastHandshake = (%v, %v), want a time at or after %v", latest, err, start)
-	}
-	// The device prints keys in lowercase; the match must canonicalise, so
-	// an uppercase spelling of the same key finds the peer as well.
-	if got, err := LastHandshake(dev, strings.ToUpper(key)); err != nil || !got.Equal(latest) {
-		t.Fatalf("uppercase key LastHandshake = (%v, %v), want (%v, nil)", got, err, latest)
-	}
-	if _, err := LastHandshake(dev, strings.Repeat("0", 64)); !errors.Is(err, ErrUnknownPeer) {
-		t.Fatalf("unknown key returned %v, want ErrUnknownPeer", err)
-	}
-	if _, err := LastHandshake(dev, "not-a-key"); err == nil || errors.Is(err, ErrUnknownPeer) {
-		t.Fatalf("non-hex key returned %v, want a decode error before the device lookup", err)
 	}
 }
 

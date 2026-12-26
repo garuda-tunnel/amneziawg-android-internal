@@ -57,9 +57,6 @@ func TestControlRejectsMalformedStartWithoutWork(t *testing.T) {
 				}, func() error { return nil }, func(string, netip.AddrPort) error {
 					t.Error("invalid settings applied an endpoint")
 					return nil
-				}, func(string) (time.Time, error) {
-					t.Error("invalid settings read a handshake time")
-					return time.Time{}, nil
 				}, Log{})
 				defer c.Stop()
 				if err := c.Start(tt.spec); err == nil {
@@ -109,7 +106,7 @@ func TestControlPollClaimsAndSubmitAcknowledgesOnlyLiveToken(t *testing.T) {
 		newControl := func() *Control {
 			return NewControl(clock, func(netip.Addr, netip.Addr) (<-chan ProbeReply, func(), error) {
 				return nil, nil, nil
-			}, func() error { return nil }, func(string, netip.AddrPort) error { return nil }, noHandshake, Log{})
+			}, func() error { return nil }, func(string, netip.AddrPort) error { return nil }, Log{})
 		}
 		c := newControl()
 		defer c.Stop()
@@ -163,7 +160,7 @@ func TestControlStatusListsEveryCandidateWithItsState(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clock := &engineClock{now: engineEpoch, timers: make(map[*engineTimer]time.Time)}
 		c := NewControl(clock, unusedProbe, func() error { return nil },
-			func(string, netip.AddrPort) error { return nil }, noHandshake, Log{})
+			func(string, netip.AddrPort) error { return nil }, Log{})
 		defer c.Stop()
 		if rows, live := c.Status(); rows != "" || live {
 			t.Fatalf("status before start = (%q, %t), want empty and inactive", rows, live)
@@ -197,7 +194,7 @@ func TestControlPollCarriesProbePassRows(t *testing.T) {
 			reply := make(chan ProbeReply, 1)
 			replies <- reply
 			return reply, func() {}, nil
-		}, func() error { return nil }, func(string, netip.AddrPort) error { return nil }, noHandshake, Log{})
+		}, func() error { return nil }, func(string, netip.AddrPort) error { return nil }, Log{})
 		defer c.Stop()
 		if err := c.Start(controlSpec); err != nil {
 			t.Fatal(err)
@@ -239,7 +236,7 @@ func TestControlStopQuiescesBeforeClosingPump(t *testing.T) {
 				t.Error("pump stopped before peer retired its probe")
 			}
 			return pumpError
-		}, func(string, netip.AddrPort) error { return nil }, noHandshake, Log{})
+		}, func(string, netip.AddrPort) error { return nil }, Log{})
 		defer c.Stop()
 		defer unblock()
 		if err := c.Start(controlSpec); err != nil {

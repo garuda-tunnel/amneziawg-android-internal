@@ -51,13 +51,13 @@ type rotationPeer struct {
 	applied          netip.AddrPort
 	backoff          time.Duration
 	failedRounds     int
-	failureReason    switchReason
+	failureReason    string
 	warnedProbeStart bool
 	// requestMu guards the fields below, the per-peer state shared with the
 	// request methods PollResolutionRequests, SubmitResolution, Reset,
 	// CandidateStatus and PollProbePasses. None of them waits on peer I/O,
 	// so the lock is held only to copy or write these fields, never across
-	// apply, a probe or a handshake read.
+	// apply or a probe.
 	requestMu   sync.Mutex
 	candidates  []netip.AddrPort
 	pending     *peerResolution
@@ -86,36 +86,6 @@ const (
 	// scanInterrupted: a reset or stop ended probing before a verdict.
 	scanInterrupted
 )
-
-// switchReason says why one address was left for the next.
-type switchReason uint8
-
-const (
-	// reasonNoHandshake: the peer completed no handshake on this address
-	// since its trial began. The zero value: any handshake time that is not
-	// after the trial start, including none at all, reads as this.
-	reasonNoHandshake switchReason = iota
-	// reasonHandshakeMissed: a handshake completed on this address since its
-	// trial began, so the path carried WireGuard.
-	reasonHandshakeMissed
-	// reasonUpdateFailed: the endpoint update failed, so it was never probed.
-	reasonUpdateFailed
-	// reasonUnreadable: the handshake time could not be read, so the two
-	// probe cases cannot be told apart.
-	reasonUnreadable
-)
-
-func (r switchReason) String() string {
-	switch r {
-	case reasonHandshakeMissed:
-		return "handshake completed but probes missed"
-	case reasonUpdateFailed:
-		return "endpoint update failed"
-	case reasonUnreadable:
-		return "probes missed, handshake time unreadable"
-	}
-	return "no handshake since the trial began"
-}
 
 func (p *rotationPeer) run() {
 	start := startAtFirst
@@ -218,7 +188,7 @@ func (p *rotationPeer) scan(candidates []netip.AddrPort, start, count int) scanE
 				if s.log.Warnf != nil {
 					s.log.Warnf(logPrefix+"update to %v failed: %v", p.name, candidate, err)
 				}
-				p.failureReason = reasonUpdateFailed
+				p.failureReason = "endpoint update failed"
 				p.mark(candidate, Dead)
 				continue
 			}
@@ -237,16 +207,13 @@ func (p *rotationPeer) scan(candidates []netip.AddrPort, start, count int) scanE
 
 // The first trial probe has a 10s deadline followed by 5s confirmations.
 // A success returns to the healthy schedule; a miss starts confirmation
-// without an idle gap. It returns scanFailed after three consecutive misses
-// and records why in failureReason, from one read of the handshake time: a
-// handshake completed on this address since its trial began means the path
-// carried WireGuard. The address is Trying for the trial, Active on a reply,
-// Trying again on a miss, and Dead at the verdict.
+// without an idle gap. It returns scanFailed after three consecutive misses,
+// recorded as failureReason "probes missed". The address is Trying for the
+// trial, Active on a reply, Trying again on a miss, and Dead at the verdict.
 func (p *rotationPeer) probeAddress() scanEnd {
 	s := p.session
 	applied := p.applied
 	p.mark(applied, Trying)
-	trialStart := s.clock.Now()
 	timeout := trialTimeout
 	for misses := 0; misses < maxMisses; {
 		if !p.ready() {
@@ -273,12 +240,7 @@ func (p *rotationPeer) probeAddress() scanEnd {
 		}
 	}
 	p.mark(applied, Dead)
-	p.failureReason = reasonNoHandshake
-	if t, err := s.handshake(p.key); err != nil {
-		p.failureReason = reasonUnreadable
-	} else if t.After(trialStart) {
-		p.failureReason = reasonHandshakeMissed
-	}
+	p.failureReason = "probes missed"
 	return scanFailed
 }
 

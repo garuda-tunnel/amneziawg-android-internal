@@ -6,7 +6,6 @@ Status: approved. Amends `2026-12-22-endpoint-rotation-design.md` (the base spec
 
 An owner report ("vrt keeps hammering and never connects") took an emulator session to diagnose. The client behaved as designed; the three `vrt` addresses were unreachable from the test network. Neither the log nor the UI could say so:
 
-- every switch logs `probe failure`, whether the address never answered a handshake or answered it and lost ICMP;
 - rotation logs use the backend tag, a handle number and a 64-hex key, while the device log of the same peer uses the tunnel tag and `peer(Oh/z…51WQ)`, so the two cannot be correlated;
 - a successful re-resolution is silent, and a failed round does not say which round it was or how long the backoff is;
 - the details screen shows "Connecting…" and an unannotated candidate list for minutes.
@@ -15,12 +14,7 @@ Separately, every start shuffles the candidates, so a host with one good address
 
 ## Goals
 
-1. **Switch reason.** The INFO switch line distinguishes three reasons:
-   - no handshake completed on that address since it was applied, or since its current trial began when the applied address is retried;
-   - a handshake completed but probes missed;
-   - endpoint update failure.
-
-   A handshake from before the trial does not count. If the handshake time cannot be read at the verdict, the line says so ("probes missed, handshake time unreadable") instead of guessing.
+1. **Switch reason.** The INFO switch line names one of two reasons: `probes missed` (three consecutive probes missed on that address) or `endpoint update failed`.
 2. **One identity in logs.** Rotation lines, including the Java re-resolution lines, use the tunnel's own log tag (`AmneziaWG/<name>`) and the peer format amneziawg-go uses (`peer(Oh/z…51WQ)`).
 3. **Round and DNS lines.** A failed round logs its number within the current failure streak and the backoff before the next resolution. Each re-resolution logs its outcome: the address list it delivered, or "kept previous list" with the cause (empty, timeout, skipped or failed). A request that Go saw expire unanswered is logged by Go.
 4. **Candidate status in the details screen.** Each candidate of a rotating peer carries one marker:
@@ -47,7 +41,7 @@ Separately, every start shuffles the candidates, so a host with one good address
 
 ## Constraints
 
-- amneziawg-go stays unmodified. Handshake information comes from what it already exposes, such as `last_handshake_time_sec` in `IpcGet`.
+- amneziawg-go stays unmodified.
 - The base spec's guarantees stay: session ownership, the stale-session rules ("a delayed result from an old tunnel session touches nothing newer"), bounded teardown, and no per-probe logging.
 - Only strings that the code produces are added. No new per-probe log lines.
 
