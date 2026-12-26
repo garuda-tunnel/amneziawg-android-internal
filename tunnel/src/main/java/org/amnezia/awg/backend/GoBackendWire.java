@@ -156,9 +156,15 @@ final class GoBackendWire {
         warn.log("Ignoring malformed native rotation row: " + row, cause);
     }
 
-    /** Parses a numeric {@code IPv4:port} endpoint without DNS; the port is not kept. */
+    /**
+     * The one endpoint rule of this wire boundary, for pass and status rows alike: a numeric
+     * {@code IPv4:port} with port 1..65535, written exactly as Go writes it (no leading zeros,
+     * brackets or mapped forms). Parses without DNS; the port is not kept.
+     */
     private static Inet4Address ipv4(final String endpoint) throws ParseException {
-        if (InetAddresses.parse(InetEndpoint.parse(endpoint).getHost()) instanceof Inet4Address address)
+        final InetEndpoint parsed = InetEndpoint.parse(endpoint);
+        if (parsed.getPort() >= 1 && InetAddresses.parse(parsed.getHost()) instanceof Inet4Address address
+                && (address.getHostAddress() + ':' + parsed.getPort()).equals(endpoint))
             return address;
         throw new ParseException(Inet4Address.class, endpoint, "Not a numeric IPv4 endpoint");
     }
@@ -168,10 +174,15 @@ final class GoBackendWire {
     private static List<Candidate> candidates(final String list) {
         final List<Candidate> candidates = new ArrayList<>();
         for (final String entry : list.split(",", -1)) {
-            final int separator = entry.lastIndexOf('=');
-            if (separator <= 0)
+            final String[] parts = entry.split("=", -1);
+            if (parts.length != 2)
                 return null;
-            final CandidateState state = switch (entry.substring(separator + 1)) {
+            try {
+                ipv4(parts[0]);
+            } catch (final ParseException malformed) {
+                return null;
+            }
+            final CandidateState state = switch (parts[1]) {
                 case "untried" -> CandidateState.UNTRIED;
                 case "trying" -> CandidateState.TRYING;
                 case "active" -> CandidateState.ACTIVE;
@@ -180,7 +191,7 @@ final class GoBackendWire {
             };
             if (state == null)
                 return null;
-            candidates.add(new Candidate(entry.substring(0, separator), state));
+            candidates.add(new Candidate(parts[0], state));
         }
         return Collections.unmodifiableList(candidates);
     }

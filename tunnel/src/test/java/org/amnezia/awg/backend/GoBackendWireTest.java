@@ -69,7 +69,8 @@ public class GoBackendWireTest {
         final List<String> valid = List.of("request\t" + peerA.toHex() + "\t3", "request\t" + peerB.toHex() + "\t5");
         final List<String> malformed = List.of("request\tnot-a-key\t4", "request\t" + peerB.toHex() + "\tnan",
                 "request\t" + "03".repeat(32), "request\t" + peerB.toHex() + "\t6\textra", "no-separator",
-                "pass\t" + peerA.toHex() + "\tnot-an-address:51820", "request\t" + peerA.toHex() + "\t0",
+                "pass\t" + peerA.toHex() + "\tnot-an-address:51820", "pass\t" + peerA.toHex() + "\t192.0.2.1:0",
+                "pass\t" + peerA.toHex() + "\t192.0.2.01:51820", "request\t" + peerA.toHex() + "\t0",
                 "request\t" + peerB.toHex() + "\t-3");
         jni.rows = valid.get(0) + '\n' + String.join("\n", malformed) + '\n' + valid.get(1) + '\n';
 
@@ -132,8 +133,10 @@ public class GoBackendWireTest {
     }
 
     /**
-     * A status row with an unknown state word or a bad key is reported with its text and skipped;
-     * the other peers' rows still decode. Showing part of a row would misstate the engine's list.
+     * A status row with an unknown state word, a bad key or any field that is not a numeric
+     * {@code IPv4:port} (the same endpoint rule as pass rows) is reported with its text and
+     * skipped; the other peers' rows still decode. Showing part of a row would misstate the
+     * engine's list.
      */
     @Test
     public void statusSkipsMalformedRowsAndKeepsOthers() {
@@ -143,7 +146,9 @@ public class GoBackendWireTest {
                 peerA.toHex() + "\t192.0.2.1:51820\t192.0.2.1:51820=active,192.0.2.2:51820=probing",
                 "not-a-key\t192.0.2.1:51820\t192.0.2.1:51820=dead", peerA.toHex() + "\t192.0.2.1:51820=dead",
                 peerA.toHex() + "\t192.0.2.1:51820", peerA.toHex() + "\tnot-an-endpoint\t192.0.2.1:51820=dead",
-                peerA.toHex());
+                peerA.toHex() + "\t192.0.2.1:51820\tgarbage=active",
+                peerA.toHex() + "\t192.0.2.1:51820\t192.0.2.1:51820=extra=dead",
+                peerA.toHex() + "\t192.0.2.1:0\t192.0.2.1:51820=dead", peerA.toHex());
         jni.status = String.join("\n", malformed) + '\n' + peerB.toHex() + "\t192.0.2.9:51820\t192.0.2.9:51820=trying\n";
 
         final Map<Key, PeerStatus> status =
