@@ -34,8 +34,8 @@ import androidx.annotation.Nullable;
  * record is one file holding {@code <IPv4>\n}, named by {@link #fileName}.
  *
  * <p>A pass that cleared the session check can still be written after a newer UP has read or
- * deleted the record. This window is accepted because it affects only the hint: every UP filters
- * the record against its own fresh DNS answer.
+ * deleted the record; see "Accepted limits" in
+ * {@code docs/superpowers/specs/2026-12-25-endpoint-rotation-diagnostics-design.md}.
  *
  * <p>{@code android.util.AtomicFile} is not used because the JVM tests run without framework
  * classes and {@code :tunnel} has no {@code androidx.core} dependency.

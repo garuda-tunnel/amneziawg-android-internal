@@ -14,7 +14,7 @@ Separately, every start shuffles the candidates, so a host with one good address
 
 ## Goals
 
-1. **Switch reason.** The INFO switch line names one of two reasons: `probes missed` (three consecutive probes missed on that address) or `endpoint update failed`.
+1. **Switch reason.** The INFO switch line names one of two reasons: `probes missed` (three consecutive probes missed) or `endpoint update failed`. The reason is the last failure before the switch: if the address that was left missed its probes and the update to a skipped candidate then failed, the line says `endpoint update failed`.
 2. **One identity in logs.** Rotation lines, including the Java re-resolution lines, use the tunnel's own log tag (`AmneziaWG/<name>`) and the peer format amneziawg-go uses (`peer(AAEC…dHh8)`).
 3. **Round and DNS lines.** A failed round logs its number within the current failure streak and the backoff before the next round. Each re-resolution logs its outcome: the address list it delivered, or "kept previous list" with the cause (empty, timeout, skipped or failed). A request that Go saw expire unanswered is logged by Go.
 4. **Candidate status in the details screen.** Each candidate of a rotating peer carries one marker:

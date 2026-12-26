@@ -1163,3 +1163,21 @@ func TestResetAfterFailedRoundRetriesAppliedEndpoint(t *testing.T) {
 		})
 	}
 }
+
+// TestRetriedAppliedAddressSwitchSaysProbesMissed: a reset retries the applied
+// address on a fresh trial; when that trial fails, the switch line must still
+// name the reason, not log an empty one.
+func TestRetriedAppliedAddressSwitchSaysProbesMissed(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := enginePeer(1, engineA, engineB)
+		h := startEngine(t, nil, p)
+		h.takeProbe(p, engineA, 0)
+		h.at(4 * time.Second)
+		h.session.Reset()
+		synctest.Wait()
+		h.missThree(p, engineA, 4*time.Second)
+		h.at(24 * time.Second)
+		h.update(p, engineB)
+		h.expectLog("INFO", h.infos, peerName(p.PublicKeyHex), " - Rotation: ", engineA.String(), engineB.String(), "probes missed")
+	})
+}

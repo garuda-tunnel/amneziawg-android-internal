@@ -6,8 +6,8 @@
 // Package rotation probes paths through peers and switches their endpoints in
 // place on a running device.
 //
-// SetEndpoint relies on the following amneziawg-go behavior at
-// the pinned version (v3.1.20260814), exercised by rotation_test.go:
+// SetEndpoint relies on the following amneziawg-go behavior at the pinned
+// version (v3.1.20260814), exercised by rotation_test.go:
 //   - IpcSet with an existing peer's public_key looks it up via LookupPeer and
 //     does not recreate it (device/uapi.go, handlePublicKeyLine); endpoint=
 //     only replaces peer.endpoint.val, keys and session are kept

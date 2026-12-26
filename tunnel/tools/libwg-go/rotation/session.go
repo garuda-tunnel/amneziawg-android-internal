@@ -123,9 +123,9 @@ type Session struct {
 }
 
 // Start validates the configuration and starts one worker per peer. Probe
-// and apply must support concurrent calls across peers. The caller
-// must stop the returned session before shutting down the underlying TUN or
-// device. On error, no worker is started.
+// and apply must support concurrent calls across peers. The caller must stop
+// the returned session before shutting down the underlying TUN or device.
+// On error, no worker is started.
 func Start(clock Clock, source netip.Addr, peers []PeerConfig, probe ProbeFunc, apply ApplyEndpoint, log Log) (*Session, error) {
 	if clock == nil || probe == nil || apply == nil || !source.Is4() {
 		return nil, errors.New("rotation requires a clock, IPv4 source, probe and endpoint updater")
@@ -247,7 +247,7 @@ func (s *Session) Reset() {
 }
 
 // Stop signals every worker before joining any of them. It is idempotent.
-// An in-flight endpoint update may delay the join.
+// An in-flight synchronous endpoint update may delay the join.
 func (s *Session) Stop() {
 	s.stopOnce.Do(func() { close(s.stop) })
 	s.workers.Wait()
