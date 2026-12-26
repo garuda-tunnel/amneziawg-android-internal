@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -776,7 +777,16 @@ func TestResolutionWithNoFreshCandidatesRestartsAtFirstAddress(t *testing.T) {
 
 func statusOf(h *engineHarness, p PeerConfig) []CandidateStatus {
 	h.t.Helper()
-	return h.session.CandidateStatus()[p.PublicKeyHex]
+	return h.session.Status()[p.PublicKeyHex].Candidates
+}
+
+// expectApplied fails unless the status snapshot names want as the applied
+// endpoint, the address its TRYING or ACTIVE mark belongs to.
+func expectApplied(h *engineHarness, p PeerConfig, want netip.AddrPort) {
+	h.t.Helper()
+	if got := h.session.Status()[p.PublicKeyHex].Applied; got != want {
+		h.t.Fatalf("applied endpoint = %v, want %v", got, want)
+	}
 }
 
 // expectStatus fails unless the peer's candidates currently read as want.
@@ -872,6 +882,44 @@ func TestCandidateMarksFollowTrialVerdictAndNextRound(t *testing.T) {
 			)
 			h.noProbeOrUpdate()
 		})
+	})
+}
+
+// TestDeadMarksSurviveABlockedFirstUpdateOfTheNextRound: the next round's
+// first endpoint update can wait on the device lock. Until that round marks its
+// first candidate, the screen must keep showing the failed round's verdicts,
+// not a list that reads as never tried.
+func TestDeadMarksSurviveABlockedFirstUpdateOfTheNextRound(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := enginePeer(1, engineA, engineB)
+		p.Resolve = false
+		release := make(chan struct{})
+		var block atomic.Bool
+		h := startEngine(t, func(string, netip.AddrPort) error {
+			if block.Load() {
+				<-release
+			}
+			return nil
+		}, p)
+		unblock := sync.OnceFunc(func() { close(release) })
+		t.Cleanup(unblock) // Runs before the engine's Stop, so a failed check cannot deadlock it.
+		h.missThree(p, engineA, 0)
+		h.at(20 * time.Second)
+		h.update(p, engineB)
+		h.missThree(p, engineB, 20*time.Second)
+		h.at(40 * time.Second)
+
+		block.Store(true)
+		h.at(45 * time.Second)
+		h.update(p, engineA)
+		expectStatus(h, p, CandidateStatus{engineA, Dead}, CandidateStatus{engineB, Dead})
+		expectApplied(h, p, engineB)
+
+		unblock()
+		synctest.Wait()
+		expectStatus(h, p, CandidateStatus{engineA, Trying}, CandidateStatus{engineB, Untried})
+		expectApplied(h, p, engineA)
+		h.takeProbe(p, engineA, 45*time.Second)
 	})
 }
 

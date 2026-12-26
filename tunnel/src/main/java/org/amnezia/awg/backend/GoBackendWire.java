@@ -38,6 +38,12 @@ final class GoBackendWire {
     /** The rows one native poll claimed, each type in native order. */
     record Poll(List<Request> requests, List<ProbePass> passes) { }
 
+    /**
+     * One rotating peer's applied numeric endpoint and its candidates in engine order, read in one
+     * native snapshot, so a TRYING or ACTIVE mark belongs to {@code applied}.
+     */
+    record PeerStatus(String applied, List<Candidate> candidates) { }
+
     /** A native rotation call result. */
     enum Result {
         ACCEPTED,
@@ -111,25 +117,26 @@ final class GoBackendWire {
     }
 
     /**
-     * Reads each rotating peer's candidates in engine order. Returns null once the handle is not
-     * live; each malformed row is reported with its text and skipped whole, so a peer is never
-     * shown with part of its list.
+     * Reads each rotating peer's applied endpoint and candidates in engine order. Returns null once
+     * the handle is not live; each malformed row is reported with its text and skipped whole, so a
+     * peer is never shown with part of its status.
      */
-    @Nullable Map<Key, List<Candidate>> status(final int handle) {
+    @Nullable Map<Key, PeerStatus> status(final int handle) {
         final String rows = jni.rotationStatus(handle);
         if (rows == null)
             return null;
-        final Map<Key, List<Candidate>> status = new HashMap<>();
+        final Map<Key, PeerStatus> status = new HashMap<>();
         for (final String row : rows(rows)) {
             final String[] fields = row.split("\t", -1);
-            final List<Candidate> candidates = fields.length == 2 ? candidates(fields[1]) : null;
+            final List<Candidate> candidates = fields.length == 3 ? candidates(fields[2]) : null;
             if (candidates == null) {
                 malformed(row, null);
                 continue;
             }
             try {
-                status.put(Key.fromHex(fields[0]), candidates);
-            } catch (final KeyFormatException malformed) {
+                ipv4(fields[1]);
+                status.put(Key.fromHex(fields[0]), new PeerStatus(fields[1], candidates));
+            } catch (final KeyFormatException | ParseException malformed) {
                 malformed(row, malformed);
             }
         }

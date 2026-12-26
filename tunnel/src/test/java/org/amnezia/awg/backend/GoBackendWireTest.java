@@ -2,6 +2,7 @@
 
 package org.amnezia.awg.backend;
 
+import org.amnezia.awg.backend.GoBackendWire.PeerStatus;
 import org.amnezia.awg.backend.GoBackendWire.Poll;
 import org.amnezia.awg.backend.GoBackendWire.ProbePass;
 import org.amnezia.awg.backend.GoBackendWire.Request;
@@ -115,14 +116,19 @@ public class GoBackendWireTest {
         assertNull(wire(jni).poll(7));
     }
 
-    /** Status keeps engine order and maps each state word, because the details screen shows it as is. */
+    /**
+     * Status keeps engine order and maps each state word, because the details screen shows it as
+     * is, and it carries the applied endpoint from the same native snapshot as the marks.
+     */
     @Test
-    public void statusDecodesOrderedCandidatesWithStates() {
+    public void statusDecodesAppliedEndpointAndOrderedCandidatesWithStates() {
         final RecordingNative jni = new RecordingNative();
-        jni.status = peerA.toHex() + "\t192.0.2.2:51820=active,192.0.2.1:51820=dead,192.0.2.3:51820=untried\n";
+        jni.status = peerA.toHex()
+                + "\t192.0.2.2:51820\t192.0.2.2:51820=active,192.0.2.1:51820=dead,192.0.2.3:51820=untried\n";
 
-        assertEquals(List.of(new Candidate("192.0.2.2:51820", ACTIVE), new Candidate("192.0.2.1:51820", DEAD),
-                new Candidate("192.0.2.3:51820", UNTRIED)), wire(jni).status(1).get(peerA));
+        assertEquals(new PeerStatus("192.0.2.2:51820", List.of(new Candidate("192.0.2.2:51820", ACTIVE),
+                new Candidate("192.0.2.1:51820", DEAD), new Candidate("192.0.2.3:51820", UNTRIED))),
+                wire(jni).status(1).get(peerA));
     }
 
     /**
@@ -133,14 +139,18 @@ public class GoBackendWireTest {
     public void statusSkipsMalformedRowsAndKeepsOthers() {
         final RecordingNative jni = new RecordingNative();
         final List<String> warnings = new ArrayList<>();
-        final List<String> malformed = List.of(peerA.toHex() + "\t192.0.2.1:51820=active,192.0.2.2:51820=probing",
-                "not-a-key\t192.0.2.1:51820=dead", peerA.toHex() + "\t192.0.2.1:51820", peerA.toHex());
-        jni.status = String.join("\n", malformed) + '\n' + peerB.toHex() + "\t192.0.2.9:51820=trying\n";
+        final List<String> malformed = List.of(
+                peerA.toHex() + "\t192.0.2.1:51820\t192.0.2.1:51820=active,192.0.2.2:51820=probing",
+                "not-a-key\t192.0.2.1:51820\t192.0.2.1:51820=dead", peerA.toHex() + "\t192.0.2.1:51820=dead",
+                peerA.toHex() + "\t192.0.2.1:51820", peerA.toHex() + "\tnot-an-endpoint\t192.0.2.1:51820=dead",
+                peerA.toHex());
+        jni.status = String.join("\n", malformed) + '\n' + peerB.toHex() + "\t192.0.2.9:51820\t192.0.2.9:51820=trying\n";
 
-        final Map<Key, List<Candidate>> status =
+        final Map<Key, PeerStatus> status =
                 new GoBackendWire(jni, (message, cause) -> warnings.add(message)).status(1);
 
-        assertEquals(Map.of(peerB, List.of(new Candidate("192.0.2.9:51820", Statistics.CandidateState.TRYING))), status);
+        assertEquals(Map.of(peerB, new PeerStatus("192.0.2.9:51820",
+                List.of(new Candidate("192.0.2.9:51820", Statistics.CandidateState.TRYING)))), status);
         assertEquals(malformed.size(), warnings.size());
         for (final String row : malformed)
             assertTrue(row, warnings.stream().anyMatch(warning -> warning.contains(row)));

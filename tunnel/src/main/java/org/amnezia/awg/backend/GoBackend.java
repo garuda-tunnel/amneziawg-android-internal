@@ -174,7 +174,7 @@ public final class GoBackend implements Backend.LiveConfig {
         if (session == null)
             return new Statistics(platform::elapsedRealtime, () -> false);
         final String uapi = awgGetConfig(session.handle());
-        return GoBackendStatistics.parse(uapi == null ? "" : uapi, session.candidateStatus(),
+        return GoBackendStatistics.parse(uapi == null ? "" : uapi, session.rotationStatus(),
                 platform::elapsedRealtime, () -> sessions.isCurrent(session));
     }
 

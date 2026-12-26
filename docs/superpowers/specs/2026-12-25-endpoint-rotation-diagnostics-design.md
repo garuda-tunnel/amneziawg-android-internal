@@ -23,7 +23,7 @@ Separately, every start shuffles the candidates, so a host with one good address
    - `(DEAD)`: failed in the current round;
    - no marker: not tried in the current round.
 
-   DEAD markers clear when the first probe of the next round starts, not when a list arrives. During backoff after a failed round, every candidate tried in that round shows DEAD; an address added by a fresh list and not yet tried shows no marker. When every listed candidate was tried, that is the "all candidates are dead, waiting" state the screen is meant to reveal. A new session starts with no markers except TRYING on the applied address; nothing carries over from a previous session.
+   DEAD markers clear when the next round marks its first address (its first probe starts or its first endpoint update fails), in the same step as that mark, not when a list arrives and not while that round's first endpoint update is still waiting. During backoff after a failed round, every candidate tried in that round shows DEAD; an address added by a fresh list and not yet tried shows no marker. When every listed candidate was tried, that is the "all candidates are dead, waiting" state the screen is meant to reveal. A new session starts with no markers except TRYING on the applied address; nothing carries over from a previous session.
 5. **Last-good endpoint.** The last address that passed a probe is remembered in a file in the app's private storage. At the next UP, if the address is among the up to 16 addresses kept from a fresh resolution for that peer, it becomes the first candidate and the starting UAPI endpoint. The rest of the list stays shuffled. If the resolution does not return it, the record is deleted and startup proceeds as today.
 
 ## Non-goals
@@ -64,7 +64,7 @@ Separately, every start shuffles the candidates, so a host with one good address
 ## Mechanism
 
 - **Go to Java events.** The existing 1 s request poll (`awgPollRotationRequests`, read by the Java session from publication until retirement) returns typed `request` and `pass` rows. The poll runs whether or not the details screen is open, so last-good writes do not depend on the UI.
-- **Candidate list and states.** Go owns each rotating peer's committed list and one state per candidate (`untried`, `trying`, `active`, `dead`); Java reads them through `awgGetRotationStatus`. Java keeps no copy of the list.
+- **Candidate list and states.** Go owns each rotating peer's committed list and one state per candidate (`untried`, `trying`, `active`, `dead`); Java reads them through `awgGetRotationStatus`, together with the applied endpoint from the same snapshot, which the details screen shows as a rotating peer's "Active endpoint". Java keeps no copy of the list.
 - **Last-good file.** Under `filesDir/rotation-last-good`, named by the lowercase hex SHA-256 of `<key hex>|<host>:<port>` (a raw name could exceed the 255-byte file-name limit). The content is the dotted IPv4 and a newline, written to a temp file in the same directory, fsynced, then renamed over the target.
 
 ## Accepted limits

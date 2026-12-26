@@ -101,12 +101,13 @@ func (c *Control) Poll() (rows string, live bool) {
 	return output.String(), true
 }
 
-// Status reports every peer's committed candidates with their states. Each
-// ASCII row is:
+// Status reports every peer's applied endpoint and committed candidates with
+// their states, one snapshot per peer. Each ASCII row is:
 //
-//	<public key> TAB <IPv4>:<port>=<state>[,<IPv4>:<port>=<state>...] LF
+//	<public key> TAB <IPv4>:<port> TAB <IPv4>:<port>=<state>[,<IPv4>:<port>=<state>...] LF
 //
-// Candidates keep the engine's list order and each <state> is a
+// The second field is the applied endpoint, which may be outside the list
+// after a reset. Candidates keep the engine's list order and each <state> is a
 // [CandidateState] word. Peer rows come in no particular order. Liveness comes
 // from the control, not from the session, which keeps its last marks after
 // Stop. JNI returns rows if live, or null if there is no live control.
@@ -117,9 +118,9 @@ func (c *Control) Status() (rows string, live bool) {
 		return "", false
 	}
 	var output strings.Builder
-	for key, candidates := range c.session.CandidateStatus() {
-		output.WriteString(key)
-		for i, candidate := range candidates {
+	for key, peer := range c.session.Status() {
+		fmt.Fprintf(&output, "%s\t%s", key, peer.Applied)
+		for i, candidate := range peer.Candidates {
 			separator := ","
 			if i == 0 {
 				separator = "\t"

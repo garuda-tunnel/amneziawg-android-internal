@@ -69,6 +69,14 @@ type CandidateStatus struct {
 	State    CandidateState
 }
 
+// PeerStatus is one peer's applied endpoint and committed candidates, read at
+// one point in time: the applied endpoint is the address its Trying or Active
+// mark belongs to.
+type PeerStatus struct {
+	Applied    netip.AddrPort
+	Candidates []CandidateStatus
+}
+
 // ProbePass reports that a probe on Endpoint was replied to, for a peer whose
 // last pass, if any, was on a different address. It is the offer to store
 // Endpoint as the peer's last-good address.
@@ -196,19 +204,20 @@ func (s *Session) SubmitResolution(request ResolveRequest, addresses []netip.Add
 	return true
 }
 
-// CandidateStatus returns, per peer key, the committed candidates in order
-// with their states. A candidate with no mark is Untried. It never waits on
-// peer I/O: requestMu is held only to copy the list and look up each mark.
-func (s *Session) CandidateStatus() map[string][]CandidateStatus {
-	status := make(map[string][]CandidateStatus, len(s.peers))
+// Status returns, per peer key, the applied endpoint and the committed
+// candidates in order with their states, copied in one requestMu section. A
+// candidate with no mark is Untried. It never waits on peer I/O: requestMu is
+// held only to copy the list and look up each mark.
+func (s *Session) Status() map[string]PeerStatus {
+	status := make(map[string]PeerStatus, len(s.peers))
 	for key, p := range s.peers {
 		p.requestMu.Lock()
 		candidates := make([]CandidateStatus, 0, len(p.candidates))
 		for _, endpoint := range p.candidates {
 			candidates = append(candidates, CandidateStatus{endpoint, p.marks[endpoint]})
 		}
+		status[key] = PeerStatus{p.applied, candidates}
 		p.requestMu.Unlock()
-		status[key] = candidates
 	}
 	return status
 }

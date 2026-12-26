@@ -170,7 +170,7 @@ func TestControlStatusListsEveryCandidateWithItsState(t *testing.T) {
 		}
 		synctest.Wait()
 
-		want := controlKey + "\t192.0.2.1:51820=trying,192.0.2.2:51820=untried\n"
+		want := controlKey + "\t192.0.2.1:51820\t192.0.2.1:51820=trying,192.0.2.2:51820=untried\n"
 		if rows, live := c.Status(); rows != want || !live {
 			t.Fatalf("status = (%q, %t), want (%q, true)", rows, live, want)
 		}

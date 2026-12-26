@@ -20,8 +20,12 @@ final class GoBackendStatistics {
 
     private GoBackendStatistics() { }
 
-    /** Reads each public-key block independently; malformed keys are not peers. */
-    static Statistics parse(final String uapi, final Map<Key, List<Statistics.Candidate>> candidates,
+    /**
+     * Reads each public-key block independently; malformed keys are not peers. A rotating peer's
+     * applied endpoint and candidates come from {@code rotation}, one native snapshot, because
+     * the UAPI read can predate a switch; other peers use the UAPI {@code endpoint}.
+     */
+    static Statistics parse(final String uapi, final Map<Key, GoBackendWire.PeerStatus> rotation,
                             final LongSupplier elapsedMillis, final BooleanSupplier current) {
         final Statistics stats = new Statistics(elapsedMillis, current);
         Key key = null;
@@ -37,7 +41,7 @@ final class GoBackendStatistics {
             final String value = line.substring(separator + 1);
             if (name.equals("public_key")) {
                 if (key != null)
-                    stats.add(key, rx, tx, handshake, endpoint, candidates.getOrDefault(key, List.of()));
+                    add(stats, key, rx, tx, handshake, endpoint, rotation.get(key));
                 rx = 0;
                 tx = 0;
                 handshake = 0;
@@ -67,8 +71,16 @@ final class GoBackendStatistics {
             }
         }
         if (key != null)
-            stats.add(key, rx, tx, handshake, endpoint, candidates.getOrDefault(key, List.of()));
+            add(stats, key, rx, tx, handshake, endpoint, rotation.get(key));
         return stats;
+    }
+
+    private static void add(final Statistics stats, final Key key, final long rx, final long tx, final long handshake,
+                            @Nullable final String endpoint, @Nullable final GoBackendWire.PeerStatus rotation) {
+        if (rotation == null)
+            stats.add(key, rx, tx, handshake, endpoint, List.of());
+        else
+            stats.add(key, rx, tx, handshake, rotation.applied(), rotation.candidates());
     }
 
     /** Reads the first handshake timestamp in seconds, or -1 if absent and -2 if unreadable. */

@@ -46,19 +46,21 @@ type rotationPeer struct {
 	resolve bool
 	reset   chan struct{}
 
-	// The worker owns its scan, applied endpoint and candidate list: a list
-	// is immutable once committed, so the worker reads it without a lock.
-	applied          netip.AddrPort
+	// The worker owns its scan and candidate list: a list is immutable once
+	// committed, so the worker reads it without a lock.
 	backoff          time.Duration
 	failedRounds     int
 	failureReason    string
 	warnedProbeStart bool
+	// clearPending makes the round's first mark forget the previous round's.
+	clearPending bool
 	// requestMu guards the fields below, the per-peer state shared with the
 	// request methods PollResolutionRequests, SubmitResolution, Reset,
-	// CandidateStatus and PollProbePasses. None of them waits on peer I/O,
-	// so the lock is held only to copy or write these fields, never across
-	// apply or a probe.
+	// Status and PollProbePasses. None of them waits on peer I/O, so the lock
+	// is held only to copy or write these fields, never across apply or a
+	// probe. Only the worker writes applied, so it reads applied without it.
 	requestMu   sync.Mutex
+	applied     netip.AddrPort
 	candidates  []netip.AddrPort
 	pending     *peerResolution
 	marks       map[netip.AddrPort]CandidateState
@@ -113,7 +115,7 @@ func (p *rotationPeer) nextScan(start roundStart) ([]netip.AddrPort, roundStart)
 // backoff starts the next one at the first candidate.
 func (p *rotationPeer) round(candidates []netip.AddrPort, start roundStart) roundStart {
 	s := p.session
-	p.clearMarks()
+	p.clearPending = true
 	first, count := 0, len(candidates)
 	if start == retryApplied {
 		if p.probeAddress() == scanInterrupted {
@@ -145,23 +147,35 @@ func (p *rotationPeer) ready() bool {
 	return !p.session.stopped() && len(p.reset) == 0
 }
 
-// clearMarks forgets the previous round's verdicts. round calls it first,
-// before any apply or probe, so an update failure in the new round gets its
-// own DEAD. It never runs on list arrival: a resolution during backoff must
-// leave the failed round's verdicts visible.
-func (p *rotationPeer) clearMarks() {
+// mark records a verdict-bearing state for address: Trying, Active or Dead.
+// None is ever written back to Untried.
+func (p *rotationPeer) mark(address netip.AddrPort, state CandidateState) {
 	p.requestMu.Lock()
-	clear(p.marks)
+	p.markLocked(address, state)
 	p.requestMu.Unlock()
 }
 
-// mark records a verdict-bearing state for address: Trying, Active or Dead.
-// Only a new round forgets marks; none is ever written back to Untried.
-// Start allocates the map, so it is never nil here.
-func (p *rotationPeer) mark(address netip.AddrPort, state CandidateState) {
+// switchTo publishes candidate as the applied endpoint, on trial, in the same
+// requestMu section as its Trying mark, so a status read never pairs an
+// applied endpoint with another address's trial.
+func (p *rotationPeer) switchTo(candidate netip.AddrPort) {
 	p.requestMu.Lock()
-	p.marks[address] = state
+	p.applied = candidate
+	p.markLocked(candidate, Trying)
 	p.requestMu.Unlock()
+}
+
+// markLocked forgets the previous round's marks if this is the round's first
+// mark, then writes this one; a reader sees both at once. The old marks stay
+// visible while the round's first update is blocked, and list arrival never
+// clears them, so a resolution during backoff leaves the failed round's
+// verdicts visible. Start allocates the map, so it is never nil here.
+func (p *rotationPeer) markLocked(address netip.AddrPort, state CandidateState) {
+	if p.clearPending {
+		clear(p.marks)
+		p.clearPending = false
+	}
+	p.marks[address] = state
 }
 
 // recordPass notes a replied probe on address and raises the pass flag when
@@ -195,7 +209,7 @@ func (p *rotationPeer) scan(candidates []netip.AddrPort, start, count int) scanE
 			if s.log.Infof != nil {
 				s.log.Infof(logPrefix+"switched from %v to %v: %s", p.name, p.applied, candidate, p.failureReason)
 			}
-			p.applied = candidate
+			p.switchTo(candidate)
 			p.warnedProbeStart = false
 		}
 		if p.probeAddress() == scanInterrupted {

@@ -1018,10 +1018,10 @@ public class GoBackendSessionTest {
     public void statisticsCandidatesComeFromNativeStatus() throws Exception {
         final Fixture f = new Fixture();
         final GoBackendSession session = f.rotating(OLD_HANDLE);
-        f.nativeCalls.rotationStatus = f.peerA.toHex() + "\t" + NEW_A + "=active," + OLD_A + "=dead\n";
+        f.nativeCalls.rotationStatus = f.peerA.toHex() + "\t" + NEW_A + "\t" + NEW_A + "=active," + OLD_A + "=dead\n";
 
-        assertEquals(List.of(new Candidate(NEW_A, Statistics.CandidateState.ACTIVE),
-                new Candidate(OLD_A, Statistics.CandidateState.DEAD)), session.candidateStatus().get(f.peerA));
+        assertEquals(new GoBackendWire.PeerStatus(NEW_A, List.of(new Candidate(NEW_A, Statistics.CandidateState.ACTIVE),
+                new Candidate(OLD_A, Statistics.CandidateState.DEAD))), session.rotationStatus().get(f.peerA));
     }
 
     /**
@@ -1034,7 +1034,7 @@ public class GoBackendSessionTest {
         final GoBackendSession session = f.rotating(OLD_HANDLE);
         f.nativeCalls.rotationStatus = null;
 
-        assertEquals(Map.of(), session.candidateStatus());
+        assertEquals(Map.of(), session.rotationStatus());
     }
 
     /** A session without rotating peers has no candidates and makes no native status call. */
@@ -1042,9 +1042,9 @@ public class GoBackendSessionTest {
     public void nonrotatingSessionHasNoCandidatesWithoutNativeCall() throws Exception {
         final Fixture f = new Fixture();
         final GoBackendSession session = f.publish(new Object(), new TestTunnel(), OLD_HANDLE);
-        f.nativeCalls.rotationStatus = f.peerA.toHex() + "\t" + OLD_A + "=active\n";
+        f.nativeCalls.rotationStatus = f.peerA.toHex() + "\t" + OLD_A + "\t" + OLD_A + "=active\n";
 
-        assertEquals(Map.of(), session.candidateStatus());
+        assertEquals(Map.of(), session.rotationStatus());
         assertEquals(0, f.nativeCalls.statusReads);
     }
 

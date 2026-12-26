@@ -38,9 +38,10 @@ public class GoBackend {
     public static native String awgPollRotationRequests(int handle);
 
     /**
-     * Reads each rotating peer's candidates with their states as ASCII rows; the exact grammar is
-     * documented in {@code rotation.Control.Status} in libwg-go. An ordinary live device returns an
-     * empty string; a retired handle returns null.
+     * Reads each rotating peer's applied endpoint and candidates with their states as ASCII rows,
+     * one native snapshot per peer; the exact grammar is documented in
+     * {@code rotation.Control.Status} in libwg-go. An ordinary live device returns an empty string;
+     * a retired handle returns null.
      *
      * @return the status rows, empty for an ordinary device, or null if rotation is not live
      */

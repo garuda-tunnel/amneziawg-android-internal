@@ -443,16 +443,16 @@ final class GoBackendSession {
     }
 
     /**
-     * Returns each rotating peer's candidates with their states, read from native rotation, which
-     * alone owns the list. Empty, without a native call, when the session has no rotating peers,
-     * and empty when the handle is no longer live, such as during DOWN.
+     * Returns each rotating peer's applied endpoint and candidates with their states, read from
+     * native rotation, which alone owns the list. Empty, without a native call, when the session
+     * has no rotating peers, and empty when the handle is no longer live, such as during DOWN.
      */
-    Map<Key, List<Statistics.Candidate>> candidateStatus() {
+    Map<Key, GoBackendWire.PeerStatus> rotationStatus() {
         synchronized (owner.lock) {
             if (peers.isEmpty())
                 return Map.of();
         }
-        final Map<Key, List<Statistics.Candidate>> status = owner.wire.status(handle);
+        final Map<Key, GoBackendWire.PeerStatus> status = owner.wire.status(handle);
         return status == null ? Map.of() : status;
     }
 
