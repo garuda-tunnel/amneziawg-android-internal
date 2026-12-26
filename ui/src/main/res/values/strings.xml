@@ -116,6 +116,9 @@
     <string name="edit">Edit</string>
     <string name="endpoint">Endpoint</string>
     <string name="endpoint_candidates">Candidates</string>
+    <string name="endpoint_candidate_active">(ACTIVE)</string>
+    <string name="endpoint_candidate_trying">(TRYING)</string>
+    <string name="endpoint_candidate_dead">(DEAD)</string>
     <string name="endpoint_rotation_probe">Endpoint rotation probe</string>
     <string name="endpoint_rotation_probe_hint">IPv4 address; leave blank to disable rotation</string>
     <string name="endpoint_rotation_unsupported_error">Endpoint rotation is not supported with the kernel module backend</string>

@@ -135,7 +135,14 @@ class TunnelDetailFragment : BaseFragment(), MenuProvider {
             // Active endpoint for every peer while UP, with a placeholder until one is applied.
             showRow(peer.activeEndpointLabel, peer.activeEndpointText,
                 peerStats?.let { it.appliedEndpoint ?: getString(R.string.not_available) })
-            showRow(peer.endpointCandidatesLabel, peer.endpointCandidatesText, endpointCandidatesText(peerStats))
+            showRow(peer.endpointCandidatesLabel, peer.endpointCandidatesText, endpointCandidatesText(peerStats) { state ->
+                when (state) {
+                    Statistics.CandidateState.ACTIVE -> getString(R.string.endpoint_candidate_active)
+                    Statistics.CandidateState.TRYING -> getString(R.string.endpoint_candidate_trying)
+                    Statistics.CandidateState.DEAD -> getString(R.string.endpoint_candidate_dead)
+                    Statistics.CandidateState.UNTRIED -> null
+                }
+            })
         }
     }
 
