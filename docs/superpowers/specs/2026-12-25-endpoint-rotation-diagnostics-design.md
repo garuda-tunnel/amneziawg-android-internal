@@ -30,7 +30,7 @@ Separately, every start shuffles the candidates, so a host with one good address
    - no marker: not tried in the current round.
 
    DEAD markers clear when the first probe of the next round starts, not when a list arrives. During backoff after a failed round, every candidate tried in that round shows DEAD; an address added by a fresh list and not yet tried shows no marker. When every listed candidate was tried, that is the "all candidates are dead, waiting" state the screen is meant to reveal. A new session starts with no markers except TRYING on the applied address; nothing carries over from a previous session.
-5. **Last-good endpoint.** The last address that passed a probe is remembered in a file in the app's private storage. At the next UP, if a fresh resolution for that peer still returns the address, it becomes the first candidate and the starting UAPI endpoint. The rest of the list stays shuffled. If the resolution does not return it, the record is deleted and startup proceeds as today.
+5. **Last-good endpoint.** The last address that passed a probe is remembered in a file in the app's private storage. At the next UP, if the address is among the up to 16 addresses kept from a fresh resolution for that peer, it becomes the first candidate and the starting UAPI endpoint. The rest of the list stays shuffled. If the resolution does not return it, the record is deleted and startup proceeds as today.
 
 ## Non-goals
 
@@ -63,7 +63,7 @@ Separately, every start shuffles the candidates, so a host with one good address
   - remove "a probe status display" and "remembering good addresses across restarts" from Non-goals;
   - update the Logging and Display bullets to match the goals above.
 - **Last-good key (author's call, flag for owner).** The record is keyed by peer public key plus the configured endpoint `host:port`, not by tunnel name. The GoBackend owns it in a dedicated directory under `context.filesDir`, with no manager involvement. Rename needs no handling, and two tunnels to the same server share what they learned, which is correct. A deleted tunnel leaves at most one tiny orphan file per peer and host. It is never used unless DNS still returns the address, so it is harmless.
-- **Last-good write.** A record is written when an address passes a probe and it differs from the stored one. A probe pass already implies a completed handshake, because the Echo travels inside the tunnel. Each write replaces the file atomically. A failed write logs one WARN per session and never affects the tunnel. A write still in flight when a session is replaced may be lost; the next pass rewrites it.
+- **Last-good write.** A record is written when an address passes a probe and it differs from the stored one. A probe pass already implies a completed handshake, because the Echo travels inside the tunnel. Each write replaces the file atomically. A failed write logs one WARN per session and never affects the tunnel. A write still in flight when a session is replaced may be lost, or may land after the newer UP read or deleted the record; either way only the hint is affected, because every UP checks the record against the fresh resolution.
 - **Marker text** is in English, in the existing candidates row, from string resources.
 - The PR is a separate branch, `feat/endpoint-rotation-diagnostics`.
 
