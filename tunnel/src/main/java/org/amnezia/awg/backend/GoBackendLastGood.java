@@ -42,8 +42,8 @@ import androidx.annotation.Nullable;
  * never delays another; a read and a write of the same record exclude each other, and a startup
  * read first writes that record's queued pass.
  *
- * <p>A pass that cleared the session check can still be written after a newer UP has read or
- * deleted the record; see "Accepted limits" in
+ * <p>A pass claimed by a poll that races its session's close can still be written after a newer
+ * UP has read or deleted the record; see "Accepted limits" in
  * {@code docs/superpowers/specs/2026-12-25-endpoint-rotation-diagnostics-design.md}.
  *
  * <p>{@code android.util.AtomicFile} is not used because the JVM tests run without framework

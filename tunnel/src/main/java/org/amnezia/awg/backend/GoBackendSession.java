@@ -504,8 +504,10 @@ final class GoBackendSession {
         cancel(rotationPoll, false);
         jobs.forEach(GoBackendSession::cancelResolution);
         try {
-            if (handle >= 0)
+            if (handle >= 0) {
+                reportFailures("Final native pass drain failed", this::drainPasses);
                 owner.nativeCalls.turnOff(handle);
+            }
         } finally {
             if (published)
                 owner.deliverDown(this);
@@ -539,16 +541,33 @@ final class GoBackendSession {
     }
 
     /**
-     * Queues a current session's pass of a hostname peer as its last-good address. It never waits
-     * on file I/O, which runs on the store's writer, and a failed write never touches the tunnel:
-     * it is warned once per session under this session's tag.
+     * Claims the passes Go observed since the last poll, once, while closing and before the handle
+     * is retired, so a pass seen just before DOWN is not lost. Claimed requests are dropped: the
+     * session no longer answers them.
+     */
+    private void drainPasses() {
+        synchronized (owner.lock) {
+            if (peers.isEmpty())
+                return;
+        }
+        final GoBackendWire.Poll poll = owner.wire.poll(handle);
+        if (poll != null)
+            poll.passes().forEach(this::rememberPass);
+    }
+
+    /**
+     * Queues a pass of a hostname peer as its last-good address. Every pass claimed from this
+     * session's live handle counts, including those claimed while it closes; after the handle is
+     * retired native reports none. It never waits on file I/O, which runs on the store's writer,
+     * and a failed write never touches the tunnel: it is warned once per session under this
+     * session's tag.
      */
     private void rememberPass(final GoBackendWire.ProbePass pass) {
         final InetEndpoint endpoint;
         final GoBackendLastGood store;
         synchronized (owner.lock) {
             final RotatingPeer peer = peers.get(pass.key());
-            if (owner.active != this || peer == null || peer.endpoint.isResolved() || lastGood == null)
+            if (peer == null || peer.endpoint.isResolved() || lastGood == null)
                 return;
             endpoint = peer.endpoint;
             store = lastGood;

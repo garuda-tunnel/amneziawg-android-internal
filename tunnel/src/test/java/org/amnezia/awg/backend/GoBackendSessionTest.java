@@ -1141,21 +1141,17 @@ public class GoBackendSessionTest {
     }
 
     /**
-     * A probe pass is written; a retired session's pass writes nothing, so a delayed event from an
-     * old tunnel session cannot overwrite what the newer one learned.
+     * A pass Go observed before DOWN is saved even if no poll ran since: close drains the passes
+     * once before it retires the handle, so a quick reconnect starts on that address. Nothing
+     * the retired session's native side reports after DOWN is written.
      */
     @Test
-    public void probePassIsSavedOnlyForTheCurrentSession() throws Exception {
+    public void passObservedBeforeDownIsSavedAtClose() throws Exception {
         final Fixture f = new Fixture();
         final GoBackendSession session = f.rotating(OLD_HANDLE);
         f.nativeCalls.pass(f.peerA, "192.0.2.5:51820");
-        f.scheduler.advance(1000);
-        assertEquals(ip(192, 0, 2, 5), f.lastGood().orderAtStartup(f.peerA, f.planA.endpoint(),
-                List.of(ip(192, 0, 2, 1), ip(192, 0, 2, 5))).get(0));
 
         f.down(session);
-        final GoBackendSession session2 = f.rotating(NEW_HANDLE);
-        f.nativeCalls.onPoll = () -> f.down(session2);
         f.nativeCalls.pass(f.peerA, "192.0.2.6:51820");
         f.scheduler.advance(1000);
 

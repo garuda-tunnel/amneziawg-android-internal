@@ -57,7 +57,7 @@ Separately, every start shuffles the candidates, so a host with one good address
   - remove "a probe status display" and "remembering good addresses across restarts" from Non-goals;
   - update the Logging and Display bullets to match the goals above.
 - **Last-good key (author's call, flag for owner).** The record is keyed by peer public key plus the configured endpoint `host:port`, not by tunnel name. The GoBackend owns it in a dedicated directory under `context.filesDir`, with no manager involvement. Rename needs no handling, and two tunnels to the same server share what they learned, which is correct. A deleted tunnel leaves at most one tiny orphan file per peer and host. It is never used unless DNS still returns the address, so it is harmless.
-- **Last-good write.** A record is written when an address passes a probe and it differs from the stored one. A probe pass already implies a completed handshake, because the Echo travels inside the tunnel. The rotation poll only queues the pass: a dedicated writer thread writes the latest queued pass per record, so file I/O never delays DNS request pickup for any peer. Each record has its own lock, so a slow write of one record never delays another record's startup read; a startup read of a record first writes that record's queued pass. Each write replaces the file atomically. A failed write logs one WARN per session and never affects the tunnel. A write still in flight when a session is replaced may be lost, or may land after the newer UP read or deleted the record; either way only the hint is affected, because every UP checks the record against the fresh resolution.
+- **Last-good write.** A record is written when an address passes a probe and it differs from the stored one. A probe pass already implies a completed handshake, because the Echo travels inside the tunnel. The rotation poll only queues the pass: a dedicated writer thread writes the latest queued pass per record, so file I/O never delays DNS request pickup for any peer. Each record has its own lock, so a slow write of one record never delays another record's startup read; a startup read of a record first writes that record's queued pass. Each write replaces the file atomically. A failed write logs one WARN per session and never affects the tunnel. Close claims the session's passes once more before it retires the native handle, so a pass Go observed before DOWN is saved even if no poll ran since; after the handle is retired nothing more is written for that session. A pass claimed by a poll that races the close can still be queued after the newer UP read or deleted the record; only the hint is affected, because every UP checks the record against the fresh resolution.
 - **Marker text** is in English, in the existing candidates row, from string resources.
 - The PR is a separate branch, `feat/endpoint-rotation-diagnostics`.
 
@@ -70,7 +70,7 @@ Separately, every start shuffles the candidates, so a host with one good address
 ## Accepted limits
 
 - After a network reset during backoff, the applied address can be outside the latest list. Then no candidate is marked and "Active endpoint" still shows it.
-- A last-good write still in flight when a session is replaced may be lost or land late (see "Last-good write" above).
+- A pass claimed by a poll that races a session's close can be written after the newer UP read the record (see "Last-good write" above).
 - A record whose address is not among the 16 kept from a fresh resolution is forgotten.
 - A deleted tunnel leaves orphan records, at most one per peer and host.
 
@@ -86,5 +86,6 @@ Separately, every start shuffles the candidates, so a host with one good address
   - it is deleted when DNS does not return it;
   - it is written on a probe pass and not rewritten unchanged;
   - a write failure does not fail UP;
-  - an event from a retired session writes nothing.
+  - a pass observed before DOWN is saved at close, and nothing is written after the handle is retired;
+  - a blocked write delays neither the poll nor another record's startup read.
 - Emulator e2e, extending the local Step 7 harness. The harness stays outside the repository, by the owner's decision. It runs on the stand host and the PR records only its results: a host with one good and two dead addresses connects on the first candidate at the second UP. With the good address removed from DNS, the next UP forgets it. The markers in a uiautomator dump match the rotation log.
