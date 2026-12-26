@@ -912,6 +912,32 @@ public class GoBackendSessionTest {
                 new Submission(OLD_HANDLE, f.peerA.toHex(), 2, "")), f.nativeCalls.submissions);
     }
 
+    /**
+     * One re-resolution logs one outcome. When the deadline wins, the timeout is the outcome; a
+     * resolver that then throws while unwinding the cancellation belongs to a retired job and
+     * must not add a second line for the same request.
+     */
+    @Test
+    public void retiredDnsJobLogsNoSecondOutcome() throws Exception {
+        final Fixture f = new Fixture();
+        f.rotating(OLD_HANDLE);
+        f.resolver = (endpoint, cancelled) -> {
+            f.scheduler.advance(GoBackendSession.DNS_TIMEOUT_MILLIS);
+            throw new IllegalStateException("cancelled lookup unwinding");
+        };
+        f.nativeCalls.request(f.peerA, 1);
+        f.scheduler.advance(1000);
+        try {
+            f.work.remove().run();
+        } finally {
+            Thread.interrupted(); // The deadline interrupted the manual worker, which ran on the JUnit thread.
+        }
+
+        assertEquals(List.of("W AmneziaWG/test peer(AQEB…BAQE) - Rotation DNS: kept previous list: timeout"),
+                f.rotationLines);
+        assertEquals(List.of(new Submission(OLD_HANDLE, f.peerA.toHex(), 1, "")), f.nativeCalls.submissions);
+    }
+
     /** A transient native poll failure must be reported without suppressing future polls. */
     @Test
     public void pollingReportsFailuresAndContinues() throws Exception {

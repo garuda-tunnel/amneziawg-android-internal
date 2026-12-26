@@ -609,17 +609,21 @@ final class GoBackendSession {
         }
     }
 
+    /**
+     * Completes a request once: the job that still owns it decides, before any outcome line, so a
+     * retired job (deadline lost, superseded or session retired) logs and submits nothing.
+     */
     private void finishResolution(final Resolution job, final List<String> endpoints, final boolean timedOut,
                                   @Nullable final Throwable failure) {
-        final String tag = logTag;
-        final String line = GoBackendLog.peer(job.request.key()) + " - Rotation DNS: ";
-        if (failure != null)
-            owner.rotationLog.warn(tag, line + "kept previous list: failed", failure);
         synchronized (owner.lock) {
             if (owner.active != this || job.peer.request != job)
                 return;
             job.peer.request = null;
         }
+        final String tag = logTag;
+        final String line = GoBackendLog.peer(job.request.key()) + " - Rotation DNS: ";
+        if (failure != null)
+            owner.rotationLog.warn(tag, line + "kept previous list: failed", failure);
         if (timedOut)
             cancel(job.task, true);
         else
