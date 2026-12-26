@@ -11,6 +11,7 @@ import java.net.Inet4Address;
 import java.net.UnknownHostException;
 import java.util.Collections;
 import java.util.List;
+import java.util.Random;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeoutException;
@@ -90,13 +91,14 @@ final class GoBackendStartup {
         return new BackendException(BackendException.Reason.DNS_RESOLUTION_FAILURE, endpoint.getHost());
     }
 
-    /** Resolves and shuffles the capped, distinct starting IPv4 addresses; empty fails startup. */
-    static List<Inet4Address> initialCandidates(final InetEndpoint endpoint, final InetEndpoint.Resolver resolver)
+    /** Resolves and shuffles the capped, distinct starting IPv4 addresses with {@code random}; empty fails startup. */
+    static List<Inet4Address> initialCandidates(final InetEndpoint endpoint, final InetEndpoint.Resolver resolver,
+                                                final Random random)
             throws BackendException, UnknownHostException {
         final List<Inet4Address> addresses = endpoint.resolveAllIpv4(resolver, GoBackendSession.MAX_CANDIDATES);
         if (addresses.isEmpty())
             throw dnsFailure(endpoint);
-        Collections.shuffle(addresses);
+        Collections.shuffle(addresses, random);
         return addresses;
     }
 

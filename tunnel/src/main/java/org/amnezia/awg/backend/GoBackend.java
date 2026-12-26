@@ -30,6 +30,7 @@ import org.amnezia.awg.crypto.Key;
 import org.amnezia.awg.util.NonNullForAll;
 import org.amnezia.awg.util.SharedLibraryLoader;
 
+import java.io.File;
 import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.net.UnknownHostException;
@@ -39,9 +40,11 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
+import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeoutException;
@@ -62,13 +65,14 @@ public final class GoBackend implements Backend.LiveConfig {
     private final ScheduledThreadPoolExecutor scheduler = new ScheduledThreadPoolExecutor(3);
     private final GoBackendSession.Owner sessions;
     private final Platform platform;
+    private final GoBackendLastGood lastGood;
     @Nullable private volatile StatusCallback statusCallback;
 
     /**
-     * The Android VPN service, JNI activation calls, monotonic clock and a rotating peer's startup
-     * resolver behind the backend's session policy. Service tokens are {@link VpnService}
-     * instances in production. Ordinary peers resolve through {@link InetEndpoint#getResolved()},
-     * which JVM tests do not stub.
+     * The Android VPN service, JNI activation calls, monotonic clock, and a rotating peer's startup
+     * resolver and shuffle source behind the backend's session policy. Service tokens are
+     * {@link VpnService} instances in production. Ordinary peers resolve through
+     * {@link InetEndpoint#getResolved()}, which JVM tests do not stub.
      */
     interface Platform {
         /** Returns whether the app already holds VPN consent. */
@@ -103,18 +107,33 @@ public final class GoBackend implements Backend.LiveConfig {
          * {@link InetEndpoint#getResolved()}.
          */
         InetAddress[] getAllByName(String host) throws UnknownHostException;
+
+        /** Returns the app-private directory of the last-good endpoint records. */
+        File lastGoodDirectory();
+
+        /** Returns the source that shuffles a rotating peer's startup candidates. */
+        Random random();
     }
 
-    /** Composes the backend from its session owner and the Android and JNI boundary it drives. */
-    GoBackend(final GoBackendSession.Owner sessions, final Platform platform) {
+    /**
+     * Composes the backend from its session owner, the Android and JNI boundary it drives, and the
+     * single-threaded executor that writes last-good records.
+     */
+    GoBackend(final GoBackendSession.Owner sessions, final Platform platform, final Executor lastGoodWriter) {
         this.sessions = sessions;
         this.platform = platform;
+        lastGood = new GoBackendLastGood(platform.lastGoodDirectory(), lastGoodWriter);
     }
 
-    /** Creates a backend which owns the shared poll scheduler and DNS workers. */
+    /** Creates a backend which owns the shared poll scheduler, DNS workers and last-good writer. */
     public GoBackend(final Context context) {
         SharedLibraryLoader.loadSharedLibrary(context, "wg-go");
         platform = new AndroidPlatform(context);
+        lastGood = new GoBackendLastGood(platform.lastGoodDirectory(), Executors.newSingleThreadExecutor(task -> {
+            final Thread thread = new Thread(task, "AmneziaWG last-good writer");
+            thread.setDaemon(true);
+            return thread;
+        }));
         scheduler.setRemoveOnCancelPolicy(true);
         final Handler main = new Handler(Looper.getMainLooper());
         sessions = new GoBackendSession.Owner(new NativeCalls(),
@@ -124,7 +143,14 @@ public final class GoBackend implements Backend.LiveConfig {
                     if (callback != null)
                         callback.onStatusChanged(tunnel, connected);
                 }, (service, idle) -> ((VpnService) service).scheduleStopIfIdle(scheduler, main::post, idle),
-                (message, cause) -> Log.w(TAG, message, cause));
+                (message, cause) -> Log.w(TAG, message, cause),
+                new GoBackendLog.RotationLog() {
+                    @Override public void info(final String tag, final String message) { Log.i(tag, message); }
+
+                    @Override public void warn(final String tag, final String message, @Nullable final Throwable cause) {
+                        Log.w(tag, message, cause);
+                    }
+                });
     }
 
     /** Registers a callback for service starts initiated by the system's Always-on VPN mode. */
@@ -160,7 +186,7 @@ public final class GoBackend implements Backend.LiveConfig {
         if (session == null)
             return new Statistics(platform::elapsedRealtime, () -> false);
         final String uapi = awgGetConfig(session.handle());
-        return GoBackendStatistics.parse(uapi == null ? "" : uapi, session.candidates(),
+        return GoBackendStatistics.parse(uapi == null ? "" : uapi, session.rotationStatus(),
                 platform::elapsedRealtime, () -> sessions.isCurrent(session));
     }
 
@@ -202,9 +228,9 @@ public final class GoBackend implements Backend.LiveConfig {
         for (int attempt = 1; ; ++attempt) {
             try {
                 if (endpoint.isResolved())
-                    return GoBackendStartup.initialCandidates(endpoint, platform::getAllByName);
+                    return GoBackendStartup.initialCandidates(endpoint, platform::getAllByName, platform.random());
                 return budget.await(endpoint, key, () -> sessions.submitDns(key,
-                        () -> GoBackendStartup.initialCandidates(endpoint, platform::getAllByName)));
+                        () -> GoBackendStartup.initialCandidates(endpoint, platform::getAllByName, platform.random())));
             } catch (final ExecutionException e) {
                 if (e.getCause() instanceof BackendException failure)
                     throw failure;
@@ -352,7 +378,9 @@ public final class GoBackend implements Backend.LiveConfig {
             if (target == null)
                 continue;
             final InetEndpoint endpoint = peer.getEndpoint().orElseThrow();
-            final List<Inet4Address> candidates = resolveInitialCandidates(budget, peer.getPublicKey(), endpoint);
+            List<Inet4Address> candidates = resolveInitialCandidates(budget, peer.getPublicKey(), endpoint);
+            if (!endpoint.isResolved())
+                candidates = lastGood.orderAtStartup(peer.getPublicKey(), endpoint, candidates);
             plans.put(peer.getPublicKey(), new PeerPlan(endpoint, target, candidates));
         }
         final Map<Peer, InetEndpoint> resolved = resolveOrdinaryEndpoints(budget, config, plans);
@@ -367,7 +395,7 @@ public final class GoBackend implements Backend.LiveConfig {
             final Inet4Address source = config.getInterface().getAddresses().stream()
                     .map(InetNetwork::getAddress).filter(Inet4Address.class::isInstance)
                     .map(Inet4Address.class::cast).findFirst().orElseThrow();
-            session.enableRotation(source, plans);
+            session.enableRotation(source, plans, lastGood);
         }
         if (!sessions.publish(session))
             throw new IllegalStateException("VPN session stopped during startup");
@@ -375,9 +403,20 @@ public final class GoBackend implements Backend.LiveConfig {
 
     private static final class AndroidPlatform implements Platform {
         private final Context context;
+        private final Random random = new Random();
 
         private AndroidPlatform(final Context context) {
             this.context = context;
+        }
+
+        @Override
+        public File lastGoodDirectory() {
+            return new File(context.getFilesDir(), "rotation-last-good");
+        }
+
+        @Override
+        public Random random() {
+            return random;
         }
 
         @Override
@@ -490,6 +529,7 @@ public final class GoBackend implements Backend.LiveConfig {
         @Override public void turnOff(final int handle) { awgTurnOff(handle); }
         @Override public int startRotation(final int handle, final String spec) { return awgStartRotation(handle, spec); }
         @Override @Nullable public String pollRotationRequests(final int handle) { return awgPollRotationRequests(handle); }
+        @Override @Nullable public String rotationStatus(final int handle) { return awgGetRotationStatus(handle); }
         @Override public int submitResolution(final int handle, final String key, final long token, final String endpoints) {
             return awgSubmitRotationResolution(handle, key, token, endpoints);
         }

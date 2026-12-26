@@ -139,14 +139,13 @@ func awgTurnOn(interfaceName string, tunFd int32, settings string, rotating bool
 	dev := device.NewDevice(tunDevice, bind, logger)
 	handle := TunnelHandle{device: dev, bind: bind, workers: new(sync.WaitGroup)}
 	if probeTUN != nil {
-		rotationTag := cstring("AmneziaWG/GoBackend")
-		info := AndroidLogger{level: C.ANDROID_LOG_INFO, tag: rotationTag}
-		warn := AndroidLogger{level: C.ANDROID_LOG_WARN, tag: rotationTag}
+		info := AndroidLogger{level: C.ANDROID_LOG_INFO, tag: tag}
+		warn := AndroidLogger{level: C.ANDROID_LOG_WARN, tag: tag}
 		handle.control = rotation.NewControl(clock, probeTUN.Probe, probeTUN.StopPump, func(key string, endpoint netip.AddrPort) error {
 			return rotation.SetEndpoint(dev, key, endpoint.String())
 		}, rotation.Log{
-			Infof: func(format string, args ...any) { info.Printf("tunnel %d: %s", id, fmt.Sprintf(format, args...)) },
-			Warnf: func(format string, args ...any) { warn.Printf("tunnel %d: %s", id, fmt.Sprintf(format, args...)) },
+			Infof: info.Printf,
+			Warnf: warn.Printf,
 		})
 	}
 	published := false
@@ -270,6 +269,29 @@ func awgPollRotationRequests(tunnelHandle int32) *C.char {
 		return C.CString("")
 	}
 	rows, live := handle.control.Poll()
+	if !live {
+		return nil
+	}
+	return C.CString(rows)
+}
+
+// awgGetRotationStatus returns caller-owned ASCII status rows carrying each
+// rotating peer's applied endpoint and candidate states (see
+// rotation.Control.Status). An ordinary live device returns an empty string;
+// a retired handle or a stopped control returns nil.
+//
+//export awgGetRotationStatus
+func awgGetRotationStatus(tunnelHandle int32) *C.char {
+	tunnelHandlesMutex.RLock()
+	defer tunnelHandlesMutex.RUnlock()
+	handle, ok := tunnelHandles[tunnelHandle]
+	if !ok {
+		return nil
+	}
+	if handle.control == nil {
+		return C.CString("")
+	}
+	rows, live := handle.control.Status()
 	if !live {
 		return nil
 	}

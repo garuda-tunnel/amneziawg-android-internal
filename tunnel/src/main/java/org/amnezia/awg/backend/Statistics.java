@@ -25,12 +25,18 @@ import androidx.annotation.Nullable;
  */
 @NonNullForAll
 public class Statistics {
+    /** What native rotation has established about one candidate address. */
+    public enum CandidateState { UNTRIED, TRYING, ACTIVE, DEAD }
+
+    /** One numeric {@code address:port} candidate of a rotating peer and its state. */
+    public record Candidate(String endpoint, CandidateState state) { }
+
     /**
      * Transfer counters, latest handshake, the applied numeric endpoint (if any), and an immutable
-     * snapshot of the latest candidates (empty for nonrotating peers).
+     * snapshot of native rotation's candidates in engine order (empty for nonrotating peers).
      */
     public record PeerStats(long rxBytes, long txBytes, long latestHandshakeEpochMillis,
-                            @Nullable String appliedEndpoint, List<String> endpointCandidates) {
+                            @Nullable String appliedEndpoint, List<Candidate> endpointCandidates) {
         /** Copies the candidates so callers cannot mutate the snapshot. */
         public PeerStats {
             endpointCandidates = Collections.unmodifiableList(new ArrayList<>(endpointCandidates));
@@ -56,7 +62,7 @@ public class Statistics {
 
     /** Records one peer's statistics and refreshes the snapshot's age. */
     void add(final Key key, final long rxBytes, final long txBytes, final long latestHandshake,
-             @Nullable final String appliedEndpoint, final List<String> candidates) {
+             @Nullable final String appliedEndpoint, final List<Candidate> candidates) {
         stats.put(key, new PeerStats(rxBytes, txBytes, latestHandshake, appliedEndpoint, candidates));
         lastTouched = elapsedMillis.getAsLong();
     }

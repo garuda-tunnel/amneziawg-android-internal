@@ -34,6 +34,57 @@ type ResolveRequest struct {
 	ID           int64
 }
 
+// CandidateState is what the rotation engine has established about one
+// candidate address of a rotating peer.
+type CandidateState uint8
+
+const (
+	// Untried: no trial has verdicted on the address, which includes an
+	// address a fresh resolution list added. The zero value: a missing mark.
+	Untried CandidateState = iota
+	// Trying: the address is on trial and has no verdict yet.
+	Trying
+	// Active: a probe on the address was replied to.
+	Active
+	// Dead: a trial on the address failed, or its endpoint update did.
+	Dead
+)
+
+// String returns the state's lower-case marker text.
+func (s CandidateState) String() string {
+	switch s {
+	case Trying:
+		return "trying"
+	case Active:
+		return "active"
+	case Dead:
+		return "dead"
+	}
+	return "untried"
+}
+
+// CandidateStatus is one committed candidate with its state, in list order.
+type CandidateStatus struct {
+	Endpoint netip.AddrPort
+	State    CandidateState
+}
+
+// PeerStatus is one peer's applied endpoint and committed candidates, read at
+// one point in time: the applied endpoint is the address its Trying or Active
+// mark belongs to.
+type PeerStatus struct {
+	Applied    netip.AddrPort
+	Candidates []CandidateStatus
+}
+
+// ProbePass reports that a probe on Endpoint was replied to, for a peer whose
+// last pass, if any, was on a different address. It is the offer to store
+// Endpoint as the peer's last-good address.
+type ProbePass struct {
+	PublicKeyHex string
+	Endpoint     netip.AddrPort
+}
+
 // Clock supplies the session's time base and must support concurrent use.
 // ProbeReply timestamps must use the same time base.
 type Clock interface {
@@ -102,8 +153,10 @@ func Start(clock Clock, source netip.Addr, peers []PeerConfig, probe ProbeFunc, 
 		}
 		targets[p.Target] = true
 		s.peers[p.PublicKeyHex] = &rotationPeer{
-			session: s, key: p.PublicKeyHex, target: p.Target, resolve: p.Resolve,
+			session: s, key: p.PublicKeyHex, name: peerName(p.PublicKeyHex), target: p.Target, resolve: p.Resolve,
 			applied: p.Candidates[0], candidates: copyCandidates(p.Candidates), reset: make(chan struct{}, 1),
+			// The applied candidate starts on trial.
+			marks: map[netip.AddrPort]CandidateState{p.Candidates[0]: Trying},
 		}
 	}
 	for _, p := range s.peers {
@@ -145,11 +198,44 @@ func (s *Session) SubmitResolution(request ResolveRequest, addresses []netip.Add
 	}
 	if len(candidates) != 0 {
 		p.candidates = candidates
-		r.updated = true
 	}
 	p.pending = nil
 	close(r.done)
 	return true
+}
+
+// Status returns, per peer key, the applied endpoint and the committed
+// candidates in order with their states, copied in one requestMu section. A
+// candidate with no mark is Untried. It never waits on peer I/O: requestMu is
+// held only to copy the list and look up each mark.
+func (s *Session) Status() map[string]PeerStatus {
+	status := make(map[string]PeerStatus, len(s.peers))
+	for key, p := range s.peers {
+		p.requestMu.Lock()
+		candidates := make([]CandidateStatus, 0, len(p.candidates))
+		for _, endpoint := range p.candidates {
+			candidates = append(candidates, CandidateStatus{endpoint, p.marks[endpoint]})
+		}
+		status[key] = PeerStatus{p.applied, candidates}
+		p.requestMu.Unlock()
+	}
+	return status
+}
+
+// PollProbePasses claims each peer's pending pass, at most one per peer: the
+// latest address to pass while unclaimed. It returns nil whenever no pass is
+// pending, which is always the case after Stop; nil does not report liveness.
+func (s *Session) PollProbePasses() []ProbePass {
+	var passes []ProbePass
+	for key, p := range s.peers {
+		p.requestMu.Lock()
+		if p.passPending && !s.stopped() {
+			p.passPending = false
+			passes = append(passes, ProbePass{PublicKeyHex: key, Endpoint: p.lastPassed})
+		}
+		p.requestMu.Unlock()
+	}
+	return passes
 }
 
 // Reset retires unresolved tokens and coalesces network-change notifications.
@@ -195,12 +281,12 @@ type peerResolution struct {
 	deadline time.Time
 	done     chan struct{}
 	claimed  bool
-	updated  bool
 }
 
 // awaitResolution reports whether the request was answered or expired without
 // a reset or stop. requestMu protects token publication, claiming and list
-// commits. The timer and every blocking operation run without the lock.
+// commits (see rotationPeer for the lock's scope). The timer and every
+// blocking operation run without the lock.
 func (p *rotationPeer) awaitResolution() bool {
 	s := p.session
 	p.requestMu.Lock()
@@ -229,16 +315,18 @@ func (p *rotationPeer) awaitResolution() bool {
 	}
 
 	p.requestMu.Lock()
-	if p.pending == r {
+	// SubmitResolution and Reset retire the token under this lock: one still pending was never answered.
+	unanswered := p.pending == r
+	if unanswered {
 		p.pending = nil
 	}
-	updated := r.updated
 	p.requestMu.Unlock()
 	if interrupted || !p.ready() {
 		return false
 	}
-	if !updated && s.log.Warnf != nil {
-		s.log.Warnf("rotation peer %s received no fresh IPv4 candidates", p.key)
+	// Java reports an empty answer; a request nobody answered is ours to report.
+	if unanswered && s.log.Warnf != nil {
+		s.log.Warnf(logPrefix+"resolution request got no answer; kept previous list", p.name)
 	}
 	return true
 }

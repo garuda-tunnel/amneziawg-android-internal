@@ -15,6 +15,7 @@ import java.net.UnknownHostException;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Random;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -201,7 +202,7 @@ public class GoBackendAdaptersTest {
         final InetAddress ipv6 = InetAddress.getByAddress(new byte[16]);
         for (final InetAddress[] answer : List.of(new InetAddress[0], new InetAddress[]{ipv6})) {
             final BackendException error = assertThrows(BackendException.class,
-                    () -> GoBackendStartup.initialCandidates(endpoint, host -> answer));
+                    () -> GoBackendStartup.initialCandidates(endpoint, host -> answer, new Random(1)));
             assertEquals(BackendException.Reason.DNS_RESOLUTION_FAILURE, error.getReason());
         }
     }
@@ -220,7 +221,7 @@ public class GoBackendAdaptersTest {
             if (i <= 16)
                 expected.add(address);
         }
-        final List<Inet4Address> candidates = GoBackendStartup.initialCandidates(endpoint, host -> dns.toArray(new InetAddress[0]));
+        final List<Inet4Address> candidates = GoBackendStartup.initialCandidates(endpoint, host -> dns.toArray(new InetAddress[0]), new Random(1));
 
         assertEquals(16, candidates.size());
         assertEquals(expected, new HashSet<>(candidates));

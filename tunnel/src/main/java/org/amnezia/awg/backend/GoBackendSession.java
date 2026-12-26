@@ -10,7 +10,6 @@ import org.amnezia.awg.util.NonNullForAll;
 
 import java.net.Inet4Address;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.List;
@@ -25,6 +24,7 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiConsumer;
 import java.util.function.BooleanSupplier;
 
@@ -41,9 +41,9 @@ final class GoBackendSession {
 
     /**
      * Initial, already resolved rotation settings for a single peer. The ordered candidates are
-     * the one startup record: the UAPI starts on {@link #applied}, and the display and native
-     * start spec use {@link #endpoints}, so native rotation's assumption that its first candidate
-     * is applied holds.
+     * the one startup record: the UAPI starts on {@link #applied} and the native start spec uses
+     * {@link #endpoints}, so native rotation's assumption that its first candidate is applied
+     * holds. The display reads native rotation's list, which starts as this one.
      */
     static final class PeerPlan {
         private final InetEndpoint endpoint;
@@ -89,8 +89,13 @@ final class GoBackendSession {
         void turnOff(int handle);
         /** Starts native rotation from a {@code Control.Start} spec. */
         int startRotation(int handle, String spec);
-        /** Claims rotation request rows; ordinary live devices return empty, closed devices return null. */
+        /** Claims request and pass rows; ordinary live devices return empty, closed devices return null. */
         @Nullable String pollRotationRequests(int handle);
+        /**
+         * Reads status rows carrying the applied endpoint and candidate states; ordinary live devices
+         * return empty, closed devices return null.
+         */
+        @Nullable String rotationStatus(int handle);
         /** Answers one request token with a comma-separated endpoint list. */
         int submitResolution(int handle, String publicKeyHex, long token, String endpoints);
         /** Retires pending tokens and restarts probing of the applied endpoints, if rotation is live. */
@@ -106,7 +111,10 @@ final class GoBackendSession {
         List<Inet4Address> resolve(InetEndpoint endpoint, BooleanSupplier cancelled);
     }
 
-    /** Reports backend warnings with the original cause when there is one. */
+    /**
+     * Reports backend warnings that are not about one peer's re-resolution, with the original
+     * cause when there is one. Peer re-resolution lines go through {@link GoBackendLog.RotationLog}.
+     */
     interface Warning {
         /** Records a warning; {@code cause} is null when there is no exception. */
         void log(String message, @Nullable Throwable cause);
@@ -127,6 +135,7 @@ final class GoBackendSession {
         private final StatusCallback statusCallback;
         private final BiConsumer<Object, BooleanSupplier> serviceStopper;
         private final Warning warn;
+        private final GoBackendLog.RotationLog rotationLog;
         private final Map<Key, DnsJob<?>> dnsJobs = new HashMap<>();
         // Keep a published generation only while it is current or its DOWN is awaiting delivery.
         private final Map<Tunnel, GoBackendSession> latestPublished = new IdentityHashMap<>();
@@ -139,7 +148,7 @@ final class GoBackendSession {
         Owner(final Native nativeCalls, final Resolver resolver, final ScheduledExecutorService scheduler,
               final ExecutorService dnsExecutor, final Executor callbackExecutor,
               final StatusCallback statusCallback, final BiConsumer<Object, BooleanSupplier> serviceStopper,
-              final Warning warn) {
+              final Warning warn, final GoBackendLog.RotationLog rotationLog) {
             this.nativeCalls = nativeCalls;
             wire = new GoBackendWire(nativeCalls, warn);
             this.resolver = resolver;
@@ -149,6 +158,7 @@ final class GoBackendSession {
             this.statusCallback = statusCallback;
             this.serviceStopper = serviceStopper;
             this.warn = warn;
+            this.rotationLog = rotationLog;
         }
 
         /** Shares a capped, zero-queue pool between startup and re-resolution. */
@@ -370,13 +380,11 @@ final class GoBackendSession {
 
     private static final class RotatingPeer {
         private final InetEndpoint endpoint;
-        private List<String> candidates;
         private long latestToken;
         @Nullable private Resolution request;
 
         private RotatingPeer(final PeerPlan plan) {
             endpoint = plan.endpoint();
-            candidates = plan.endpoints();
         }
     }
 
@@ -396,18 +404,24 @@ final class GoBackendSession {
     private final Object serviceToken;
     private final Tunnel tunnel;
     private final Config config;
+    // Captured at start so rotation lines keep the name the session was started under.
+    private final String logTag;
     // Owner.lock protects all mutable session and peer state. A handle, once attached, is immutable.
     private int handle = -1;
     private boolean published;
     @Nullable private Future<?> statusPoll;
     @Nullable private Future<?> rotationPoll;
     private Map<Key, RotatingPeer> peers = Map.of();
+    @Nullable private GoBackendLastGood lastGood;
+    // Set by the thread that writes a failed pass: the store's writer, or a later startup.
+    private final AtomicBoolean lastGoodWarned = new AtomicBoolean();
 
     private GoBackendSession(final Owner owner, final Object serviceToken, final Tunnel tunnel, final Config config) {
         this.owner = owner;
         this.serviceToken = serviceToken;
         this.tunnel = tunnel;
         this.config = config;
+        logTag = GoBackendLog.tag(tunnel.getName());
     }
 
     /** Returns the tunnel captured at startup. */
@@ -431,17 +445,25 @@ final class GoBackendSession {
         }
     }
 
-    /** Returns an immutable snapshot of each rotating peer's latest acknowledged candidates. */
-    Map<Key, List<String>> candidates() {
-        final Map<Key, List<String>> snapshot = new HashMap<>();
+    /**
+     * Returns each rotating peer's applied endpoint and candidates with their states, read from
+     * native rotation, which alone owns the list. Empty, without a native call, when the session
+     * has no rotating peers, and empty when the handle is no longer live, such as during DOWN.
+     */
+    Map<Key, GoBackendWire.PeerStatus> rotationStatus() {
         synchronized (owner.lock) {
-            peers.forEach((key, peer) -> snapshot.put(key, peer.candidates));
+            if (peers.isEmpty())
+                return Map.of();
         }
-        return Collections.unmodifiableMap(snapshot);
+        final Map<Key, GoBackendWire.PeerStatus> status = owner.wire.status(handle);
+        return status == null ? Map.of() : status;
     }
 
-    /** Starts native rotation for this pending handle after protection and before publication. */
-    void enableRotation(final Inet4Address source, final Map<Key, PeerPlan> plans) {
+    /**
+     * Starts native rotation for this pending handle after protection and before publication.
+     * Probe passes of peers with a hostname endpoint are remembered in {@code lastGood}.
+     */
+    void enableRotation(final Inet4Address source, final Map<Key, PeerPlan> plans, final GoBackendLastGood lastGood) {
         final Map<Key, RotatingPeer> rotating = new HashMap<>();
         plans.forEach((key, plan) -> rotating.put(key, new RotatingPeer(plan)));
         synchronized (owner.lock) {
@@ -455,6 +477,7 @@ final class GoBackendSession {
             if (owner.active != this)
                 throw new IllegalStateException("VPN session stopped during rotation start");
             peers = rotating;
+            this.lastGood = lastGood;
         }
     }
 
@@ -484,8 +507,10 @@ final class GoBackendSession {
         cancel(rotationPoll, false);
         jobs.forEach(GoBackendSession::cancelResolution);
         try {
-            if (handle >= 0)
+            if (handle >= 0) {
+                reportFailures("Final native pass drain failed", this::drainPasses);
                 owner.nativeCalls.turnOff(handle);
+            }
         } finally {
             if (published)
                 owner.deliverDown(this);
@@ -509,12 +534,52 @@ final class GoBackendSession {
     private void pollRotation() {
         if (!owner.isCurrent(this))
             return;
-        final List<Request> requests = owner.wire.pollRequests(handle);
-        if (requests == null) {
+        final GoBackendWire.Poll poll = owner.wire.poll(handle);
+        if (poll == null) {
             owner.closeAndRequestServiceStop(this);
             return;
         }
-        requests.forEach(this::requestResolution);
+        poll.requests().forEach(this::requestResolution);
+        poll.passes().forEach(this::rememberPass);
+    }
+
+    /**
+     * Claims the passes Go observed since the last poll, once, while closing and before the handle
+     * is retired, so a pass seen just before DOWN is not lost. Claimed requests are dropped: the
+     * session no longer answers them.
+     */
+    private void drainPasses() {
+        synchronized (owner.lock) {
+            if (peers.isEmpty())
+                return;
+        }
+        final GoBackendWire.Poll poll = owner.wire.poll(handle);
+        if (poll != null)
+            poll.passes().forEach(this::rememberPass);
+    }
+
+    /**
+     * Queues a pass of a hostname peer as its last-good address. Every pass claimed from this
+     * session's live handle counts, including those claimed while it closes; after the handle is
+     * retired native reports none. It never waits on file I/O, which runs on the store's writer,
+     * and a failed write never touches the tunnel: it is warned once per session under this
+     * session's tag.
+     */
+    private void rememberPass(final GoBackendWire.ProbePass pass) {
+        final InetEndpoint endpoint;
+        final GoBackendLastGood store;
+        synchronized (owner.lock) {
+            final RotatingPeer peer = peers.get(pass.key());
+            if (peer == null || peer.endpoint.isResolved() || lastGood == null)
+                return;
+            endpoint = peer.endpoint;
+            store = lastGood;
+        }
+        store.save(pass.key(), endpoint, pass.address(), failure -> {
+            if (lastGoodWarned.compareAndSet(false, true))
+                owner.rotationLog.warn(logTag, GoBackendLog.peer(pass.key())
+                        + " - Rotation: could not save the last good endpoint", failure);
+        });
     }
 
     private void requestResolution(final Request request) {
@@ -563,34 +628,36 @@ final class GoBackendSession {
         }
     }
 
+    /**
+     * Completes a request once: the job that still owns it decides, before any outcome line, so a
+     * retired job (deadline lost, superseded or session retired) logs and submits nothing.
+     */
     private void finishResolution(final Resolution job, final List<String> endpoints, final boolean timedOut,
                                   @Nullable final Throwable failure) {
-        if (failure != null)
-            owner.warn.log("Rotation DNS failed for peer " + job.request.key().toHex(), failure);
         synchronized (owner.lock) {
             if (owner.active != this || job.peer.request != job)
                 return;
             job.peer.request = null;
         }
+        final String tag = logTag;
+        final String line = GoBackendLog.peer(job.request.key()) + " - Rotation DNS: ";
+        if (failure != null)
+            owner.rotationLog.warn(tag, line + "kept previous list: failed", failure);
         if (timedOut)
             cancel(job.task, true);
         else
             cancel(job.deadline, false);
-        if (endpoints.isEmpty() && failure == null) {
-            final String message = "Rotation DNS for peer " + job.request.key().toHex();
-            if (job.task == null)
-                owner.warn.log(message + ": lookup skipped: slot busy or pool saturated", null);
-            else
-                owner.warn.log(message + (timedOut ? " timed out" : " yielded no usable IPv4 addresses"), null);
-        }
         final GoBackendWire.Result result = owner.wire.submit(handle, job.request, endpoints);
-        if (result == GoBackendWire.Result.REJECTED)
-            owner.warn.log("Native rotation rejected a malformed resolution for peer " + job.request.key().toHex(), null);
-        if (result == GoBackendWire.Result.ACCEPTED && !endpoints.isEmpty()) {
-            synchronized (owner.lock) {
-                if (owner.active == this && job.peer.latestToken == job.request.token())
-                    job.peer.candidates = endpoints;
-            }
+        if (failure == null) {
+            if (result == GoBackendWire.Result.REJECTED)
+                owner.rotationLog.warn(tag, line + "native rotation rejected the list as malformed", null);
+            else if (!endpoints.isEmpty())
+                owner.rotationLog.info(tag, line + (result == GoBackendWire.Result.ACCEPTED
+                        ? "delivered " + String.join(", ", endpoints)
+                        : "answer discarded, request no longer live"));
+            else
+                owner.rotationLog.warn(tag, line + "kept previous list: " + (job.task == null
+                        ? "skipped (slot busy or pool saturated)" : timedOut ? "timeout" : "empty"), null);
         }
     }
 

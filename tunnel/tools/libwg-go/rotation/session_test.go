@@ -8,8 +8,10 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -70,6 +72,11 @@ func (tm *engineTimer) Stop() {
 }
 
 var engineEpoch = time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
+
+// unusedProbe is a ProbeFunc for tests that never reach a probe.
+var unusedProbe = func(netip.Addr, netip.Addr) (<-chan ProbeReply, func(), error) {
+	return nil, nil, nil
+}
 
 var (
 	engineSource = netip.MustParseAddr("198.51.100.1")
@@ -211,6 +218,9 @@ func (h *engineHarness) expectLog(level string, ch <-chan string, parts ...strin
 	h.t.Helper()
 	select {
 	case line := <-ch:
+		if len(parts) > 1 && parts[1] == " - Rotation: " && !strings.HasPrefix(line, parts[0]+parts[1]) {
+			h.t.Fatalf("%s log %q does not start with %q", level, line, parts[0]+parts[1])
+		}
 		for _, part := range parts {
 			if !strings.Contains(line, part) {
 				h.t.Fatalf("%s log %q missing %q", level, line, part)
@@ -290,7 +300,7 @@ func TestThreeMissesStartTrialAndRejectRetiredReply(t *testing.T) {
 		h.noProbeOrUpdate()
 		h.at(45 * time.Second)
 		h.update(p, engineB)
-		h.expectLog("INFO", h.infos, p.PublicKeyHex, engineA.String(), engineB.String(), "probe failure")
+		h.expectLog("INFO", h.infos, peerName(p.PublicKeyHex), " - Rotation: ", engineA.String(), engineB.String(), "probes missed")
 		first := h.takeProbe(p, engineB, 45*time.Second)
 		checkRetired(t, stale)
 		// Even the permissive fake cannot deliver this message to the new trial.
@@ -417,7 +427,7 @@ func TestProbeStartErrorWarnsOncePerAddress(t *testing.T) {
 		for _, endpoint := range []netip.AddrPort{engineA, engineB} {
 			start := h.clock.Now().Sub(engineEpoch)
 			h.takeProbe(p, endpoint, start)
-			h.expectLog("WARN", h.warns, p.PublicKeyHex, endpoint.String(), probeErr.Error())
+			h.expectLog("WARN", h.warns, peerName(p.PublicKeyHex), " - Rotation: ", endpoint.String(), probeErr.Error())
 			for _, offset := range []time.Duration{10 * time.Second, 15 * time.Second} {
 				h.at(start + offset - time.Nanosecond)
 				h.noProbeOrUpdate()
@@ -431,14 +441,16 @@ func TestProbeStartErrorWarnsOncePerAddress(t *testing.T) {
 			if endpoint == engineA {
 				h.at(start + 20*time.Second)
 				h.update(p, engineB)
-				h.expectLog("INFO", h.infos, p.PublicKeyHex, engineA.String(), engineB.String(), "probe failure")
+				h.expectLog("INFO", h.infos, peerName(p.PublicKeyHex), " - Rotation: ", engineA.String(), engineB.String(), "probes missed")
 			}
 		}
 	})
 }
 
 // TestApplyFailureDoesNotProbeFailedCandidate requires the next successful
-// switch to use the last applied endpoint and distinguish update failure.
+// switch to use the last applied endpoint and distinguish update failure. The
+// failed address must read as failed, not untried, or the details screen
+// suggests the engine never got to it.
 func TestApplyFailureDoesNotProbeFailedCandidate(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		p := enginePeer(1, engineA, engineB, engineC)
@@ -455,10 +467,15 @@ func TestApplyFailureDoesNotProbeFailedCandidate(t *testing.T) {
 		h.at(20 * time.Second)
 		h.update(p, engineB)
 		h.update(p, engineC)
+		expectStatus(h, p,
+			CandidateStatus{engineA, Dead},
+			CandidateStatus{engineB, Dead},
+			CandidateStatus{engineC, Trying},
+		)
 		h.takeProbe(p, engineC, 20*time.Second)
 		h.noProbeOrUpdate()
-		h.expectLog("INFO", h.infos, p.PublicKeyHex, engineA.String(), engineC.String(), "update failure")
-		h.expectLog("WARN", h.warns, p.PublicKeyHex, engineB.String(), "endpoint rejected")
+		h.expectLog("INFO", h.infos, peerName(p.PublicKeyHex), " - Rotation: ", engineA.String(), engineC.String(), "endpoint update failed")
+		h.expectLog("WARN", h.warns, peerName(p.PublicKeyHex), " - Rotation: ", engineB.String(), "endpoint rejected")
 		h.noLogs()
 	})
 }
@@ -713,7 +730,8 @@ func TestResolutionBackoffAndCap(t *testing.T) {
 }
 
 // TestResolutionWithNoFreshCandidatesRestartsAtFirstAddress ensures an empty
-// or expired resolution warns and restarts the saved scan at A, not at B.
+// or expired resolution restarts the saved scan at A, not at B, and that only
+// the expired case is reported here: Java already logs an empty answer.
 func TestResolutionWithNoFreshCandidatesRestartsAtFirstAddress(t *testing.T) {
 	for _, result := range []string{"empty", "expired"} {
 		t.Run(result, func(t *testing.T) {
@@ -723,12 +741,12 @@ func TestResolutionWithNoFreshCandidatesRestartsAtFirstAddress(t *testing.T) {
 				h.missThree(p, engineA, 0)
 				h.at(20 * time.Second)
 				h.update(p, engineB)
-				h.expectLog("INFO", h.infos, p.PublicKeyHex, engineA.String(), engineB.String(), "probe failure")
+				h.expectLog("INFO", h.infos, peerName(p.PublicKeyHex), " - Rotation: ", engineA.String(), engineB.String(), "probes missed")
 				h.missThree(p, engineB, 20*time.Second)
 				h.noLogs()
 				at := 40 * time.Second
 				h.at(at)
-				h.expectLog("WARN", h.warns, p.PublicKeyHex, "failed a full candidate round")
+				h.expectLog("WARN", h.warns, peerName(p.PublicKeyHex), " - Rotation: ", "candidate round 1 failed", "backoff 5s before the next round")
 				req := h.request(p)
 				h.noLogs()
 				if result == "empty" {
@@ -736,23 +754,302 @@ func TestResolutionWithNoFreshCandidatesRestartsAtFirstAddress(t *testing.T) {
 						t.Fatal("live request rejected")
 					}
 					synctest.Wait()
+					// Java reports an empty answer; Go must not say it twice.
+					h.noLogs()
 				} else {
 					at += 8 * time.Second
 					h.at(at)
+					h.expectLog("WARN", h.warns, peerName(p.PublicKeyHex), " - Rotation: ", "resolution request got no answer; kept previous list")
 				}
-				h.expectLog("WARN", h.warns, p.PublicKeyHex, "no fresh IPv4 candidates")
 				h.noLogs()
 				h.at(at + 5*time.Second - time.Nanosecond)
 				h.noProbeOrUpdate()
 				h.at(at + 5*time.Second)
 				h.update(p, engineA)
-				h.expectLog("INFO", h.infos, p.PublicKeyHex, engineB.String(), engineA.String(), "probe failure")
+				h.expectLog("INFO", h.infos, peerName(p.PublicKeyHex), " - Rotation: ", engineB.String(), engineA.String(), "probes missed")
 				h.takeProbe(p, engineA, at+5*time.Second)
 				h.noProbeOrUpdate()
 				h.noLogs()
 			})
 		})
 	}
+}
+
+func statusOf(h *engineHarness, p PeerConfig) []CandidateStatus {
+	h.t.Helper()
+	return h.session.Status()[p.PublicKeyHex].Candidates
+}
+
+// expectApplied fails unless the status snapshot names want as the applied
+// endpoint, the address its TRYING or ACTIVE mark belongs to.
+func expectApplied(h *engineHarness, p PeerConfig, want netip.AddrPort) {
+	h.t.Helper()
+	if got := h.session.Status()[p.PublicKeyHex].Applied; got != want {
+		h.t.Fatalf("applied endpoint = %v, want %v", got, want)
+	}
+}
+
+// expectStatus fails unless the peer's candidates currently read as want.
+func expectStatus(h *engineHarness, p PeerConfig, want ...CandidateStatus) {
+	h.t.Helper()
+	got := statusOf(h, p)
+	if !slices.Equal(got, want) {
+		h.t.Fatalf("candidate status = %+v, want %+v", got, want)
+	}
+}
+
+// TestNewSessionMarksOnlyTheAppliedCandidate: a new session has one address
+// on trial, the applied one, and has established nothing about the rest.
+func TestNewSessionMarksOnlyTheAppliedCandidate(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := enginePeer(1, engineA, engineB, engineC)
+		h := startEngine(t, nil, p)
+		expectStatus(h, p,
+			CandidateStatus{engineA, Trying},
+			CandidateStatus{engineB, Untried},
+			CandidateStatus{engineC, Untried},
+		)
+		// A is Trying because its first trial probe is already in flight.
+		h.takeProbe(p, engineA, 0)
+		h.noProbeOrUpdate()
+	})
+}
+
+// TestCandidateMarksFollowTrialVerdictAndNextRound pins the marker a user
+// reads for each address as a trial proceeds: TRYING -> ACTIVE on the first
+// reply, ACTIVE -> TRYING on a miss, TRYING -> DEAD at the verdict, all DEAD
+// through the backoff, and a clean list at the next round. The scenarios are
+// subtests so a failure in one still lets the others run.
+func TestCandidateMarksFollowTrialVerdictAndNextRound(t *testing.T) {
+	t.Run("verdict and next round", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			p := enginePeer(1, engineA, engineB)
+			p.Resolve = false
+			h := startEngine(t, nil, p)
+			h.reply(h.takeProbe(p, engineA, 0))
+			expectStatus(h, p, CandidateStatus{engineA, Active}, CandidateStatus{engineB, Untried})
+
+			// A miss is judged at the probe's deadline: the probe sent at 30 s
+			// is missed at 35 s, which is when the address drops back to Trying.
+			h.at(30 * time.Second)
+			h.takeProbe(p, engineA, 30*time.Second)
+			h.at(35 * time.Second)
+			h.takeProbe(p, engineA, 35*time.Second)
+			expectStatus(h, p, CandidateStatus{engineA, Trying}, CandidateStatus{engineB, Untried})
+			h.at(40 * time.Second)
+			h.takeProbe(p, engineA, 40*time.Second)
+
+			h.at(45 * time.Second)
+			h.update(p, engineB)
+			expectStatus(h, p, CandidateStatus{engineA, Dead}, CandidateStatus{engineB, Trying})
+			h.expectLog("INFO", h.infos, peerName(p.PublicKeyHex), " - Rotation: ")
+			h.missThree(p, engineB, 45*time.Second)
+			h.at(65 * time.Second)
+			expectStatus(h, p, CandidateStatus{engineA, Dead}, CandidateStatus{engineB, Dead})
+			h.expectLog("WARN", h.warns, peerName(p.PublicKeyHex), " - Rotation: ", "backoff 5s before the next round")
+
+			h.at(70 * time.Second)
+			h.update(p, engineA)
+			expectStatus(h, p, CandidateStatus{engineA, Trying}, CandidateStatus{engineB, Untried})
+			h.takeProbe(p, engineA, 70*time.Second)
+			h.expectLog("INFO", h.infos, peerName(p.PublicKeyHex), " - Rotation: ")
+			h.noProbeOrUpdate()
+			h.noLogs()
+		})
+	})
+
+	// The ruling for DEAD during backoff is per address: an address that a
+	// fresh resolution list added was never tried in the failed round, so it
+	// has no mark and must not inherit the round's DEAD.
+	t.Run("fresh address is untried during backoff", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			p := enginePeer(1, engineA, engineB)
+			h := startEngine(t, nil, p)
+			h.missThree(p, engineA, 0)
+			h.at(20 * time.Second)
+			h.update(p, engineB)
+			h.missThree(p, engineB, 20*time.Second)
+			h.at(40 * time.Second)
+			if !h.session.SubmitResolution(h.request(p), []netip.AddrPort{engineA, engineB, engineC}) {
+				t.Fatal("live request rejected")
+			}
+			synctest.Wait()
+			h.at(42 * time.Second)
+			expectStatus(h, p,
+				CandidateStatus{engineA, Dead},
+				CandidateStatus{engineB, Dead},
+				CandidateStatus{engineC, Untried},
+			)
+			h.noProbeOrUpdate()
+		})
+	})
+}
+
+// TestDeadMarksSurviveABlockedFirstUpdateOfTheNextRound: the next round's
+// first endpoint update can wait on the device lock. Until that round marks its
+// first candidate, the screen must keep showing the failed round's verdicts,
+// not a list that reads as never tried.
+func TestDeadMarksSurviveABlockedFirstUpdateOfTheNextRound(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := enginePeer(1, engineA, engineB)
+		p.Resolve = false
+		release := make(chan struct{})
+		var block atomic.Bool
+		h := startEngine(t, func(string, netip.AddrPort) error {
+			if block.Load() {
+				<-release
+			}
+			return nil
+		}, p)
+		unblock := sync.OnceFunc(func() { close(release) })
+		t.Cleanup(unblock) // Runs before the engine's Stop, so a failed check cannot deadlock it.
+		h.missThree(p, engineA, 0)
+		h.at(20 * time.Second)
+		h.update(p, engineB)
+		h.missThree(p, engineB, 20*time.Second)
+		h.at(40 * time.Second)
+
+		block.Store(true)
+		h.at(45 * time.Second)
+		h.update(p, engineA)
+		expectStatus(h, p, CandidateStatus{engineA, Dead}, CandidateStatus{engineB, Dead})
+		expectApplied(h, p, engineB)
+
+		unblock()
+		synctest.Wait()
+		expectStatus(h, p, CandidateStatus{engineA, Trying}, CandidateStatus{engineB, Untried})
+		expectApplied(h, p, engineA)
+		h.takeProbe(p, engineA, 45*time.Second)
+	})
+}
+
+// TestProbePassIsEmittedOncePerAddressPass pins that the last-good record is
+// offered when an address first passes, not on every healthy probe: Java
+// writes a file per event, and only a change of address is worth a write.
+func TestProbePassIsEmittedOncePerAddressPass(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := enginePeer(1, engineA, engineB)
+		h := startEngine(t, nil, p)
+		h.reply(h.takeProbe(p, engineA, 0))
+		pass := ProbePass{p.PublicKeyHex, engineA}
+		if got := h.session.PollProbePasses(); !slices.Equal(got, []ProbePass{pass}) {
+			t.Fatalf("first pass = %+v, want %+v", got, pass)
+		}
+		if got := h.session.PollProbePasses(); len(got) != 0 {
+			t.Fatalf("claimed pass offered again: %+v", got)
+		}
+
+		h.at(30 * time.Second)
+		h.reply(h.takeProbe(p, engineA, 30*time.Second))
+		if got := h.session.PollProbePasses(); len(got) != 0 {
+			t.Fatalf("healthy probe on the same address emitted %+v", got)
+		}
+
+		// A miss and a recovery on the same address is still the same pass.
+		h.at(60 * time.Second)
+		h.takeProbe(p, engineA, 60*time.Second)
+		h.at(65 * time.Second)
+		h.reply(h.takeProbe(p, engineA, 65*time.Second))
+		if got := h.session.PollProbePasses(); len(got) != 0 {
+			t.Fatalf("recovered probe on the same address emitted %+v", got)
+		}
+
+		// Three misses: the 95 s probe times out at 100, then confirmations
+		// at 100 and 105; the third deadline, 110 s, is the switch to B.
+		for _, at := range []time.Duration{95 * time.Second, 100 * time.Second, 105 * time.Second} {
+			h.at(at)
+			h.takeProbe(p, engineA, at)
+			h.noProbeOrUpdate()
+		}
+		h.at(110 * time.Second)
+		h.update(p, engineB)
+		h.reply(h.takeProbe(p, engineB, 110*time.Second))
+		if got := h.session.PollProbePasses(); !slices.Equal(got, []ProbePass{{p.PublicKeyHex, engineB}}) {
+			t.Fatalf("pass after switch = %+v, want one pass for %v", got, engineB)
+		}
+	})
+}
+
+// TestProbePassesCoalesceToTheLatestAddress: passes are polled on a 1 s timer,
+// so two different addresses can pass between polls. The details screen must
+// learn the current one, and only it: one poll, one row, the latest address.
+func TestProbePassesCoalesceToTheLatestAddress(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := enginePeer(1, engineA, engineB)
+		h := startEngine(t, nil, p)
+		h.reply(h.takeProbe(p, engineA, 0))
+		for _, at := range []time.Duration{30 * time.Second, 35 * time.Second, 40 * time.Second} {
+			h.at(at)
+			h.takeProbe(p, engineA, at)
+		}
+		h.at(45 * time.Second)
+		h.update(p, engineB)
+		h.reply(h.takeProbe(p, engineB, 45*time.Second))
+		// No poll in between: one pass for A and one for B are both unclaimed.
+		want := []ProbePass{{p.PublicKeyHex, engineB}}
+		if got := h.session.PollProbePasses(); !slices.Equal(got, want) {
+			t.Fatalf("coalesced pass = %+v, want only %+v", got, want)
+		}
+		if got := h.session.PollProbePasses(); len(got) != 0 {
+			t.Fatalf("claimed pass offered again: %+v", got)
+		}
+	})
+}
+
+// TestNoProbePassAfterStop: a pass that was earned but never polled must not
+// be offered once the session has stopped, or a retired tunnel session could
+// still hand Java an address to write into the last-good store.
+func TestNoProbePassAfterStop(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := enginePeer(1, engineA)
+		h := startEngine(t, nil, p)
+		h.reply(h.takeProbe(p, engineA, 0))
+		h.session.Stop()
+		if got := h.session.PollProbePasses(); got != nil {
+			t.Fatalf("PollProbePasses returned an unpolled pass after Stop: %+v", got)
+		}
+	})
+}
+
+// TestFailedRoundLogsStreakNumberAndBackoff: the log must show how long the
+// client has been failing and when it will try again. The streak is counted
+// per consecutive failure: a probe reply ends it, so an operator can tell one
+// long outage from several short ones.
+func TestFailedRoundLogsStreakNumberAndBackoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := enginePeer(1, engineA)
+		h := startEngine(t, nil, p)
+		for i, round := range []struct {
+			start   time.Duration
+			streak  int
+			backoff time.Duration
+		}{{0, 1, 5 * time.Second}, {25 * time.Second, 2, 10 * time.Second}} {
+			if i > 0 {
+				// The previous round's backoff runs to the instant this round starts.
+				h.at(round.start - time.Nanosecond)
+				h.noProbeOrUpdate()
+			}
+			// missThree also takes the probe that opens this round at start.
+			h.missThree(p, engineA, round.start)
+			h.at(round.start + 20*time.Second)
+			h.expectLog("WARN", h.warns, peerName(p.PublicKeyHex), " - Rotation: ",
+				fmt.Sprintf("candidate round %d failed", round.streak), fmt.Sprintf("backoff %v before the next round", round.backoff))
+			h.noLogs()
+			h.noRequests()
+		}
+		// Round 2 ended at 45 s and backed off 10 s: its successor probes at 55 s.
+		h.at(55*time.Second - time.Nanosecond)
+		h.noProbeOrUpdate()
+		h.at(55 * time.Second)
+		// A reply ends the streak: the next failed round is streak 1 at 5 s again.
+		h.reply(h.takeProbe(p, engineA, 55*time.Second))
+		h.at(85*time.Second - time.Nanosecond)
+		h.noProbeOrUpdate()
+		h.missThree(p, engineA, 85*time.Second)
+		h.at(105 * time.Second)
+		h.expectLog("WARN", h.warns, peerName(p.PublicKeyHex), " - Rotation: ", "candidate round 1 failed", "backoff 5s before the next round")
+		h.noLogs()
+	})
 }
 
 // TestNetworkResetRetiresPendingWork requires a new trial on the live endpoint
@@ -888,6 +1185,7 @@ func TestResetDuringRetryKeepsAppliedEndpoint(t *testing.T) {
 
 // A reset while a failed round waits for resolution or backoff gives no verdict
 // on the applied endpoint, so the next round probes it again before the others.
+// Its marker must say so: the retried address is on trial, the others not yet.
 func TestResetAfterFailedRoundRetriesAppliedEndpoint(t *testing.T) {
 	for _, resolve := range []bool{true, false} {
 		t.Run(map[bool]string{true: "awaiting resolution", false: "backing off"}[resolve], func(t *testing.T) {
@@ -907,8 +1205,27 @@ func TestResetAfterFailedRoundRetriesAppliedEndpoint(t *testing.T) {
 				h.session.Reset()
 				synctest.Wait()
 				h.takeProbe(p, engineB, 42*time.Second)
+				expectStatus(h, p, CandidateStatus{engineA, Untried}, CandidateStatus{engineB, Trying})
 				h.noProbeOrUpdate()
 			})
 		})
 	}
+}
+
+// TestRetriedAppliedAddressSwitchSaysProbesMissed: a reset retries the applied
+// address on a fresh trial; when that trial fails, the switch line must still
+// name the reason, not log an empty one.
+func TestRetriedAppliedAddressSwitchSaysProbesMissed(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := enginePeer(1, engineA, engineB)
+		h := startEngine(t, nil, p)
+		h.takeProbe(p, engineA, 0)
+		h.at(4 * time.Second)
+		h.session.Reset()
+		synctest.Wait()
+		h.missThree(p, engineA, 4*time.Second)
+		h.at(24 * time.Second)
+		h.update(p, engineB)
+		h.expectLog("INFO", h.infos, peerName(p.PublicKeyHex), " - Rotation: ", engineA.String(), engineB.String(), "probes missed")
+	})
 }

@@ -67,6 +67,11 @@ JNIEXPORT jstring JNICALL Java_org_amnezia_awg_GoBackend_awgPollRotationRequests
 	return take_string(env, awgPollRotationRequests(handle));
 }
 
+JNIEXPORT jstring JNICALL Java_org_amnezia_awg_GoBackend_awgGetRotationStatus(JNIEnv *env, jclass c, jint handle)
+{
+	return take_string(env, awgGetRotationStatus(handle));
+}
+
 JNIEXPORT jint JNICALL Java_org_amnezia_awg_GoBackend_awgSubmitRotationResolution(JNIEnv *env, jclass c, jint handle, jstring public_key_hex, jlong id, jstring endpoints)
 {
 	if (!public_key_hex || !endpoints)

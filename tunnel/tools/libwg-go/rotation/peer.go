@@ -3,6 +3,8 @@
 package rotation
 
 import (
+	"encoding/base64"
+	"encoding/hex"
 	"net/netip"
 	"slices"
 	"sync"
@@ -18,22 +20,52 @@ const (
 	maxBackoff      = 60 * time.Second
 )
 
+// logPrefix opens every rotation line, in the device's own "peer(…) - …" style,
+// so a peer's rotation and device lines sort together under one log tag.
+const logPrefix = "%s - Rotation: "
+
+// peerName returns the identity the device prints for a public key:
+// peer(XXXX…YYYY), base64 characters 0:4 and 39:43 of the 32 key bytes.
+// Anything but 32 bytes of hex is returned unchanged, since the device
+// has no peer to name for it.
+func peerName(publicKeyHex string) string {
+	key, err := hex.DecodeString(publicKeyHex)
+	if err != nil || len(key) != 32 {
+		return publicKeyHex
+	}
+	b64 := base64.StdEncoding.EncodeToString(key)
+	return "peer(" + b64[0:4] + "…" + b64[39:43] + ")"
+}
+
 type rotationPeer struct {
 	session *Session
 	key     string
+	// name is the log identity of key, as the device prints it.
+	name    string
 	target  netip.Addr
 	resolve bool
 	reset   chan struct{}
 
-	// The worker owns its scan and applied endpoint. Candidate lists shared
-	// with request methods are immutable once committed under requestMu.
-	applied          netip.AddrPort
+	// The worker owns its scan and candidate list: a list is immutable once
+	// committed, so the worker reads it without a lock.
 	backoff          time.Duration
+	failedRounds     int
 	failureReason    string
 	warnedProbeStart bool
-	requestMu        sync.Mutex
-	candidates       []netip.AddrPort
-	pending          *peerResolution
+	// clearPending makes the round's first mark forget the previous round's.
+	clearPending bool
+	// requestMu guards the fields below, the per-peer state shared with the
+	// request methods PollResolutionRequests, SubmitResolution, Reset,
+	// Status and PollProbePasses. None of them waits on peer I/O, so the lock
+	// is held only to copy or write these fields, never across apply or a
+	// probe. Only the worker writes applied, so it reads applied without it.
+	requestMu   sync.Mutex
+	applied     netip.AddrPort
+	candidates  []netip.AddrPort
+	pending     *peerResolution
+	marks       map[netip.AddrPort]CandidateState
+	lastPassed  netip.AddrPort
+	passPending bool
 }
 
 // roundStart says which endpoint a candidate round probes first.
@@ -59,7 +91,6 @@ const (
 
 func (p *rotationPeer) run() {
 	start := startAtFirst
-	p.failureReason = "probe failure"
 	for !p.session.stopped() {
 		candidates, next := p.nextScan(start)
 		start = p.round(candidates, next)
@@ -84,12 +115,12 @@ func (p *rotationPeer) nextScan(start roundStart) ([]netip.AddrPort, roundStart)
 // backoff starts the next one at the first candidate.
 func (p *rotationPeer) round(candidates []netip.AddrPort, start roundStart) roundStart {
 	s := p.session
+	p.clearPending = true
 	first, count := 0, len(candidates)
 	if start == retryApplied {
 		if p.probeAddress() == scanInterrupted {
 			return retryApplied
 		}
-		p.failureReason = "probe failure"
 		if i := slices.Index(candidates, p.applied); i >= 0 {
 			first, count = i+1, count-1
 		}
@@ -97,13 +128,15 @@ func (p *rotationPeer) round(candidates []netip.AddrPort, start roundStart) roun
 	if p.scan(candidates, first, count) == scanInterrupted || !p.ready() {
 		return retryApplied
 	}
+	p.failedRounds++
+	next := min(maxBackoff, max(initialBackoff, 2*p.backoff))
 	if s.log.Warnf != nil {
-		s.log.Warnf("rotation peer %s failed a full candidate round", p.key)
+		s.log.Warnf(logPrefix+"candidate round %d failed; backoff %v before the next round", p.name, p.failedRounds, next)
 	}
 	if p.resolve && !p.awaitResolution() {
 		return retryApplied
 	}
-	p.backoff = min(maxBackoff, max(initialBackoff, 2*p.backoff))
+	p.backoff = next
 	if !p.waitUntil(s.clock.Now().Add(p.backoff)) {
 		return retryApplied
 	}
@@ -112,6 +145,49 @@ func (p *rotationPeer) round(candidates []netip.AddrPort, start roundStart) roun
 
 func (p *rotationPeer) ready() bool {
 	return !p.session.stopped() && len(p.reset) == 0
+}
+
+// mark records a verdict-bearing state for address: Trying, Active or Dead.
+// None is ever written back to Untried.
+func (p *rotationPeer) mark(address netip.AddrPort, state CandidateState) {
+	p.requestMu.Lock()
+	p.markLocked(address, state)
+	p.requestMu.Unlock()
+}
+
+// switchTo publishes candidate as the applied endpoint, on trial, in the same
+// requestMu section as its Trying mark, so a status read never pairs an
+// applied endpoint with another address's trial.
+func (p *rotationPeer) switchTo(candidate netip.AddrPort) {
+	p.requestMu.Lock()
+	p.applied = candidate
+	p.markLocked(candidate, Trying)
+	p.requestMu.Unlock()
+}
+
+// markLocked forgets the previous round's marks if this is the round's first
+// mark, then writes this one; a reader sees both at once. The old marks stay
+// visible while the round's first update is blocked, and list arrival never
+// clears them, so a resolution during backoff leaves the failed round's
+// verdicts visible. Start allocates the map, so it is never nil here.
+func (p *rotationPeer) markLocked(address netip.AddrPort, state CandidateState) {
+	if p.clearPending {
+		clear(p.marks)
+		p.clearPending = false
+	}
+	p.marks[address] = state
+}
+
+// recordPass notes a replied probe on address and raises the pass flag when
+// the address changed since the peer's last pass, so an unclaimed pass on the
+// same address stays one event however many healthy probes follow it.
+func (p *rotationPeer) recordPass(address netip.AddrPort) {
+	p.requestMu.Lock()
+	if address != p.lastPassed {
+		p.lastPassed = address
+		p.passPending = true
+	}
+	p.requestMu.Unlock()
 }
 
 func (p *rotationPeer) scan(candidates []netip.AddrPort, start, count int) scanEnd {
@@ -124,30 +200,34 @@ func (p *rotationPeer) scan(candidates []netip.AddrPort, start, count int) scanE
 		if candidate != p.applied {
 			if err := s.apply(p.key, candidate); err != nil {
 				if s.log.Warnf != nil {
-					s.log.Warnf("rotation peer %s update to %v failed: %v", p.key, candidate, err)
+					s.log.Warnf(logPrefix+"update to %v failed: %v", p.name, candidate, err)
 				}
-				p.failureReason = "update failure"
+				p.failureReason = "endpoint update failed"
+				p.mark(candidate, Dead)
 				continue
 			}
 			if s.log.Infof != nil {
-				s.log.Infof("rotation peer %s switched from %v to %v: %s", p.key, p.applied, candidate, p.failureReason)
+				s.log.Infof(logPrefix+"switched from %v to %v: %s", p.name, p.applied, candidate, p.failureReason)
 			}
-			p.applied = candidate
+			p.switchTo(candidate)
 			p.warnedProbeStart = false
 		}
 		if p.probeAddress() == scanInterrupted {
 			return scanInterrupted
 		}
-		p.failureReason = "probe failure"
 	}
 	return scanFailed
 }
 
 // The first trial probe has a 10s deadline followed by 5s confirmations.
-// A success returns to the healthy schedule; a miss starts confirmation without an idle gap.
-// It returns scanFailed after three consecutive misses.
+// A success returns to the healthy schedule; a miss starts confirmation
+// without an idle gap. It returns scanFailed after three consecutive misses,
+// recorded as failureReason "probes missed". The address is Trying for the
+// trial, Active on a reply, Trying again on a miss, and Dead at the verdict.
 func (p *rotationPeer) probeAddress() scanEnd {
 	s := p.session
+	applied := p.applied
+	p.mark(applied, Trying)
 	timeout := trialTimeout
 	for misses := 0; misses < maxMisses; {
 		if !p.ready() {
@@ -161,14 +241,20 @@ func (p *rotationPeer) probeAddress() scanEnd {
 		timeout = probeTimeout
 		if outcome == probeMissed {
 			misses++
+			p.mark(applied, Trying)
 			continue
 		}
 		misses = 0
 		p.backoff = 0
+		p.failedRounds = 0
+		p.mark(applied, Active)
+		p.recordPass(applied)
 		if !p.waitUntil(sent.Add(healthyInterval)) {
 			return scanInterrupted
 		}
 	}
+	p.mark(applied, Dead)
+	p.failureReason = "probes missed"
 	return scanFailed
 }
 
@@ -201,7 +287,7 @@ func (p *rotationPeer) probeOnce(deadline time.Time) probeOutcome {
 		// Keep the normal miss deadline for a local start error, but warn
 		// only once while this endpoint stays applied.
 		if !p.warnedProbeStart && s.log.Warnf != nil {
-			s.log.Warnf("rotation peer %s could not start probe via %v: %v", p.key, p.applied, err)
+			s.log.Warnf(logPrefix+"could not start probe via %v: %v", p.name, p.applied, err)
 			p.warnedProbeStart = true
 		}
 		replies = nil

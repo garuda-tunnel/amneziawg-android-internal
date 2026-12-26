@@ -5,7 +5,7 @@
 
 // Host integration tests for in-place ICMP rotation. The real devices exchange
 // authenticated traffic over channel binds; neither JNI nor real UDP/NAT is used.
-// Run: go test -race ./rotation -run 'TestRotation|TestSetEndpoint'
+// Run: go test -race ./rotation -run 'TestRotation|TestSetEndpoint|TestPeerName'
 package rotation
 
 import (
@@ -423,6 +423,28 @@ func (p *testPair) peer(t *testing.T) *device.Peer {
 		t.Fatal("client lost its configured peer")
 	}
 	return peer
+}
+
+// TestPeerNameMatchesDevicePeerString pins the log identity to the one the
+// device itself prints, so rotation and device lines of a peer correlate.
+func TestPeerNameMatchesDevicePeerString(t *testing.T) {
+	p := genTestPair(t)
+	if got, want := peerName(p.responder.key), p.peer(t).String(); got != want {
+		t.Fatalf("peerName = %q, device prints %q", got, want)
+	}
+	if got := peerName("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"); got != "peer(AAEC…dHh8)" {
+		t.Fatalf("vector: %q", got)
+	}
+	if got := peerName("not-a-key"); got != "not-a-key" {
+		t.Fatalf("invalid key became %q", got)
+	}
+	// A short key is valid hex, so only the length check stands between it
+	// and a panic on the device's fixed base64 positions.
+	for _, short := range []string{"", "00", "000102030405060708090a0b0c0d0e0f"} {
+		if got := peerName(short); got != short {
+			t.Fatalf("short key %q became %q", short, got)
+		}
+	}
 }
 
 // TestRotationProbeTraversesPeerAndHealthyIdleNeedsNoKeepalive verifies real
