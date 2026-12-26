@@ -28,6 +28,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.PriorityQueue;
 import java.util.Queue;
+import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.AbstractExecutorService;
 import java.util.concurrent.Callable;
@@ -1098,10 +1099,11 @@ public class GoBackendSessionTest {
     }
 
     /**
-     * At the second UP the address that passed first becomes the starting UAPI endpoint and the
-     * first native candidate, so a reconnect skips addresses that are known not to work. The
-     * startup shuffle is unseeded, so one UP would still put the address first 1 time in 16 if the
-     * ordering were skipped; three UP/DOWN cycles with different addresses cut that to 1 in 4096.
+     * At the second UP the address that passed in the first session becomes the starting UAPI
+     * endpoint and the first native candidate, so a reconnect skips addresses known not to work.
+     * The pass travels the production path: the first session's poll, the backend's own writer
+     * and directory, then the second UP's read. The shuffle keeps resolver order, so without the
+     * ordering the second UP would start on 192.0.2.1.
      */
     @Test
     public void secondUpStartsOnTheLastGoodAddress() throws Exception {
@@ -1112,6 +1114,8 @@ public class GoBackendSessionTest {
                 answer[i] = ip(192, 0, 2, 1 + i);
             return answer;
         };
+        final ManualExecutor writer = new ManualExecutor();
+        f.lastGoodWriter = writer;
         final ThreadPoolExecutor pool = GoBackendSession.Owner.newDnsExecutor();
         final GoBackendSession.Owner owner = new GoBackendSession.Owner(f.nativeCalls, f.resolver,
                 f.scheduler, pool, f.callbacks::add, (tunnel, connected) -> { }, (service, idle) -> { },
@@ -1121,23 +1125,27 @@ public class GoBackendSessionTest {
             final GoBackend backend = f.backend(owner, new ArrayList<>(),
                     (service, config) -> handles.getAndIncrement());
             final TestTunnel tunnel = new TestTunnel();
-            final List<Integer> lastGood = List.of(7, 12, 3);
-            for (int up = 0; up < lastGood.size(); ++up) {
-                final String expected = "192.0.2." + lastGood.get(up) + ":51820";
-                f.lastGood().remember(f.peerA, InetEndpoint.parse("vpn.example.com:51820"),
-                        ip(192, 0, 2, lastGood.get(up)));
+            assertEquals(Tunnel.State.UP, backend.setState(tunnel, Tunnel.State.UP, f.hostnameRotatingConfig));
+            assertEquals(List.of("endpoint=192.0.2.1:51820"), endpointLines(f.activatedUapis.get(0)));
 
-                assertEquals(Tunnel.State.UP, backend.setState(tunnel, Tunnel.State.UP, f.hostnameRotatingConfig));
+            f.nativeCalls.pass(f.peerA, "192.0.2.7:51820");
+            f.scheduler.advance(1000);
+            assertFalse("the poll queued no write", writer.isEmpty());
+            while (!writer.isEmpty())
+                writer.remove().run();
+            assertEquals(Tunnel.State.DOWN, backend.setState(tunnel, Tunnel.State.DOWN, null));
+            assertEquals(Tunnel.State.UP, backend.setState(tunnel, Tunnel.State.UP, f.hostnameRotatingConfig));
 
-                assertEquals(List.of("endpoint=" + expected), f.activatedUapis.get(up).lines()
-                        .filter(line -> line.startsWith("endpoint=")).toList());
-                final String candidates = f.nativeCalls.spec.split("\\n")[1].split("\\t")[3];
-                assertTrue(candidates, candidates.startsWith(expected + ','));
-                assertEquals(Tunnel.State.DOWN, backend.setState(tunnel, Tunnel.State.DOWN, null));
-            }
+            assertEquals(List.of("endpoint=192.0.2.7:51820"), endpointLines(f.activatedUapis.get(1)));
+            final String candidates = f.nativeCalls.spec.split("\\n")[1].split("\\t")[3];
+            assertTrue(candidates, candidates.startsWith("192.0.2.7:51820,192.0.2.1:51820,"));
         } finally {
             pool.shutdownNow();
         }
+    }
+
+    private static List<String> endpointLines(final String uapi) {
+        return uapi.lines().filter(line -> line.startsWith("endpoint=")).toList();
     }
 
     /**
@@ -1346,6 +1354,10 @@ public class GoBackendSessionTest {
         private File lastGoodDir = new File(tmp.getRoot(), "last-good");
         private Executor lastGoodWriter = Runnable::run;
         private GoBackendLastGood.Sync lastGoodSync = FileDescriptor::sync;
+        // A shuffle source that keeps the resolver's order, so startup candidate order is deterministic.
+        private final Random resolverOrder = new Random() {
+            @Override public int nextInt(final int bound) { return bound - 1; }
+        };
         private InetEndpoint.Resolver startupDns = host -> {
             throw new java.net.UnknownHostException(host);
         };
@@ -1437,6 +1449,7 @@ public class GoBackendSessionTest {
                     return startupDns.resolve(host);
                 }
                 @Override public File lastGoodDirectory() { return lastGoodDir; }
+                @Override public Random random() { return resolverOrder; }
             }, lastGoodWriter);
         }
 

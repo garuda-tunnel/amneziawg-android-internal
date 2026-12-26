@@ -41,6 +41,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
@@ -69,10 +70,10 @@ public final class GoBackend implements Backend.LiveConfig {
     @Nullable private volatile StatusCallback statusCallback;
 
     /**
-     * The Android VPN service, JNI activation calls, monotonic clock and a rotating peer's startup
-     * resolver behind the backend's session policy. Service tokens are {@link VpnService}
-     * instances in production. Ordinary peers resolve through {@link InetEndpoint#getResolved()},
-     * which JVM tests do not stub.
+     * The Android VPN service, JNI activation calls, monotonic clock, and a rotating peer's startup
+     * resolver and shuffle source behind the backend's session policy. Service tokens are
+     * {@link VpnService} instances in production. Ordinary peers resolve through
+     * {@link InetEndpoint#getResolved()}, which JVM tests do not stub.
      */
     interface Platform {
         /** Returns whether the app already holds VPN consent. */
@@ -110,6 +111,9 @@ public final class GoBackend implements Backend.LiveConfig {
 
         /** Returns the app-private directory of the last-good endpoint records. */
         File lastGoodDirectory();
+
+        /** Returns the source that shuffles a rotating peer's startup candidates. */
+        Random random();
     }
 
     /**
@@ -225,9 +229,9 @@ public final class GoBackend implements Backend.LiveConfig {
         for (int attempt = 1; ; ++attempt) {
             try {
                 if (endpoint.isResolved())
-                    return GoBackendStartup.initialCandidates(endpoint, platform::getAllByName);
+                    return GoBackendStartup.initialCandidates(endpoint, platform::getAllByName, platform.random());
                 return budget.await(endpoint, key, () -> sessions.submitDns(key,
-                        () -> GoBackendStartup.initialCandidates(endpoint, platform::getAllByName)));
+                        () -> GoBackendStartup.initialCandidates(endpoint, platform::getAllByName, platform.random())));
             } catch (final ExecutionException e) {
                 if (e.getCause() instanceof BackendException failure)
                     throw failure;
@@ -400,6 +404,7 @@ public final class GoBackend implements Backend.LiveConfig {
 
     private static final class AndroidPlatform implements Platform {
         private final Context context;
+        private final Random random = new Random();
 
         private AndroidPlatform(final Context context) {
             this.context = context;
@@ -408,6 +413,11 @@ public final class GoBackend implements Backend.LiveConfig {
         @Override
         public File lastGoodDirectory() {
             return new File(context.getFilesDir(), "rotation-last-good");
+        }
+
+        @Override
+        public Random random() {
+            return random;
         }
 
         @Override
