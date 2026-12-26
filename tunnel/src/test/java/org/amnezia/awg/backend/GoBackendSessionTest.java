@@ -1522,6 +1522,7 @@ public class GoBackendSessionTest {
             passes.add("pass\t" + key.toHex() + '\t' + endpoint + '\n');
         }
 
+        // Like api-android.go, a turned-off handle is retired: its poll returns null from then on.
         @Override public void turnOff(final int handle) { handlesClosed.add(handle); }
         @Override public String getConfig(final int handle) { return readConfig.get(); }
         @Override public int startRotation(final int handle, final String spec) { this.spec = spec; return result; }
@@ -1530,7 +1531,7 @@ public class GoBackendSessionTest {
         public String pollRotationRequests(final int handle) {
             onPoll.run();
             polls.add(scheduler.now);
-            if (closed)
+            if (closed || handlesClosed.contains(handle))
                 return null;
             final StringBuilder rows = new StringBuilder();
             requests.forEach((key, token) -> rows.append("request\t").append(key.toHex()).append('\t').append(token).append('\n'));
