@@ -10,7 +10,6 @@ import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
 import java.io.File;
-import java.io.FileDescriptor;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.net.Inet4Address;
@@ -22,6 +21,7 @@ import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.Assert.assertArrayEquals;
@@ -178,47 +178,63 @@ public class GoBackendLastGoodTest {
     }
 
     /**
-     * A write blocked in its sync holds only its own record: startup ordering of another record
-     * completes meanwhile, so a slow disk for one peer cannot delay another peer's UP.
+     * Records are read independently: while one record's startup read is stuck inside its own
+     * lock, another record's startup read completes, so a slow read for one peer cannot delay
+     * another peer's UP. The stuck read is held by its candidate list, not by the filesystem.
      */
-    @Test(timeout = 10_000)
-    public void blockedWriteDoesNotDelayAnotherRecordsStartup() throws Exception {
-        final CountDownLatch inSync = new CountDownLatch(1);
+    @Test
+    public void stuckRecordReadDoesNotDelayAnotherRecordsStartup() throws Exception {
+        final GoBackendLastGood store = store(tmp.getRoot());
+        store.remember(key, endpoint, ip(3));
+        final CountDownLatch inside = new CountDownLatch(1);
         final CountDownLatch release = new CountDownLatch(1);
-        final ExecutorService writer = Executors.newSingleThreadExecutor();
+        final List<Inet4Address> stuck = new ArrayList<>(List.of(ip(1), ip(3))) {
+            @Override public boolean contains(final Object address) {
+                inside.countDown();
+                try {
+                    if (!release.await(10, TimeUnit.SECONDS))
+                        throw new AssertionError("never released");
+                } catch (final InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                return super.contains(address);
+            }
+        };
+        final ExecutorService threads = Executors.newFixedThreadPool(2);
         try {
-            final GoBackendLastGood store = new GoBackendLastGood(tmp.getRoot(), writer, fd -> {
-                inSync.countDown();
-                awaitUninterruptibly(release);
-                fd.sync();
-            });
-            store.save(key, endpoint, ip(3), failure -> { throw new AssertionError(failure); });
-            inSync.await();
+            final Future<List<Inet4Address>> x = threads.submit(() -> store.orderAtStartup(key, endpoint, stuck));
+            assertTrue(inside.await(5, TimeUnit.SECONDS));
 
-            assertEquals(List.of(ip(1)), store.orderAtStartup(Key.fromHex("02".repeat(32)), endpoint, List.of(ip(1))));
+            final Future<List<Inet4Address>> y = threads.submit(() ->
+                    store.orderAtStartup(Key.fromHex("02".repeat(32)), endpoint, List.of(ip(1))));
+            assertEquals(List.of(ip(1)), y.get(5, TimeUnit.SECONDS));
+
+            release.countDown();
+            assertEquals(List.of(ip(3), ip(1)), x.get(5, TimeUnit.SECONDS));
         } finally {
             release.countDown();
-            writer.shutdown();
+            threads.shutdown();
         }
-        assertTrue(writer.awaitTermination(5, TimeUnit.SECONDS));
-        assertEquals("192.0.2.3\n", read(record()));
+        assertTrue(threads.awaitTermination(5, TimeUnit.SECONDS));
     }
 
     /**
-     * A pass still queued when the next UP reads its record is written first, so a quick
-     * reconnect starts on the address the last session saw pass instead of an older record.
+     * A pass still queued when the next UP reads its record wins over the file, so a quick
+     * reconnect starts on the address the last session saw pass. The UP path writes nothing; the
+     * writer later stores only the latest queued pass.
      */
     @Test
-    public void startupWritesItsRecordsQueuedPassBeforeReading() throws Exception {
+    public void startupPrefersItsRecordsQueuedPassAndLeavesTheWriteToTheWriter() throws Exception {
         final List<Runnable> queued = new ArrayList<>();
-        final GoBackendLastGood store = new GoBackendLastGood(tmp.getRoot(), queued::add, FileDescriptor::sync);
+        final GoBackendLastGood store = new GoBackendLastGood(tmp.getRoot(), queued::add);
         store.remember(key, endpoint, ip(2));
         store.save(key, endpoint, ip(9), failure -> { throw new AssertionError(failure); });
         store.save(key, endpoint, ip(3), failure -> { throw new AssertionError(failure); });
 
         assertEquals(List.of(ip(3), ip(1), ip(2)), store.orderAtStartup(key, endpoint, List.of(ip(1), ip(2), ip(3))));
-        assertEquals("only the latest pass per record is queued", 1, queued.size());
-        queued.get(0).run();
+        assertEquals("192.0.2.2\n", read(record()));
+
+        queued.forEach(Runnable::run);
         assertEquals("192.0.2.3\n", read(record()));
     }
 
@@ -226,7 +242,7 @@ public class GoBackendLastGoodTest {
     @Test
     public void failedQueuedWriteReachesItsCallback() throws Exception {
         final GoBackendLastGood store = store(tmp.newFile());
-        final List<IOException> failures = new ArrayList<>();
+        final List<Exception> failures = new ArrayList<>();
 
         store.save(key, endpoint, ip(3), failures::add);
 
@@ -234,21 +250,7 @@ public class GoBackendLastGoodTest {
     }
 
     private static GoBackendLastGood store(final File directory) {
-        return new GoBackendLastGood(directory, Runnable::run, FileDescriptor::sync);
-    }
-
-    private static void awaitUninterruptibly(final CountDownLatch latch) {
-        boolean interrupted = false;
-        while (true) {
-            try {
-                latch.await();
-                break;
-            } catch (final InterruptedException e) {
-                interrupted = true;
-            }
-        }
-        if (interrupted)
-            Thread.currentThread().interrupt();
+        return new GoBackendLastGood(directory, Runnable::run);
     }
 
     private File record() {

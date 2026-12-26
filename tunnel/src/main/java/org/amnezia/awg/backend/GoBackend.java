@@ -31,7 +31,6 @@ import org.amnezia.awg.util.NonNullForAll;
 import org.amnezia.awg.util.SharedLibraryLoader;
 
 import java.io.File;
-import java.io.FileDescriptor;
 import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.net.UnknownHostException;
@@ -123,7 +122,7 @@ public final class GoBackend implements Backend.LiveConfig {
     GoBackend(final GoBackendSession.Owner sessions, final Platform platform, final Executor lastGoodWriter) {
         this.sessions = sessions;
         this.platform = platform;
-        lastGood = new GoBackendLastGood(platform.lastGoodDirectory(), lastGoodWriter, FileDescriptor::sync);
+        lastGood = new GoBackendLastGood(platform.lastGoodDirectory(), lastGoodWriter);
     }
 
     /** Creates a backend which owns the shared poll scheduler, DNS workers and last-good writer. */
@@ -134,7 +133,7 @@ public final class GoBackend implements Backend.LiveConfig {
             final Thread thread = new Thread(task, "AmneziaWG last-good writer");
             thread.setDaemon(true);
             return thread;
-        }), FileDescriptor::sync);
+        }));
         scheduler.setRemoveOnCancelPolicy(true);
         final Handler main = new Handler(Looper.getMainLooper());
         sessions = new GoBackendSession.Owner(new NativeCalls(),

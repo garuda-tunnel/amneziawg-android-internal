@@ -14,7 +14,6 @@ import org.junit.rules.TemporaryFolder;
 
 import java.io.BufferedReader;
 import java.io.File;
-import java.io.FileDescriptor;
 import java.io.StringReader;
 import java.net.Inet4Address;
 import java.net.InetAddress;
@@ -35,8 +34,6 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Delayed;
 import java.util.concurrent.Executor;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
@@ -1213,38 +1210,27 @@ public class GoBackendSessionTest {
     }
 
     /**
-     * The rotation poll is the one task that picks up every peer's DNS request, so a pass whose
-     * write is stuck in its sync must not delay it: peer B would lose its 8 s request window.
+     * The rotation poll is the one task that picks up every peer's DNS request, so it only queues
+     * a pass and never waits on the file write: peer B would otherwise lose its 8 s request window
+     * behind a slow fsync. The write happens when the writer runs.
      */
-    @Test(timeout = 10_000)
-    public void blockedLastGoodWriteDoesNotDelayAnotherPeersDnsRequest() throws Exception {
+    @Test
+    public void pollQueuesThePassAndPicksUpAnotherPeersDnsRequestBeforeAnyWrite() throws Exception {
         final Fixture f = new Fixture();
-        final CountDownLatch inSync = new CountDownLatch(1);
-        final CountDownLatch release = new CountDownLatch(1);
-        final ExecutorService writer = Executors.newSingleThreadExecutor();
+        final ManualExecutor writer = new ManualExecutor();
         f.lastGoodWriter = writer;
-        f.lastGoodSync = fd -> {
-            inSync.countDown();
-            try {
-                release.await();
-            } catch (final InterruptedException e) {
-                Thread.currentThread().interrupt();
-            }
-        };
-        try {
-            f.rotating(OLD_HANDLE);
-            f.nativeCalls.pass(f.peerA, "192.0.2.5:51820");
-            f.scheduler.advance(1000);
-            inSync.await();
+        f.rotating(OLD_HANDLE);
+        final File record = new File(f.lastGoodDir, GoBackendLastGood.fileName(f.peerA, f.planA.endpoint()));
 
-            f.nativeCalls.request(f.peerB, 1);
-            f.scheduler.advance(1000);
+        f.nativeCalls.pass(f.peerA, "192.0.2.5:51820");
+        f.nativeCalls.request(f.peerB, 1);
+        f.scheduler.advance(1000);
 
-            assertFalse("peer B's DNS request was not picked up", f.work.isEmpty());
-        } finally {
-            release.countDown();
-            writer.shutdown();
-        }
+        assertFalse("the poll wrote the record itself", record.exists());
+        assertFalse("peer B's DNS request was not picked up", f.work.isEmpty());
+        while (!writer.isEmpty())
+            writer.remove().run();
+        assertTrue(record.exists());
     }
 
     /** A network-change hint reaches native rotation only once the rotating session is published. */
@@ -1353,7 +1339,6 @@ public class GoBackendSessionTest {
         private long clockStep;
         private File lastGoodDir = new File(tmp.getRoot(), "last-good");
         private Executor lastGoodWriter = Runnable::run;
-        private GoBackendLastGood.Sync lastGoodSync = FileDescriptor::sync;
         // A shuffle source that keeps the resolver's order, so startup candidate order is deterministic.
         private final Random resolverOrder = new Random() {
             @Override public int nextInt(final int bound) { return bound - 1; }
@@ -1389,7 +1374,7 @@ public class GoBackendSessionTest {
 
         /** A store over {@link #lastGoodDir}, as the backend builds it from its platform. */
         private GoBackendLastGood lastGood() {
-            return new GoBackendLastGood(lastGoodDir, lastGoodWriter, lastGoodSync);
+            return new GoBackendLastGood(lastGoodDir, lastGoodWriter);
         }
 
         /** Records rotation lines with their level, as logcat shows them. */

@@ -10,7 +10,6 @@ import org.amnezia.awg.util.NonNullForAll;
 
 import java.io.BufferedReader;
 import java.io.File;
-import java.io.FileDescriptor;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
@@ -37,10 +36,11 @@ import androidx.annotation.Nullable;
  * record is forgotten, and a missing, unreadable or unwritable record never blocks a tunnel. Each
  * record is one file holding {@code <IPv4>\n}, named by {@link #fileName}.
  *
- * <p>Passes are saved off the caller's thread: {@link #save} only queues, and the writer executor
- * writes the latest queued pass per record. Each record has its own lock, so I/O on one record
- * never delays another; a read and a write of the same record exclude each other, and a startup
- * read first writes that record's queued pass.
+ * <p>Passes are saved off the caller's thread: {@link #save} only queues, and one writer thread
+ * writes the latest queued pass per record, so all writes are serialized. Only reads are
+ * independent per record: each record has its own lock, so a startup read of one record never
+ * waits on another record's write, while a read and a write of the same record exclude each
+ * other. A startup read prefers the record's queued pass to the file and writes nothing.
  *
  * <p>A pass claimed by a poll that races its session's close can still be written after a newer
  * UP has read or deleted the record; see "Accepted limits" in
@@ -51,26 +51,18 @@ import androidx.annotation.Nullable;
  */
 @NonNullForAll
 final class GoBackendLastGood {
-    /** Makes a written record durable before it replaces the old one; production uses {@link FileDescriptor#sync}. */
-    @FunctionalInterface
-    interface Sync {
-        void sync(FileDescriptor fd) throws IOException;
-    }
-
-    private record Pass(Key key, InetEndpoint endpoint, Inet4Address address, Consumer<IOException> onFailure) { }
+    private record Pass(Key key, InetEndpoint endpoint, Inet4Address address, Consumer<Exception> onFailure) { }
 
     private final File directory;
     private final Executor writer;
-    private final Sync sync;
     private final Map<String, Object> recordLocks = new ConcurrentHashMap<>();
     // File name -> the latest pass not yet written. Guarded by itself and never held across I/O.
     private final Map<String, Pass> pending = new HashMap<>();
 
     /** The writer runs queued writes in order on one thread; the backend owns it. */
-    GoBackendLastGood(final File directory, final Executor writer, final Sync sync) {
+    GoBackendLastGood(final File directory, final Executor writer) {
         this.directory = directory;
         this.writer = writer;
-        this.sync = sync;
     }
 
     /** sha256Hex(key.toHex() + "|" + endpoint.getHost() + ":" + endpoint.getPort()). */
@@ -91,10 +83,11 @@ final class GoBackendLastGood {
 
     /**
      * Queues {@code address} as the record's latest pass and returns without I/O. Only the latest
-     * queued pass per record is written; {@code onFailure} runs on the thread that writes it.
+     * queued pass per record is written; {@code onFailure} runs on the writer with the I/O or
+     * unchecked failure, so no failure escapes the writer.
      */
     void save(final Key key, final InetEndpoint endpoint, final Inet4Address address,
-              final Consumer<IOException> onFailure) {
+              final Consumer<Exception> onFailure) {
         final String name = fileName(key, endpoint);
         final Pass pass = new Pass(key, endpoint, address, onFailure);
         synchronized (pending) {
@@ -113,20 +106,25 @@ final class GoBackendLastGood {
 
     /**
      * Returns shuffled with the remembered address first if shuffled contains it (others keep order);
-     * otherwise deletes any record and returns shuffled unchanged. A queued pass for the record is
-     * written first. I/O errors and unreadable content count as no record (an unreadable file is also
-     * deleted). Never throws.
+     * otherwise deletes any record file and returns shuffled unchanged. The record's queued pass,
+     * if any, is the remembered address in preference to the file; it stays queued for the writer,
+     * so this UP-path call never writes. I/O errors and unreadable content count as no record (an
+     * unreadable file is also deleted). Never throws.
      */
     List<Inet4Address> orderAtStartup(final Key key, final InetEndpoint endpoint, final List<Inet4Address> shuffled) {
         final String name = fileName(key, endpoint);
+        final File record = new File(directory, name);
         synchronized (recordLock(name)) {
-            writePending(name);
-            return order(new File(directory, name), shuffled);
+            final Pass queued;
+            synchronized (pending) {
+                queued = pending.get(name);
+            }
+            return order(record, queued != null ? queued.address() : read(record), shuffled);
         }
     }
 
-    private static List<Inet4Address> order(final File record, final List<Inet4Address> shuffled) {
-        final Inet4Address remembered = read(record);
+    private static List<Inet4Address> order(final File record, @Nullable final Inet4Address remembered,
+                                            final List<Inet4Address> shuffled) {
         if (remembered == null || !shuffled.contains(remembered)) {
             // A failed delete leaves a record the next UP judges again; it never blocks this one.
             record.delete();
@@ -165,7 +163,8 @@ final class GoBackendLastGood {
                 return;
             try {
                 remember(pass.key(), pass.endpoint(), pass.address());
-            } catch (final IOException e) {
+            } catch (final IOException | RuntimeException e) {
+                // An unchecked failure here must not kill the writer thread, and with it the process.
                 pass.onFailure().accept(e);
             }
         }
@@ -179,7 +178,7 @@ final class GoBackendLastGood {
         try {
             try (FileOutputStream out = new FileOutputStream(temp)) {
                 out.write((address.getHostAddress() + "\n").getBytes(StandardCharsets.US_ASCII));
-                sync.sync(out.getFD());
+                out.getFD().sync();
             }
             if (!temp.renameTo(new File(directory, name)))
                 throw new IOException("Cannot replace " + name + " in " + directory);
