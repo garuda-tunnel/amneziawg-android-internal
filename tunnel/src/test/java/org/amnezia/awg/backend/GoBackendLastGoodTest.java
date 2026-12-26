@@ -238,6 +238,22 @@ public class GoBackendLastGoodTest {
         assertEquals("192.0.2.3\n", read(record()));
     }
 
+    /**
+     * Anti-goal: a queued pass whose address fresh DNS no longer returns is forgotten with the
+     * record; otherwise the writer would later re-create a record for the dropped address.
+     */
+    @Test
+    public void queuedPassDroppedByResolutionIsNotWrittenLater() throws Exception {
+        final List<Runnable> queued = new ArrayList<>();
+        final GoBackendLastGood store = new GoBackendLastGood(tmp.getRoot(), queued::add);
+        store.save(key, endpoint, ip(9), failure -> { throw new AssertionError(failure); });
+
+        assertEquals(List.of(ip(1), ip(2)), store.orderAtStartup(key, endpoint, List.of(ip(1), ip(2))));
+        queued.forEach(Runnable::run);
+
+        assertFalse(record().exists());
+    }
+
     /** The write failure goes to the pass's own callback, so the session that saw it can warn. */
     @Test
     public void failedQueuedWriteReachesItsCallback() throws Exception {

@@ -106,9 +106,9 @@ final class GoBackendLastGood {
 
     /**
      * Returns shuffled with the remembered address first if shuffled contains it (others keep order);
-     * otherwise deletes any record file and returns shuffled unchanged. The record's queued pass,
-     * if any, is the remembered address in preference to the file; it stays queued for the writer,
-     * so this UP-path call never writes. I/O errors and unreadable content count as no record (an
+     * otherwise forgets the record (deletes its file and drops its queued pass) and returns shuffled
+     * unchanged. The record's queued pass, if any, is the remembered address in preference to the
+     * file; a kept pass stays queued for the writer, so this UP-path call never writes. I/O errors and unreadable content count as no record (an
      * unreadable file is also deleted). Never throws.
      */
     List<Inet4Address> orderAtStartup(final Key key, final InetEndpoint endpoint, final List<Inet4Address> shuffled) {
@@ -119,17 +119,22 @@ final class GoBackendLastGood {
             synchronized (pending) {
                 queued = pending.get(name);
             }
-            return order(record, queued != null ? queued.address() : read(record), shuffled);
+            final Inet4Address remembered = queued != null ? queued.address() : read(record);
+            if (remembered == null || !shuffled.contains(remembered)) {
+                if (queued != null) {
+                    synchronized (pending) {
+                        pending.remove(name, queued);
+                    }
+                }
+                // A failed delete leaves a record the next UP judges again; it never blocks this one.
+                record.delete();
+                return shuffled;
+            }
+            return order(remembered, shuffled);
         }
     }
 
-    private static List<Inet4Address> order(final File record, @Nullable final Inet4Address remembered,
-                                            final List<Inet4Address> shuffled) {
-        if (remembered == null || !shuffled.contains(remembered)) {
-            // A failed delete leaves a record the next UP judges again; it never blocks this one.
-            record.delete();
-            return shuffled;
-        }
+    private static List<Inet4Address> order(final Inet4Address remembered, final List<Inet4Address> shuffled) {
         final List<Inet4Address> ordered = new ArrayList<>(shuffled.size());
         ordered.add(remembered);
         for (final Inet4Address address : shuffled) {
