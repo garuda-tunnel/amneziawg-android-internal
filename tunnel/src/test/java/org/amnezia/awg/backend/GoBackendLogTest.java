@@ -14,6 +14,6 @@ public class GoBackendLogTest {
     @Test
     public void peerMatchesTheDeviceFormat() throws Exception {
         assertEquals("peer(AAEC…dHh8)", GoBackendLog.peer(Key.fromHex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")));
-        assertEquals("AmneziaWG/vrt", GoBackendLog.tag("vrt"));
+        assertEquals("AmneziaWG/example", GoBackendLog.tag("example"));
     }
 }
