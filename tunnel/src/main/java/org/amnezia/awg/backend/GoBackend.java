@@ -30,6 +30,7 @@ import org.amnezia.awg.crypto.Key;
 import org.amnezia.awg.util.NonNullForAll;
 import org.amnezia.awg.util.SharedLibraryLoader;
 
+import java.io.File;
 import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.net.UnknownHostException;
@@ -62,6 +63,7 @@ public final class GoBackend implements Backend.LiveConfig {
     private final ScheduledThreadPoolExecutor scheduler = new ScheduledThreadPoolExecutor(3);
     private final GoBackendSession.Owner sessions;
     private final Platform platform;
+    private final GoBackendLastGood lastGood;
     @Nullable private volatile StatusCallback statusCallback;
 
     /**
@@ -103,18 +105,23 @@ public final class GoBackend implements Backend.LiveConfig {
          * {@link InetEndpoint#getResolved()}.
          */
         InetAddress[] getAllByName(String host) throws UnknownHostException;
+
+        /** Returns the app-private directory of the last-good endpoint records. */
+        File lastGoodDirectory();
     }
 
     /** Composes the backend from its session owner and the Android and JNI boundary it drives. */
     GoBackend(final GoBackendSession.Owner sessions, final Platform platform) {
         this.sessions = sessions;
         this.platform = platform;
+        lastGood = new GoBackendLastGood(platform.lastGoodDirectory());
     }
 
     /** Creates a backend which owns the shared poll scheduler and DNS workers. */
     public GoBackend(final Context context) {
         SharedLibraryLoader.loadSharedLibrary(context, "wg-go");
         platform = new AndroidPlatform(context);
+        lastGood = new GoBackendLastGood(platform.lastGoodDirectory());
         scheduler.setRemoveOnCancelPolicy(true);
         final Handler main = new Handler(Looper.getMainLooper());
         sessions = new GoBackendSession.Owner(new NativeCalls(),
@@ -359,7 +366,9 @@ public final class GoBackend implements Backend.LiveConfig {
             if (target == null)
                 continue;
             final InetEndpoint endpoint = peer.getEndpoint().orElseThrow();
-            final List<Inet4Address> candidates = resolveInitialCandidates(budget, peer.getPublicKey(), endpoint);
+            List<Inet4Address> candidates = resolveInitialCandidates(budget, peer.getPublicKey(), endpoint);
+            if (!endpoint.isResolved())
+                candidates = lastGood.orderAtStartup(peer.getPublicKey(), endpoint, candidates);
             plans.put(peer.getPublicKey(), new PeerPlan(endpoint, target, candidates));
         }
         final Map<Peer, InetEndpoint> resolved = resolveOrdinaryEndpoints(budget, config, plans);
@@ -374,7 +383,7 @@ public final class GoBackend implements Backend.LiveConfig {
             final Inet4Address source = config.getInterface().getAddresses().stream()
                     .map(InetNetwork::getAddress).filter(Inet4Address.class::isInstance)
                     .map(Inet4Address.class::cast).findFirst().orElseThrow();
-            session.enableRotation(source, plans);
+            session.enableRotation(source, plans, lastGood);
         }
         if (!sessions.publish(session))
             throw new IllegalStateException("VPN session stopped during startup");
@@ -385,6 +394,11 @@ public final class GoBackend implements Backend.LiveConfig {
 
         private AndroidPlatform(final Context context) {
             this.context = context;
+        }
+
+        @Override
+        public File lastGoodDirectory() {
+            return new File(context.getFilesDir(), "rotation-last-good");
         }
 
         @Override

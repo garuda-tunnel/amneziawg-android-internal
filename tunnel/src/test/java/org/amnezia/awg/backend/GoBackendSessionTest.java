@@ -8,9 +8,12 @@ import org.amnezia.awg.config.Config;
 import org.amnezia.awg.config.InetEndpoint;
 import org.amnezia.awg.crypto.Key;
 
+import org.junit.Rule;
 import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
 
 import java.io.BufferedReader;
+import java.io.File;
 import java.io.StringReader;
 import java.net.Inet4Address;
 import java.net.InetAddress;
@@ -53,6 +56,8 @@ import static org.junit.Assert.fail;
 
 /** Drives the real session owner with fake JNI, manual queues and a virtual scheduler. */
 public class GoBackendSessionTest {
+    @Rule public final TemporaryFolder tmp = new TemporaryFolder();
+
     private static final int OLD_HANDLE = 7;
     private static final int NEW_HANDLE = 8;
     private static final int ROLLBACK_HANDLE = 9;
@@ -110,7 +115,7 @@ public class GoBackendSessionTest {
         assertRetiredEditDoesNotStart(true);
     }
 
-    private static void assertRetiredEditDoesNotStart(final boolean terminalPoll) throws Exception {
+    private void assertRetiredEditDoesNotStart(final boolean terminalPoll) throws Exception {
         final Fixture f = new Fixture();
         final Object service = new Object();
         final TestTunnel tunnel = new TestTunnel();
@@ -419,7 +424,7 @@ public class GoBackendSessionTest {
         f.nativeCalls.result = -2;
 
         assertThrows(IllegalStateException.class, () ->
-                failed.enableRotation(ip(10, 0, 0, 1), Map.of(f.peerA, f.planA)));
+                failed.enableRotation(ip(10, 0, 0, 1), Map.of(f.peerA, f.planA), f.lastGood()));
         f.owner.closeAndRequestServiceStop(failed);
         final TestTunnel replacement = new TestTunnel();
         final GoBackendSession live = f.publish(new Object(), replacement, NEW_HANDLE);
@@ -520,7 +525,7 @@ public class GoBackendSessionTest {
             final Object service = new Object();
             final GoBackendSession session = f.begin(service, tunnel, OLD_HANDLE);
             if (rotating)
-                session.enableRotation(ip(10, 0, 0, 1), Map.of(f.peerA, f.planA));
+                session.enableRotation(ip(10, 0, 0, 1), Map.of(f.peerA, f.planA), f.lastGood());
             assertTrue(f.owner.publish(session));
             f.scheduler.advance(0);
             f.deliver();
@@ -578,7 +583,7 @@ public class GoBackendSessionTest {
         assertUpCancelsIdleStop(true);
     }
 
-    private static void assertUpCancelsIdleStop(final boolean nativeExit) throws Exception {
+    private void assertUpCancelsIdleStop(final boolean nativeExit) throws Exception {
         final Fixture f = new Fixture();
         final Object service = new Object();
         final TestTunnel tunnel = new TestTunnel();
@@ -1062,13 +1067,114 @@ public class GoBackendSessionTest {
         assertEquals(List.of(new Submission(OLD_HANDLE, f.peerA.toHex(), 2, NEW_A)), f.nativeCalls.submissions);
     }
 
+    /**
+     * At the second UP the address that passed first becomes the starting UAPI endpoint and the
+     * first native candidate, so a reconnect skips addresses that are known not to work.
+     */
+    @Test
+    public void secondUpStartsOnTheLastGoodAddress() throws Exception {
+        final Fixture f = new Fixture();
+        f.startupDns = host -> {
+            final InetAddress[] answer = new InetAddress[GoBackendSession.MAX_CANDIDATES];
+            for (int i = 0; i < answer.length; ++i)
+                answer[i] = ip(192, 0, 2, 1 + i);
+            return answer;
+        };
+        f.lastGood().remember(f.peerA, InetEndpoint.parse("vpn.example.com:51820"), ip(192, 0, 2, 7));
+        final ThreadPoolExecutor pool = GoBackendSession.Owner.newDnsExecutor();
+        final GoBackendSession.Owner owner = new GoBackendSession.Owner(f.nativeCalls, f.resolver,
+                f.scheduler, pool, f.callbacks::add, (tunnel, connected) -> { }, (service, idle) -> { },
+                (message, cause) -> f.warnings.add(message), f.rotationLog());
+        try {
+            final GoBackend backend = f.backend(owner, new ArrayList<>(), (service, config) -> NEW_HANDLE);
+
+            assertEquals(Tunnel.State.UP,
+                    backend.setState(new TestTunnel(), Tunnel.State.UP, f.hostnameRotatingConfig));
+
+            assertEquals(List.of("endpoint=192.0.2.7:51820"), f.activatedUapis.get(0).lines()
+                    .filter(line -> line.startsWith("endpoint=")).toList());
+            final String candidates = f.nativeCalls.spec.split("\\n")[1].split("\\t")[3];
+            assertTrue(candidates, candidates.startsWith("192.0.2.7:51820,"));
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    /**
+     * A probe pass is written; a retired session's pass writes nothing, so a delayed event from an
+     * old tunnel session cannot overwrite what the newer one learned.
+     */
+    @Test
+    public void probePassIsSavedOnlyForTheCurrentSession() throws Exception {
+        final Fixture f = new Fixture();
+        final GoBackendSession session = f.rotating(OLD_HANDLE);
+        f.nativeCalls.pass(f.peerA, "192.0.2.5:51820");
+        f.scheduler.advance(1000);
+        assertEquals(ip(192, 0, 2, 5), f.lastGood().orderAtStartup(f.peerA, f.planA.endpoint(),
+                List.of(ip(192, 0, 2, 1), ip(192, 0, 2, 5))).get(0));
+
+        f.down(session);
+        final GoBackendSession session2 = f.rotating(NEW_HANDLE);
+        f.nativeCalls.onPoll = () -> f.down(session2);
+        f.nativeCalls.pass(f.peerA, "192.0.2.6:51820");
+        f.scheduler.advance(1000);
+
+        assertEquals(List.of(ip(192, 0, 2, 5), ip(192, 0, 2, 6)), f.lastGood().orderAtStartup(f.peerA,
+                f.planA.endpoint(), List.of(ip(192, 0, 2, 6), ip(192, 0, 2, 5))));
+    }
+
+    /** Review Focus 3: a literal endpoint never uses last-good, even though native emits its passes. */
+    @Test
+    public void literalPeerPassWritesNothing() throws Exception {
+        final Fixture f = new Fixture();
+        final GoBackendSession session = f.begin(new Object(), new TestTunnel(), OLD_HANDLE);
+        session.enableRotation(ip(10, 0, 0, 1), Map.of(f.peerA, new GoBackendSession.PeerPlan(
+                InetEndpoint.parse("192.0.2.1:51820"), ip(10, 0, 0, 2), List.of(ip(192, 0, 2, 1)))), f.lastGood());
+        assertTrue(f.owner.publish(session));
+        f.scheduler.advance(0);
+
+        f.nativeCalls.pass(f.peerA, "192.0.2.1:51820");
+        f.scheduler.advance(1000);
+
+        final String[] files = f.lastGoodDir.list();
+        assertTrue(files == null || files.length == 0);
+    }
+
+    /** A failed write warns once per session and never affects the tunnel: the store is a hint. */
+    @Test
+    public void saveFailureWarnsOnceAndKeepsTheTunnelUp() throws Exception {
+        final Fixture f = new Fixture();
+        f.lastGoodDir = tmp.newFile();
+        f.startupDns = host -> new InetAddress[]{ip(192, 0, 2, 1), ip(192, 0, 2, 2), ip(192, 0, 2, 3)};
+        final ThreadPoolExecutor pool = GoBackendSession.Owner.newDnsExecutor();
+        final GoBackendSession.Owner owner = new GoBackendSession.Owner(f.nativeCalls, f.resolver,
+                f.scheduler, pool, f.callbacks::add, (tunnel, connected) -> { }, (service, idle) -> { },
+                (message, cause) -> f.warnings.add(message), f.rotationLog());
+        try {
+            final GoBackend backend = f.backend(owner, new ArrayList<>(), (service, config) -> NEW_HANDLE);
+            final TestTunnel tunnel = new TestTunnel();
+            assertEquals(Tunnel.State.UP, backend.setState(tunnel, Tunnel.State.UP, f.hostnameRotatingConfig));
+
+            f.nativeCalls.pass(f.peerA, "192.0.2.1:51820");
+            f.scheduler.advance(1000);
+            f.nativeCalls.pass(f.peerA, "192.0.2.2:51820");
+            f.scheduler.advance(1000);
+
+            assertEquals(List.of("W AmneziaWG/test peer(AQEB…BAQE) - Rotation: could not save the last good endpoint"),
+                    f.rotationLines.stream().filter(line -> line.contains("could not save the last good endpoint")).toList());
+            assertEquals(Tunnel.State.UP, backend.getState(tunnel));
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
     /** A network-change hint reaches native rotation only once the rotating session is published. */
     @Test
     public void resetRotationWaitsForPublication() throws Exception {
         final Fixture f = new Fixture();
         final GoBackendSession session = f.begin(new Object(), new TestTunnel(), OLD_HANDLE);
 
-        session.enableRotation(ip(10, 0, 0, 1), Map.of(f.peerB, f.planB));
+        session.enableRotation(ip(10, 0, 0, 1), Map.of(f.peerB, f.planB), f.lastGood());
         session.resetRotation();
         assertEquals(List.of(), f.nativeCalls.resets);
         assertTrue(f.owner.publish(session));
@@ -1143,7 +1249,7 @@ public class GoBackendSessionTest {
         int activate(Object service, Config config) throws Exception;
     }
 
-    private static final class Fixture {
+    private final class Fixture {
         private final ManualScheduler scheduler = new ManualScheduler();
         private final ManualExecutor work = new ManualExecutor();
         private final Queue<Runnable> callbacks = new ArrayDeque<>();
@@ -1166,6 +1272,7 @@ public class GoBackendSessionTest {
         private final List<Boolean> activatedRotating = new ArrayList<>();
         private long now;
         private long clockStep;
+        private File lastGoodDir = new File(tmp.getRoot(), "last-good");
         private InetEndpoint.Resolver startupDns = host -> {
             throw new java.net.UnknownHostException(host);
         };
@@ -1194,6 +1301,11 @@ public class GoBackendSessionTest {
         });
 
         private Fixture() throws Exception { }
+
+        /** A store over {@link #lastGoodDir}, as the backend builds it from its platform. */
+        private GoBackendLastGood lastGood() {
+            return new GoBackendLastGood(lastGoodDir);
+        }
 
         /** Records rotation lines with their level, as logcat shows them. */
         private GoBackendLog.RotationLog rotationLog() {
@@ -1251,6 +1363,7 @@ public class GoBackendSessionTest {
                 @Override public InetAddress[] getAllByName(final String host) throws java.net.UnknownHostException {
                     return startupDns.resolve(host);
                 }
+                @Override public File lastGoodDirectory() { return lastGoodDir; }
             });
         }
 
@@ -1276,7 +1389,7 @@ public class GoBackendSessionTest {
 
         private GoBackendSession rotating(final int handle) {
             final GoBackendSession session = begin(new Object(), new TestTunnel(), handle);
-            session.enableRotation(ip(10, 0, 0, 1), Map.of(peerA, planA, peerB, planB));
+            session.enableRotation(ip(10, 0, 0, 1), Map.of(peerA, planA, peerB, planB), lastGood());
             assertTrue(owner.publish(session));
             scheduler.advance(0);
             return session;

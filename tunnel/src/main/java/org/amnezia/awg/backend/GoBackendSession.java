@@ -8,6 +8,7 @@ import org.amnezia.awg.config.InetEndpoint;
 import org.amnezia.awg.crypto.Key;
 import org.amnezia.awg.util.NonNullForAll;
 
+import java.io.IOException;
 import java.net.Inet4Address;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -408,6 +409,9 @@ final class GoBackendSession {
     @Nullable private Future<?> statusPoll;
     @Nullable private Future<?> rotationPoll;
     private Map<Key, RotatingPeer> peers = Map.of();
+    @Nullable private GoBackendLastGood lastGood;
+    // Touched only by the rotation poll task, which never runs concurrently with itself.
+    private boolean lastGoodWarned;
 
     private GoBackendSession(final Owner owner, final Object serviceToken, final Tunnel tunnel, final Config config) {
         this.owner = owner;
@@ -452,8 +456,11 @@ final class GoBackendSession {
         return status == null ? Map.of() : status;
     }
 
-    /** Starts native rotation for this pending handle after protection and before publication. */
-    void enableRotation(final Inet4Address source, final Map<Key, PeerPlan> plans) {
+    /**
+     * Starts native rotation for this pending handle after protection and before publication.
+     * Probe passes of peers with a hostname endpoint are remembered in {@code lastGood}.
+     */
+    void enableRotation(final Inet4Address source, final Map<Key, PeerPlan> plans, final GoBackendLastGood lastGood) {
         final Map<Key, RotatingPeer> rotating = new HashMap<>();
         plans.forEach((key, plan) -> rotating.put(key, new RotatingPeer(plan)));
         synchronized (owner.lock) {
@@ -467,6 +474,7 @@ final class GoBackendSession {
             if (owner.active != this)
                 throw new IllegalStateException("VPN session stopped during rotation start");
             peers = rotating;
+            this.lastGood = lastGood;
         }
     }
 
@@ -526,8 +534,33 @@ final class GoBackendSession {
             owner.closeAndRequestServiceStop(this);
             return;
         }
-        // Probe passes have no consumer yet.
         poll.requests().forEach(this::requestResolution);
+        poll.passes().forEach(this::rememberPass);
+    }
+
+    /**
+     * Saves a current session's pass of a hostname peer as its last-good address. The file I/O runs
+     * outside the owner lock, and a failure never touches the tunnel: it is warned once per session.
+     */
+    private void rememberPass(final GoBackendWire.ProbePass pass) {
+        final InetEndpoint endpoint;
+        final GoBackendLastGood store;
+        synchronized (owner.lock) {
+            final RotatingPeer peer = peers.get(pass.key());
+            if (owner.active != this || peer == null || peer.endpoint.isResolved() || lastGood == null)
+                return;
+            endpoint = peer.endpoint;
+            store = lastGood;
+        }
+        try {
+            store.remember(pass.key(), endpoint, pass.address());
+        } catch (final IOException e) {
+            if (!lastGoodWarned) {
+                lastGoodWarned = true;
+                owner.rotationLog.warn(logTag, GoBackendLog.peer(pass.key())
+                        + " - Rotation: could not save the last good endpoint", e);
+            }
+        }
     }
 
     private void requestResolution(final Request request) {
