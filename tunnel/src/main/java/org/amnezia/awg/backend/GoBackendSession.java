@@ -400,6 +400,8 @@ final class GoBackendSession {
     private final Object serviceToken;
     private final Tunnel tunnel;
     private final Config config;
+    // Captured at start so rotation lines keep the name the session was started under.
+    private final String logTag;
     // Owner.lock protects all mutable session and peer state. A handle, once attached, is immutable.
     private int handle = -1;
     private boolean published;
@@ -412,6 +414,7 @@ final class GoBackendSession {
         this.serviceToken = serviceToken;
         this.tunnel = tunnel;
         this.config = config;
+        logTag = GoBackendLog.tag(tunnel.getName());
     }
 
     /** Returns the tunnel captured at startup. */
@@ -575,7 +578,7 @@ final class GoBackendSession {
 
     private void finishResolution(final Resolution job, final List<String> endpoints, final boolean timedOut,
                                   @Nullable final Throwable failure) {
-        final String tag = GoBackendLog.tag(tunnel.getName());
+        final String tag = logTag;
         final String line = GoBackendLog.peer(job.request.key()) + " - Rotation DNS: ";
         if (failure != null)
             owner.rotationLog.warn(tag, line + "kept previous list: failed", failure);

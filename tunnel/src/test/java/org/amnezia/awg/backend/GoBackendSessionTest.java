@@ -901,6 +901,8 @@ public class GoBackendSessionTest {
         f.resolve(f.peerA, 2);
 
         assertEquals(List.of(runtime, error), f.causes);
+        assertEquals(List.of("W AmneziaWG/test peer(AQEB…BAQE) - Rotation DNS: kept previous list: failed",
+                "W AmneziaWG/test peer(AQEB…BAQE) - Rotation DNS: kept previous list: failed"), f.rotationLines);
         assertEquals(List.of(new Submission(OLD_HANDLE, f.peerA.toHex(), 1, ""),
                 new Submission(OLD_HANDLE, f.peerA.toHex(), 2, "")), f.nativeCalls.submissions);
     }
@@ -963,7 +965,8 @@ public class GoBackendSessionTest {
         f.nativeCalls.result = 1;
         f.resolver = (endpoint, cancelled) -> List.of(ip(198, 51, 100, 2));
         f.resolve(f.peerA, 3);
-        assertTrue(f.rotationLines.get(f.rotationLines.size() - 1).endsWith("answer discarded, request no longer live"));
+        assertEquals("I AmneziaWG/test peer(AQEB…BAQE) - Rotation DNS: answer discarded, request no longer live",
+                f.rotationLines.get(f.rotationLines.size() - 1));
     }
 
     /**
