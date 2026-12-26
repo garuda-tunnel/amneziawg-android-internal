@@ -1069,7 +1069,9 @@ public class GoBackendSessionTest {
 
     /**
      * At the second UP the address that passed first becomes the starting UAPI endpoint and the
-     * first native candidate, so a reconnect skips addresses that are known not to work.
+     * first native candidate, so a reconnect skips addresses that are known not to work. The
+     * startup shuffle is unseeded, so one UP would still put the address first 1 time in 16 if the
+     * ordering were skipped; three UP/DOWN cycles with different addresses cut that to 1 in 4096.
      */
     @Test
     public void secondUpStartsOnTheLastGoodAddress() throws Exception {
@@ -1080,21 +1082,29 @@ public class GoBackendSessionTest {
                 answer[i] = ip(192, 0, 2, 1 + i);
             return answer;
         };
-        f.lastGood().remember(f.peerA, InetEndpoint.parse("vpn.example.com:51820"), ip(192, 0, 2, 7));
         final ThreadPoolExecutor pool = GoBackendSession.Owner.newDnsExecutor();
         final GoBackendSession.Owner owner = new GoBackendSession.Owner(f.nativeCalls, f.resolver,
                 f.scheduler, pool, f.callbacks::add, (tunnel, connected) -> { }, (service, idle) -> { },
                 (message, cause) -> f.warnings.add(message), f.rotationLog());
         try {
-            final GoBackend backend = f.backend(owner, new ArrayList<>(), (service, config) -> NEW_HANDLE);
+            final AtomicInteger handles = new AtomicInteger(NEW_HANDLE);
+            final GoBackend backend = f.backend(owner, new ArrayList<>(),
+                    (service, config) -> handles.getAndIncrement());
+            final TestTunnel tunnel = new TestTunnel();
+            final List<Integer> lastGood = List.of(7, 12, 3);
+            for (int up = 0; up < lastGood.size(); ++up) {
+                final String expected = "192.0.2." + lastGood.get(up) + ":51820";
+                f.lastGood().remember(f.peerA, InetEndpoint.parse("vpn.example.com:51820"),
+                        ip(192, 0, 2, lastGood.get(up)));
 
-            assertEquals(Tunnel.State.UP,
-                    backend.setState(new TestTunnel(), Tunnel.State.UP, f.hostnameRotatingConfig));
+                assertEquals(Tunnel.State.UP, backend.setState(tunnel, Tunnel.State.UP, f.hostnameRotatingConfig));
 
-            assertEquals(List.of("endpoint=192.0.2.7:51820"), f.activatedUapis.get(0).lines()
-                    .filter(line -> line.startsWith("endpoint=")).toList());
-            final String candidates = f.nativeCalls.spec.split("\\n")[1].split("\\t")[3];
-            assertTrue(candidates, candidates.startsWith("192.0.2.7:51820,"));
+                assertEquals(List.of("endpoint=" + expected), f.activatedUapis.get(up).lines()
+                        .filter(line -> line.startsWith("endpoint=")).toList());
+                final String candidates = f.nativeCalls.spec.split("\\n")[1].split("\\t")[3];
+                assertTrue(candidates, candidates.startsWith(expected + ','));
+                assertEquals(Tunnel.State.DOWN, backend.setState(tunnel, Tunnel.State.DOWN, null));
+            }
         } finally {
             pool.shutdownNow();
         }
@@ -1123,7 +1133,7 @@ public class GoBackendSessionTest {
                 f.planA.endpoint(), List.of(ip(192, 0, 2, 6), ip(192, 0, 2, 5))));
     }
 
-    /** Review Focus 3: a literal endpoint never uses last-good, even though native emits its passes. */
+    /** A literal endpoint never uses last-good, even though native emits its passes. */
     @Test
     public void literalPeerPassWritesNothing() throws Exception {
         final Fixture f = new Fixture();

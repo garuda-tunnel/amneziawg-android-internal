@@ -28,9 +28,17 @@ import androidx.annotation.Nullable;
 
 /**
  * Remembers, per peer key and configured {@code host:port}, the last address that passed a probe,
- * so the next UP can try it first. It is a hint: the address is used only while fresh DNS still
- * returns it, and a missing, unreadable or unwritable record never blocks a tunnel. Each record is
- * one file holding {@code <IPv4>\n}, named by {@link #fileName}.
+ * so the next UP can try it first. It is a hint: the address counts only if it is among the up to
+ * {@link GoBackendSession#MAX_CANDIDATES} addresses kept from the fresh resolution, otherwise the
+ * record is forgotten, and a missing, unreadable or unwritable record never blocks a tunnel. Each
+ * record is one file holding {@code <IPv4>\n}, named by {@link #fileName}.
+ *
+ * <p>A pass that cleared the session check can still be written after a newer UP has read or
+ * deleted the record. This window is accepted because it affects only the hint: every UP filters
+ * the record against its own fresh DNS answer.
+ *
+ * <p>{@code android.util.AtomicFile} is not used because the JVM tests run without framework
+ * classes and {@code :tunnel} has no {@code androidx.core} dependency.
  */
 @NonNullForAll
 final class GoBackendLastGood {

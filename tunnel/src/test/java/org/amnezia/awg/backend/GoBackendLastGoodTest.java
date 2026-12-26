@@ -21,6 +21,8 @@ import java.util.List;
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertThrows;
+import static org.junit.Assert.assertTrue;
 
 /**
  * Pins the last-good endpoint store against a real temporary directory: startup ordering, the
@@ -35,7 +37,10 @@ public class GoBackendLastGoodTest {
 
     public GoBackendLastGoodTest() throws Exception { }
 
-    /** Spec: last-good goes first when DNS still returns it; the rest keep their shuffled order. */
+    /**
+     * Spec: last-good goes first when DNS still returns it; the rest keep their shuffled order. This
+     * is the feature's payoff: a reconnect starts on the address that worked instead of a random one.
+     */
     @Test
     public void rememberedAddressMovesFrontWhenResolutionStillHasIt() throws Exception {
         final GoBackendLastGood store = new GoBackendLastGood(tmp.getRoot());
@@ -66,7 +71,7 @@ public class GoBackendLastGoodTest {
         assertEquals("192.0.2.99\n", read(record()));
     }
 
-    /** Review Focus 1: a port change is a different record, so the old port's address is not applied. */
+    /** A port change is a different record, so the old port's address is not applied. */
     @Test
     public void recordIsKeyedByHostAndPort() throws Exception {
         final GoBackendLastGood store = new GoBackendLastGood(tmp.getRoot());
@@ -76,7 +81,7 @@ public class GoBackendLastGoodTest {
                 store.orderAtStartup(key, InetEndpoint.parse("vpn.example.com:51821"), List.of(ip(1), ip(3))));
     }
 
-    /** Review Focus 2: corrupt content counts as no record and is removed, so UP keeps the DNS order. */
+    /** Corrupt content counts as no record and is removed, so UP keeps the DNS order. */
     @Test
     public void unreadableRecordIsDeletedAndIgnored() throws Exception {
         write(record(), "not-an-ip\n");
@@ -86,7 +91,10 @@ public class GoBackendLastGoodTest {
         assertFalse(record().exists());
     }
 
-    /** A first write creates the directory and leaves no temp file behind that a later read could trip on. */
+    /**
+     * Storage hygiene: a first write creates the directory and leaves exactly one record file, so
+     * the store never accumulates temp files in the app's private storage.
+     */
     @Test
     public void writeCreatesTheDirectoryAtomically() throws Exception {
         final File directory = new File(tmp.getRoot(), "d");
@@ -94,6 +102,68 @@ public class GoBackendLastGoodTest {
 
         assertArrayEquals(new String[]{GoBackendLastGood.fileName(key, endpoint)}, directory.list());
         assertEquals("192.0.2.3\n", read(new File(directory, GoBackendLastGood.fileName(key, endpoint))));
+    }
+
+    /**
+     * Records are keyed by peer key and host: reading one record neither reorders by another's
+     * address nor deletes it, or two peers (or two hosts of one peer) would erase each other's hint.
+     */
+    @Test
+    public void recordsOfOtherKeysAndHostsAreIndependent() throws Exception {
+        final GoBackendLastGood store = new GoBackendLastGood(tmp.getRoot());
+        final Key otherKey = Key.fromHex("02".repeat(32));
+        final InetEndpoint otherHost = InetEndpoint.parse("other.example.com:51820");
+        store.remember(key, endpoint, ip(3));
+        store.remember(otherKey, endpoint, ip(5));
+        store.remember(key, otherHost, ip(7));
+
+        assertEquals(List.of(ip(1), ip(5), ip(7)), store.orderAtStartup(key, endpoint, List.of(ip(1), ip(5), ip(7))));
+
+        assertFalse(record().exists());
+        assertEquals("192.0.2.5\n", read(new File(tmp.getRoot(), GoBackendLastGood.fileName(otherKey, endpoint))));
+        assertEquals("192.0.2.7\n", read(new File(tmp.getRoot(), GoBackendLastGood.fileName(key, otherHost))));
+    }
+
+    /** A pass of a different address replaces the record, so the next UP starts on the newer one. */
+    @Test
+    public void changedAddressReplacesTheRecord() throws Exception {
+        final GoBackendLastGood store = new GoBackendLastGood(tmp.getRoot());
+        store.remember(key, endpoint, ip(3));
+
+        store.remember(key, endpoint, ip(4));
+
+        assertEquals("192.0.2.4\n", read(record()));
+        assertArrayEquals(new String[]{GoBackendLastGood.fileName(key, endpoint)}, tmp.getRoot().list());
+        assertEquals(List.of(ip(4), ip(1), ip(3)), store.orderAtStartup(key, endpoint, List.of(ip(1), ip(4), ip(3))));
+    }
+
+    /**
+     * A failed replace reports the error and removes its temp file, so repeated failures cannot
+     * fill the app's private storage.
+     */
+    @Test
+    public void failedReplaceLeavesNoTempFile() throws Exception {
+        final GoBackendLastGood store = new GoBackendLastGood(tmp.getRoot());
+        assertTrue(record().mkdirs());
+
+        assertThrows(IOException.class, () -> store.remember(key, endpoint, ip(3)));
+
+        assertArrayEquals(new String[0], tmp.getRoot().list((directory, name) -> name.endsWith(".tmp")));
+    }
+
+    /**
+     * After UP forgets a record, the same address passing again is written again; a stale
+     * in-memory copy must not suppress it, or the hint would be lost until the address changes.
+     */
+    @Test
+    public void deletedRecordIsRewrittenByTheNextPass() throws Exception {
+        final GoBackendLastGood store = new GoBackendLastGood(tmp.getRoot());
+        store.remember(key, endpoint, ip(9));
+        store.orderAtStartup(key, endpoint, List.of(ip(1), ip(2)));
+
+        store.remember(key, endpoint, ip(9));
+
+        assertEquals("192.0.2.9\n", read(record()));
     }
 
     private File record() {
